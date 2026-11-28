@@ -558,6 +558,17 @@ class Service:
                     "pack_skill_dirs": self.packs.skill_dirs(profile.extends),
                 },
             )
+
+        async def refresh_pr(repo: str, number: int) -> PrSnapshot | None:
+            return await self.poller.fetch_pr(
+                repo,
+                number,
+                only_existing=True,
+                before_publish=lambda events: self.engine.ignore_wake(
+                    job.id, [e.id for e in events]
+                ),
+            )
+
         return PlaybookContext(
             job=job,
             repo=job.repo,
@@ -582,6 +593,7 @@ class Service:
             else frozenset(),
             drafts=self.pipeline,
             stopping=lambda: self.engine.stopping,
+            refresh_pr=refresh_pr,
         )
 
     async def user_writer(self, login: str) -> ForgeWriter | None:

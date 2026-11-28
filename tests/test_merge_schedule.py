@@ -3823,3 +3823,103 @@ async def test_missed_failed_merge_action_blocks_instead_of_looping_in_merging(
     assert "required status check missing" in st.detail
     assert st.merge_attempts == 1
     assert not h.forge.writes_of("merge")
+
+
+async def test_running_ci_poll_refreshes_snapshot_and_avoids_duplicate_detail(
+    harness: Harness, tmp_path: Path
+) -> None:
+    """While CI is running, the merge job's periodic read refreshes the stored
+    snapshot so the Merge page's ``ci`` counts stay current, leaves ``detail``
+    empty instead of duplicating running/passed counts, does not double-wake
+    itself on the resulting ``checks.completed`` event, and still publishes
+    other diffs (such as a new comment) so later polls never swallow them."""
+    from auto_maintainer.domain.snapshot import IssueComment
+    from auto_maintainer.playbooks.merge import RUNNING_POLL_SECONDS
+
+    h = harness
+    initial_checks = [
+        _job(1, "lint", "success", 4200, workflow="CI"),
+        _job(2, "unit", None, 4200, workflow="CI"),
+        _job(3, "e2e", None, 4200, workflow="CI"),
+    ]
+    pr = _ready(42, "a" * 40, initial_checks)
+    h.forge.put_pr(pr)
+    await h.poll()
+    await _schedule(h, 42)
+    await h.settle()
+
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _as(app, "maria") as maria:
+        view = (await maria.get(f"/api/merge-schedule/{REPO}/view")).json()
+        [row] = view["scheduled"]
+        assert row["phase"] == "running"
+        assert row["detail"] == ""
+        assert row["ci"] == {
+            "state": "running",
+            "passed": 1,
+            "running": 2,
+            "failed": [],
+        }
+
+        # Another job finishes and someone comments on the forge, without a repo poll.
+        progressed_checks = [
+            _job(1, "lint", "success", 4200, workflow="CI"),
+            _job(2, "unit", "success", 4200, workflow="CI"),
+            _job(3, "e2e", None, 4200, workflow="CI"),
+        ]
+        h.forge.put_pr(
+            pr.model_copy(
+                update={
+                    "checks": progressed_checks,
+                    "comments": [
+                        IssueComment(id=99, author="alice", body="still waiting on e2e")
+                    ],
+                }
+            )
+        )
+
+        seen_events: list[Event] = []
+
+        async def record_event(event: Event) -> None:
+            seen_events.append(event)
+
+        h.service.bus.subscribe(record_event)
+
+        orig_get_pr = h.forge.get_pr
+        reads = 0
+
+        async def counting_get_pr(repo: str, number: int):  # type: ignore[no-untyped-def]
+            nonlocal reads
+            if repo == REPO and number == 42:
+                reads += 1
+            return await orig_get_pr(repo, number)
+
+        h.forge.get_pr = counting_get_pr  # type: ignore[method-assign]
+
+        h.clock.advance(seconds=RUNNING_POLL_SECONDS)
+        await h.service.engine.tick()
+        await h.settle()
+
+        assert reads == 1, "merge job must not double-wake on its own snapshot refresh"
+        kinds = [e.kind for e in seen_events]
+        assert EventKind.CHECKS_COMPLETED in kinds
+        assert EventKind.PR_COMMENT in kinds
+
+        stored = await h.store.get_snapshot(REPO, 42)
+        assert stored is not None
+        assert {c.name: c.status for c in stored.checks} == {
+            "lint": CheckStatus.COMPLETED,
+            "unit": CheckStatus.COMPLETED,
+            "e2e": CheckStatus.IN_PROGRESS,
+        }
+
+        view = (await maria.get(f"/api/merge-schedule/{REPO}/view")).json()
+        [row] = view["scheduled"]
+        assert row["phase"] == "running"
+        assert row["detail"] == ""
+        assert row["ci"] == {
+            "state": "running",
+            "passed": 2,
+            "running": 1,
+            "failed": [],
+        }

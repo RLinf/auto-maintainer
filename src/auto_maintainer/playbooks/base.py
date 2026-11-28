@@ -281,9 +281,17 @@ class PlaybookContext:
     stopping: Callable[[], bool] = lambda: False
     """Whether the service is stopping: a job it cancels then runs again on the next
     start, so it keeps what it holds for that run (``keeps_session``)."""
-    """Revises the service's own pending drafts, such as a review a reproduction
-    finished after."""
+    refresh_pr: Callable[[str, int], Awaitable[PrSnapshot | None]] | None = None
+    """Read a PR from the forge and update its stored snapshot under the poller's
+    lock (``Poller.fetch_pr``), returning the fresh snapshot."""
     _codeowners: list[OwnerRule] | None = None
+
+    async def read_pr(self, repo: str, number: int) -> PrSnapshot | None:
+        """Read ``repo#number`` from the forge, keeping its stored snapshot current
+        when wired to the poller."""
+        if self.refresh_pr is not None:
+            return await self.refresh_pr(repo, number)
+        return await self.forge.get_pr(repo, number)
 
     def require_profile(self) -> RepoProfile:
         if self.profile is None:

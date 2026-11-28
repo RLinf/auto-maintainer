@@ -80,6 +80,9 @@ class Engine:
         self._running: set[asyncio.Task[None]] = set()
         self._job_tasks: dict[str, asyncio.Task[object]] = {}
         self._stopped: dict[str, str] = {}
+        self._ignore_wake: dict[str, set[str]] = {}
+        """Event ids that must not wake specific jobs (events published from a job's
+        own fresh PR read, which that job is already acting on)."""
         self._stopping = False
         """Set while the service stops: the jobs it cancels go back to the queue."""
         self.on_change: Callable[[Job], None] | None = None
@@ -174,8 +177,16 @@ class Engine:
             self._wake.setdefault(stored.pool, asyncio.Event()).set()
         return [stored] if new else []
 
+    def ignore_wake(self, job_id: str, event_ids: list[str]) -> None:
+        """Keep ``event_ids`` from waking ``job_id`` when they reach the bus."""
+        for event_id in event_ids:
+            self._ignore_wake.setdefault(event_id, set()).add(job_id)
+
     async def _wake_waiting(self, event: Event) -> None:
+        ignored = self._ignore_wake.pop(event.id, None)
         for job in await self.store.list_jobs([JobStatus.WAITING]):
+            if ignored and job.id in ignored:
+                continue
             wait = job.wait
             if wait is None or event.kind not in wait.kinds:
                 continue

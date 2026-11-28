@@ -633,6 +633,7 @@ function ScheduleSection({ v }: { v: MergeView }) {
         <ol className="list merge-list">
           {v.scheduled.map((s, i) => {
             const p = PHASE[s.phase] ?? PHASE.queued;
+            const showDetail = !!s.detail && s.detail !== s.finding && !(s.phase === "running" && /^\d+ passed, \d+ running$/.test(s.detail));
             return (
               <li key={s.number} className="list-row merge-row">
                 <span className="merge-pos mono">{i + 1}</span>
@@ -640,7 +641,7 @@ function ScheduleSection({ v }: { v: MergeView }) {
                   <PrLink repo={v.repo} row={s} />
                   <span className="row merge-meta">
                     <span className={`pill ${p.cls}`}>{t(p.label)}</span>
-                    {s.detail && <span className={`small muted ${s.phase === "blocked" ? "" : "clamp1"}`}>{t(s.detail)}</span>}
+                    {showDetail && <span className={`small muted ${s.phase === "blocked" ? "" : "clamp1"}`}>{t(s.detail)}</span>}
                     {s.since && (
                       <span className="small muted">
                         <When at={s.since} />
