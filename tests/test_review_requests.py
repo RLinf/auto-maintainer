@@ -620,6 +620,65 @@ async def test_merging_the_base_branch_reports_the_forges_refusal(demo) -> None:
     assert "refused" in out["error"]
 
 
+async def test_merging_the_base_falls_back_to_agent_when_unknown_mergeable_conflicts(
+    demo,
+) -> None:
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h, app = demo
+    pr = h.forge.prs[(REPO, 42)]
+    h.forge.prs[(REPO, 42)] = pr.model_copy(update={"mergeable": Mergeable.UNKNOWN})
+    h.forge.fail_next["update_branch"] = RuntimeError(
+        f"GitHub API error 422: PUT /repos/{REPO}/pulls/42/update-branch: "
+        "merge conflict between base and head"
+    )
+    h.service.a.workspace.merge_conflicts = {  # type: ignore[attr-defined]
+        "src/loader.py": "<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> main\n"
+    }
+
+    def resolve(task: Any) -> Any:
+        (Path(task.workdir) / "src" / "loader.py").write_text("mine and theirs\n")
+        return AgentResult(runtime="scripted", ok=True, text="Kept both changes.")
+
+    h.runner.on("fix", resolve)
+    await h.service.a.user_tokens.set("maria", UserToken(token="t"))
+    async with _as(app, "maria") as maria:
+        out = (await maria.post(f"/api/prs/{REPO}/42/merge-base", json={})).json()
+        assert out["run"] == "resolve"
+        await h.settle()
+        [draft] = [
+            p
+            for p in (await maria.get("/api/proposals")).json()
+            if p["action"]["action"]["kind"] == "pr.fix"
+        ]
+    assert draft["action"]["action"]["payload"]["resolved"] == {
+        "src/loader.py": "mine and theirs\n"
+    }
+
+
+async def test_merging_the_base_does_not_fall_back_on_non_conflict_422(demo) -> None:
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h, app = demo
+    pr = h.forge.prs[(REPO, 42)]
+    h.forge.prs[(REPO, 42)] = pr.model_copy(update={"mergeable": Mergeable.UNKNOWN})
+    h.forge.fail_next["update_branch"] = RuntimeError(
+        f"GitHub API error 422: PUT /repos/{REPO}/pulls/42/update-branch: "
+        "expected head sha didn't match current head ref."
+    )
+    await h.service.a.user_tokens.set("maria", UserToken(token="t"))
+    async with _as(app, "maria") as maria:
+        out = (await maria.post(f"/api/prs/{REPO}/42/merge-base", json={})).json()
+        await h.settle()
+    assert out["run"] == "update" and out["status"] == "failed"
+    assert "expected head sha" in out["error"]
+    assert not [
+        j
+        for j in await h.service.store.list_jobs(limit=20)
+        if j.playbook == "merge_base"
+    ]
+
+
 async def test_an_agent_resolves_conflicts_and_the_merge_is_pushed_as_the_approver(
     demo,
 ) -> None:
