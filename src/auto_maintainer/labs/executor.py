@@ -65,8 +65,12 @@ GPU_POLL_SECONDS = 30
 """How often a session waiting for more GPUs (``grow_gpus``) looks again."""
 
 MAX_SESSION_SECONDS = 6 * 3600
-"""Hard wall-clock ceiling for an active session whose deadline slides while commands
-run (e.g. large checkpoint/dataset downloads followed by GPU training)."""
+"""Default hard wall-clock ceiling for an active session whose deadline slides while
+commands run (e.g. large checkpoint/dataset downloads followed by GPU training)."""
+
+MAX_HARD_SESSION_SECONDS = 12 * 3600
+"""Upper bound on a session's hard wall-clock ceiling when its task route configures
+a longer timeout (kept well below ``STRAY_HOURS``)."""
 
 SLIDE_SAVE_INTERVAL = 30.0
 """Minimum seconds between persisting sliding deadline updates while output streams."""
@@ -517,6 +521,12 @@ class LabExecutor:
             await tell(phase=f"Idle GPUs on {payload.lab}: {', '.join(map(str, gpus))}")
 
         now = self.clock.now()
+        requested_hard = (
+            min(payload.hard_timeout_seconds, MAX_HARD_SESSION_SECONDS)
+            if payload.hard_timeout_seconds
+            else 0
+        )
+        hard_limit = max(limit, MAX_SESSION_SECONDS, requested_hard)
         session = LabSession(
             id=session_id,
             token=secrets.token_urlsafe(32),
@@ -532,7 +542,7 @@ class LabExecutor:
             forbid=forbidden(machine, binding),
             deadline=now + timedelta(seconds=limit),
             idle_limit=limit,
-            hard_deadline=now + timedelta(seconds=max(limit, MAX_SESSION_SECONDS)),
+            hard_deadline=now + timedelta(seconds=hard_limit),
             progress=progress,
             job=job,
         )
@@ -634,13 +644,16 @@ class LabExecutor:
         session = self._by_token(token)
         if session is None:
             return None
-        left = (session.deadline - self.clock.now()).total_seconds()
+        now = self.clock.now()
+        left = (session.deadline - now).total_seconds()
+        hard_left = ((session.hard_deadline or session.deadline) - now).total_seconds()
         return {
             "lab": session.lab,
             "sides": session.sides,
             "gpu": session.gpu,
             "gpus": session.gpus,
             "seconds_left": max(0, int(left)),
+            "hard_seconds_left": max(0, int(hard_left)),
             "run_dir": session.run_dir,
             "keep_dir": session.env.get(KEEP_VAR),
         }

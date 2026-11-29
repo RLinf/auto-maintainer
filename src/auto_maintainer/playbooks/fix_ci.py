@@ -314,7 +314,7 @@ class FixCiPlaybook(Playbook):
             seconds = 2400
             if token and ctx.lab_sessions is not None and session_id:
                 seconds = (
-                    max(seconds, ctx.lab_sessions.seconds_left(session_id))
+                    max(seconds, ctx.lab_sessions.hard_seconds_left(session_id))
                     + SESSION_GRACE_SECONDS
                 )
             answer = await ctx.ask(

@@ -28,7 +28,11 @@ from auto_maintainer.domain.events import Event, EventKind
 from auto_maintainer.domain.profile import LabBinding
 from auto_maintainer.domain.settings import LabMachine
 from auto_maintainer.domain.snapshot import Commit, PrFile
-from auto_maintainer.labs.executor import MAX_SESSION_SECONDS, LabExecutor
+from auto_maintainer.labs.executor import (
+    MAX_HARD_SESSION_SECONDS,
+    MAX_SESSION_SECONDS,
+    LabExecutor,
+)
 from auto_maintainer.labs.hosts import LocalLabHost
 from auto_maintainer.store.sqlite import SqliteStore
 from auto_maintainer.testing.fakes import FakeLabHost, make_pr, report
@@ -197,9 +201,14 @@ async def test_lab_session_slides_deadline_while_active_and_respects_machine_tim
         sid = opened["session"]
         tok = labs.session_token(sid)
         assert tok is not None
-        # Machine limit (3600s) is respected when payload.timeout_seconds is None.
+        # Machine limit (3600s) is respected when payload.timeout_seconds is None,
+        # and hard_seconds_left exposes the sliding wall-clock ceiling.
         info = labs.session_info(tok)
-        assert info is not None and info["seconds_left"] == 3600
+        assert (
+            info is not None
+            and info["seconds_left"] == 3600
+            and info["hard_seconds_left"] == MAX_SESSION_SECONDS
+        )
 
         # Start a long download, advance clock past the initial 3600s deadline while active.
         run_task = asyncio.create_task(
@@ -234,6 +243,44 @@ async def test_lab_session_slides_deadline_while_active_and_respects_machine_tim
         clock.advance(seconds=MAX_SESSION_SECONDS + 1)
         assert await labs.expire_sessions() == 1
         assert labs.session_token(sid2) is None
+
+        # A task route configured longer than MAX_SESSION_SECONDS extends hard_deadline
+        # up to MAX_HARD_SESSION_SECONDS.
+        opened3 = await labs.open_session(
+            LabReproducePayload(
+                lab="gpu-01",
+                summary="long training",
+                hard_timeout_seconds=10 * 3600,
+            ),
+            "acme/widget",
+            11,
+            {"head": ""},
+            "act_slide003",
+            binding=LabBinding(use=True),
+        )
+        tok3 = labs.session_token(opened3["session"])
+        assert tok3 is not None
+        info3 = labs.session_info(tok3)
+        assert info3 is not None and info3["hard_seconds_left"] == 10 * 3600
+
+        opened4 = await labs.open_session(
+            LabReproducePayload(
+                lab="gpu-01",
+                summary="capped ceiling",
+                hard_timeout_seconds=20 * 3600,
+            ),
+            "acme/widget",
+            12,
+            {"head": ""},
+            "act_slide004",
+            binding=LabBinding(use=True),
+        )
+        tok4 = labs.session_token(opened4["session"])
+        assert tok4 is not None
+        info4 = labs.session_info(tok4)
+        assert (
+            info4 is not None and info4["hard_seconds_left"] == MAX_HARD_SESSION_SECONDS
+        )
     finally:
         await store.close()
 
@@ -316,7 +363,7 @@ async def test_review_prompt_is_clean_with_and_without_test_machine(
             in lab_review.prompt
         )
         assert "earlier.work" not in lab_review.prompt
-        assert (lab_review.min_timeout_seconds or 0) >= 7200
+        assert (lab_review.min_timeout_seconds or 0) >= 6 * 3600 + 600
         actions = await h.store.list_actions(
             repo="acme/widget", number=55, kinds=[ActionKind.REVIEW_POST]
         )

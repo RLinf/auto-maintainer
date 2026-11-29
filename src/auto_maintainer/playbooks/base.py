@@ -195,6 +195,10 @@ class LabSessionControl(Protocol):
         """How long the session has before it closes on its own; 0 when it is gone."""
         ...
 
+    def hard_seconds_left(self, session_id: str) -> int:
+        """How long the session has until its hard wall-clock ceiling; 0 when gone."""
+        ...
+
     def allow_sync(self, session_id: str, workdir: Path) -> None:
         """Let the session's agent copy ``workdir``, the checkout it edits, to the
         machine (``lab --sync``)."""

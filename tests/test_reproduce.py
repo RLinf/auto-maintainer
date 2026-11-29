@@ -1653,3 +1653,67 @@ async def test_reproduction_with_long_commands_passes_full_report_to_revision(
     [update] = _revisions(h)
     assert '"conclusion": "reproduced"' in update.prompt
     assert report_body in update.prompt
+
+
+async def test_reproduction_uses_hard_session_ceiling_and_custom_route_timeout(
+    demo,
+) -> None:
+    """A reproduction task covers the lab session's full sliding hard ceiling (6h+10m
+    by default, not 7800s) and honors a longer configured ``routing.reproduce.timeout_seconds``."""
+    h, app = demo
+    h.service.info.machines["gpu-01"] = LabMachine(
+        description="GPU node", timeout_seconds=3600
+    )
+    h.runner.on(
+        "reproduce",
+        lambda _t: {"conclusion": "reproduced", "comment": "Done.", "notes": ""},
+    )
+    async with _as(app, "maria") as maria:
+        await maria.post(f"/api/prs/{REPO}/42/reproduce", json={"lab": "gpu-01"})
+        await h.settle()
+    [first] = [t for t in h.runner.tasks if t.kind == "reproduce"]
+    assert (first.min_timeout_seconds or 0) >= 6 * 3600 + 600
+
+    # Raising routing.reproduce.timeout_seconds extends both the session hard ceiling
+    # and the agent's task timeout.
+    h.service.settings.routing["reproduce"] = h.service.settings.routing[
+        "reproduce"
+    ].model_copy(update={"timeout_seconds": 8 * 3600})
+    async with _as(app, "maria") as maria:
+        await maria.post(f"/api/prs/{REPO}/42/reproduce", json={"lab": "gpu-01"})
+        await h.settle()
+    second = [t for t in h.runner.tasks if t.kind == "reproduce"][-1]
+    opened = h.service.a.lab_runner.reproduced[-1]["payload"]
+    assert opened.hard_timeout_seconds == 8 * 3600
+    assert (second.min_timeout_seconds or 0) >= 8 * 3600 + 600
+
+
+async def test_timed_out_reproduction_closes_session_and_fails_without_retrying(
+    demo,
+) -> None:
+    """When a reproduction agent times out, the playbook closes its lab session and
+    fails the job immediately with the timeout error instead of retrying."""
+    from auto_maintainer.domain.agents import AgentResult
+
+    h, app = demo
+    calls = 0
+
+    def slow(_t: Any) -> AgentResult:
+        nonlocal calls
+        calls += 1
+        return AgentResult(
+            runtime="antigravity",
+            ok=False,
+            error="timed out after 22200 s",
+            error_kind="timeout",
+        )
+
+    h.runner.on("reproduce", slow)
+    async with _as(app, "maria") as maria:
+        await maria.post(f"/api/prs/{REPO}/42/reproduce", json={"lab": "gpu-01"})
+        await h.settle()
+    assert calls == 1
+    assert len(h.service.a.lab_runner.closed) == 1
+    [job] = [j for j in await h.store.list_jobs() if j.playbook == "reproduce"]
+    assert job.status == JobStatus.FAILED
+    assert job.error and "timed out after 22200 s" in job.error

@@ -167,6 +167,11 @@ class ReproReport(BaseModel):
     notes: str = Field(default="", description="For maintainers only.")
 
 
+class _TerminalFailure(Exception):
+    """A reproduction failure that retrying will not recover from (such as timing out
+    after exhausting the session ceiling)."""
+
+
 def _request(ctx: PlaybookContext, event: Event) -> Event:
     """The request that started the job: its first event (later ones only wake it)."""
     return Event.model_validate(ctx.job.events[0]) if ctx.job.events else event
@@ -262,10 +267,12 @@ class ReproducePlaybook(Playbook):
                 ctx, request, pr, why or f"{lab} is not set up", reason=why
             )
         ctx.trusted_input = await ctx.author_is_team(pr)
+        repro_route = profile.route(str(TaskKind.REPRODUCE), ctx.service.routing)
         action = _session_action(
             pr,
             lab=lab,
             limit=time_limit(machine, binding),
+            hard_limit=repro_route.timeout_seconds if repro_route else None,
             by=by,
             brief=str(request.payload.get("brief") or "").strip(),
             alongside=bool(request.payload.get("alongside")),
@@ -392,9 +399,12 @@ class ReproducePlaybook(Playbook):
                 "(the service restarted or its time ran out); ask for it again",
                 reason="the session ended before the agent worked",
             )
-        report, runtime, commands = await self._work(
-            ctx, request, pr, payload, record, by, lab, session_id, token
-        )
+        try:
+            report, runtime, commands = await self._work(
+                ctx, request, pr, payload, record, by, lab, session_id, token
+            )
+        except _TerminalFailure as exc:
+            return PlaybookResult(failed=str(exc))
         summary = {
             "tested_on": lab,
             "commit": record.action.head_sha,
@@ -621,10 +631,11 @@ class ReproducePlaybook(Playbook):
                     output_schema=ReproReport.model_json_schema(),
                     skill_dirs=ctx.skill_dirs(),
                     repo=pr.repo,
-                    # Allow headroom for large model/dataset downloads plus execution.
+                    # Match the session's hard wall-clock ceiling (sliding deadline for
+                    # long downloads and GPU training) plus grace to report.
                     min_timeout_seconds=max(
                         session_limit * 2,
-                        ctx.lab_sessions.seconds_left(session_id),
+                        ctx.lab_sessions.hard_seconds_left(session_id),
                     )
                     + SESSION_GRACE_SECONDS,
                     lab_session=token,
@@ -634,12 +645,15 @@ class ReproducePlaybook(Playbook):
             )
         finally:
             await ctx.workspace.release(workdir)
-            keep = keeps_session(ctx, answer)
+            keep = keeps_session(ctx, answer) and (
+                answer is None or answer.error_kind != "timeout"
+            )
             closed = None if keep else await ctx.lab_sessions.close(session_id)
         if answer is None or not answer.ok or answer.structured is None:
-            raise RuntimeError(
-                f"the reproduction agent failed: {answer.error if answer else 'no answer'}"
-            )
+            message = f"the reproduction agent failed: {answer.error if answer else 'no answer'}"
+            if answer is not None and answer.error_kind == "timeout":
+                raise _TerminalFailure(message)
+            raise RuntimeError(message)
         commands = list((closed or {}).get("commands") or [])
         return ReproReport.model_validate(answer.structured), answer.runtime, commands
 
@@ -950,6 +964,7 @@ def _session_action(
     *,
     lab: str,
     limit: int,
+    hard_limit: int | None = None,
     by: str | None,
     brief: str,
     note: str,
@@ -976,6 +991,7 @@ def _session_action(
             brief=brief,
             wants_gpu=True,
             timeout_seconds=limit,
+            hard_timeout_seconds=hard_limit,
             sides=["base", "head"],
             requested_by=by,
         ),
