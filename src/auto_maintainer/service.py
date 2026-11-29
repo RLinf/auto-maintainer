@@ -1565,6 +1565,9 @@ class Service:
             log.warning("installing %s failed: %s", state.name, exc)
         else:
             state.state, state.version = "done", done.version
+            invalidate = getattr(self.a.agents, "invalidate_probe", None)
+            if callable(invalidate):
+                invalidate(state.name)
         state.finished_at = self.clock.now()
         await self.store.add_audit(
             AuditEntry(
