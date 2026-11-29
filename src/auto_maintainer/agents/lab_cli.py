@@ -22,6 +22,9 @@ runs in a fresh shell in the session's folder for one side of the PR (``head`` b
 default, or ``base``) on the machine; its output streams here as it comes, and
 ``lab`` exits with the command's exit code. When the agent changes the code (fixing
 CI), ``lab --sync`` copies its working directory to the head side first. ``lab
+--reset`` cancels any stuck command in the session, resets the host connection,
+stops leftover processes started by the session, and checks that the session
+responds again, keeping the session's files and ``$AM_LAB_KEEP``. ``lab
 --gpus N`` makes the session hold N GPUs, waiting up to ``--wait MINUTES`` for them
 to be idle; the commands after it see all of them. In a review's session, ``lab
 --reproduce`` asks the service to start the review skill's reproduction agent with
@@ -31,6 +34,7 @@ the review goes on.
     lab [--side head|base] [--timeout MINUTES] -- COMMAND ...
     lab --gpus N [--wait MINUTES]
     lab --sync
+    lab --reset
     lab --info
     lab --reproduce < BRIEF
 """
@@ -140,6 +144,26 @@ def main(argv: list[str]) -> int:
             f"copied {out.get('files', 0)} files to the machine"
             + (f", removed {out['removed']}" if out.get("removed") else "")
         )
+        return 0
+    if rest[:1] == ["--reset"]:
+        conn = _UnixConnection(path)
+        conn.request(
+            "POST",
+            "/reset",
+            body="{}",
+            headers={"x-lab-session": token, "content-type": "application/json"},
+        )
+        reply = conn.getresponse()
+        out = json.loads(reply.read().decode() or "{}")
+        if reply.status != 200 or out.get("error"):
+            print(f"lab: {out.get('error') or reply.status}", file=sys.stderr)
+            return 1
+        parts = [f"reset session on {out.get('lab') or 'the machine'}"]
+        if out.get("cancelled"):
+            parts.append(f"cancelled {out['cancelled']} command(s)")
+        if out.get("stopped"):
+            parts.append(f"stopped {out['stopped']} process(es)")
+        print("; ".join(parts))
         return 0
     while rest and rest[0] != "--":
         flag = rest.pop(0)

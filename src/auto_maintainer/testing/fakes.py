@@ -1037,6 +1037,7 @@ class FakeLabHost:
         self.commands: list[tuple[str, str | None, dict[str, str]]] = []
         self.results: list[CommandResult] = []
         self.stdin: list[str] = []
+        self.resets: int = 0
 
     async def run(
         self,
@@ -1064,6 +1065,9 @@ class FakeLabHost:
 
     async def gpu_status(self) -> list[GpuStatus]:
         return self.gpus
+
+    async def reset(self) -> None:
+        self.resets += 1
 
 
 class FakeLabRunner:
