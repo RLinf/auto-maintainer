@@ -788,6 +788,81 @@ async def test_only_maintainers_of_the_service_install_agents(demo) -> None:
     assert "service.changed" in told, "open Settings pages show it installed"
 
 
+async def test_installing_an_agent_invalidates_its_cached_health_probe(demo) -> None:
+    """After an agent CLI finishes installing or updating, GET /api/agents immediately
+    probes the new binary and shows the updated version instead of serving the cached
+    probe for PROBE_SECONDS."""
+    from auto_maintainer.agents.router import AgentRouter
+    from auto_maintainer.domain.agents import InstalledAgent, RuntimeHealth
+
+    class _Probed:
+        def __init__(self, name: str, version: str) -> None:
+            self.name, self.version, self.probes = name, version, 0
+
+        async def probe(self) -> RuntimeHealth:
+            self.probes += 1
+            return RuntimeHealth(name=self.name, available=True, version=self.version)
+
+    codex = _Probed("codex", "1.0.0")
+    other = _Probed("claude-code", "2.0.0")
+
+    class _Upgrader:
+        fail = False
+
+        def sources(self) -> dict[str, str]:
+            return {"codex": "npm @openai/codex"}
+
+        async def install(self, name, on_line=None):
+            if self.fail:
+                raise RuntimeError("network error")
+            codex.version = "9.9.9"
+            return InstalledAgent(
+                name=name, version="9.9.9", path="/x", source="npm @openai/codex"
+            )
+
+        async def latest(self, name):
+            return "9.9.9"
+
+    h, app = demo
+    h.service.a.agents = AgentRouter({"codex": codex, "claude-code": other})  # type: ignore[dict-item]
+    upgrader = _Upgrader()
+    h.service.a.installer = upgrader
+
+    async with _client(app, "maria") as maria:
+        before = {
+            row["name"]: row["version"]
+            for row in (await maria.get("/api/agents")).json()["health"]
+        }
+        assert before == {"codex": "1.0.0", "claude-code": "2.0.0"}
+        assert (codex.probes, other.probes) == (1, 1)
+
+        # A failed install leaves the existing binary and its cached probe in place.
+        upgrader.fail = True
+        assert (
+            await maria.post("/api/settings/agents/codex/install")
+        ).status_code == 200
+        await asyncio.gather(*h.service._install_tasks)
+        after_fail = {
+            row["name"]: row["version"]
+            for row in (await maria.get("/api/agents")).json()["health"]
+        }
+        assert after_fail == {"codex": "1.0.0", "claude-code": "2.0.0"}
+        assert (codex.probes, other.probes) == (1, 1)
+
+        # A completed update invalidates only that agent's cached probe.
+        upgrader.fail = False
+        assert (
+            await maria.post("/api/settings/agents/codex/install")
+        ).status_code == 200
+        await asyncio.gather(*h.service._install_tasks)
+        after_ok = {
+            row["name"]: row["version"]
+            for row in (await maria.get("/api/agents")).json()["health"]
+        }
+        assert after_ok == {"codex": "9.9.9", "claude-code": "2.0.0"}
+        assert (codex.probes, other.probes) == (2, 1)
+
+
 class _Box:
     """A container sandbox that runs the command on the host as it is."""
 

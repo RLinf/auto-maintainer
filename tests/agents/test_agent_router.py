@@ -595,6 +595,70 @@ async def test_a_runtime_that_answered_is_not_probed_on_every_page() -> None:
     assert again.probes == 1, "new settings, a new runtime: probed at once"
 
 
+async def test_invalidate_probe_drops_the_cached_probe_and_ignores_in_flight_stale_ones() -> (
+    None
+):
+    """``invalidate_probe`` forces the next ``health()`` to re-probe that runtime
+    without disturbing others, and a probe already running when invalidated does not
+    re-cache the old result."""
+    import asyncio
+
+    from auto_maintainer.domain.agents import RuntimeHealth
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Probed:
+        def __init__(self, name: str, version: str) -> None:
+            self.name, self.version, self.probes = name, version, 0
+            self.wait = False
+
+        async def probe(self) -> RuntimeHealth:
+            self.probes += 1
+            seen = self.version
+            if self.wait:
+                started.set()
+                await release.wait()
+            return RuntimeHealth(name=self.name, available=True, version=seen)
+
+    agy = Probed("antigravity", "1.0.0")
+    codex = Probed("codex", "2.0.0")
+    router = AgentRouter({"antigravity": agy, "codex": codex})  # type: ignore[dict-item]
+
+    first = {h.name: h.version for h in await router.health()}
+    assert first == {"antigravity": "1.0.0", "codex": "2.0.0"}
+    assert (agy.probes, codex.probes) == (1, 1)
+
+    agy.version = "1.1.0"
+    router.invalidate_probe("antigravity")
+    after_one = {h.name: h.version for h in await router.health()}
+    assert after_one == {"antigravity": "1.1.0", "codex": "2.0.0"}
+    assert (agy.probes, codex.probes) == (2, 1), (
+        "only the invalidated runtime re-probed"
+    )
+
+    router.invalidate_probe()
+    await router.health()
+    assert (agy.probes, codex.probes) == (3, 2), (
+        "invalidate_probe() drops every runtime"
+    )
+
+    # An in-flight probe started before invalidation must not cache the old version.
+    agy.wait = True
+    in_flight = asyncio.create_task(router.health(fresh=True))
+    await started.wait()
+    agy.version = "1.2.0"
+    agy.wait = False
+    router.invalidate_probe("antigravity")
+    release.set()
+    stale = {h.name: h.version for h in await in_flight}
+    assert stale["antigravity"] == "1.1.0"
+
+    fresh = {h.name: h.version for h in await router.health()}
+    assert fresh["antigravity"] == "1.2.0"
+    assert agy.probes == 5
+
+
 async def test_a_persons_default_picks_the_agent_and_its_account() -> None:
     """A person chooses what their requests try first among the service's agents
     and their own: the service's account of an agent they also run on their own,
