@@ -16,6 +16,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import sys
+
+import pytest
+
 from auto_maintainer.subproc import run
 
 
@@ -42,3 +48,25 @@ async def test_a_failing_listener_never_stops_the_run_and_timeouts_still_kill() 
         ["bash", "-c", "echo start; sleep 30"], timeout=0.5, on_line=broken
     )
     assert slow.timed_out and slow.stdout == "start\n"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="checks /proc")
+async def test_cancelling_run_kills_the_subprocess_group() -> None:
+    started = asyncio.Event()
+    pid_box: list[int] = []
+
+    async def hear(line: str) -> None:
+        if line.isdigit():
+            pid_box.append(int(line))
+            started.set()
+
+    task = asyncio.create_task(
+        run(["bash", "-c", "echo $$; sleep 60"], timeout=60, on_line=hear)
+    )
+    await asyncio.wait_for(started.wait(), 5)
+    pid = pid_box[0]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # The process group is killed and reaped before CancelledError propagates.
+    assert not os.path.exists(f"/proc/{pid}")

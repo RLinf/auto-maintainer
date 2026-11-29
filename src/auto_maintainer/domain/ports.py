@@ -634,6 +634,11 @@ class LabHost(Protocol):
 
     async def gpu_status(self) -> list[GpuStatus]: ...
 
+    async def reset(self) -> None:
+        """Drop any cached transport state (such as a shared SSH ControlMaster) so
+        the next command connects fresh."""
+        ...
+
 
 @runtime_checkable
 class Notifier(Protocol):
