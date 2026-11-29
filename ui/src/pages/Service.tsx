@@ -96,8 +96,8 @@ export default function ServicePage() {
             <Icon name="server" size={15} />
             {t("Running")}
           </span>
-          <span className="tile-value" style={{ fontSize: 22 }}>
-            <code style={{ fontSize: 20 }}>{s ? s.running_sha.slice(0, 10) : "—"}</code>
+          <span className="tile-value tile-sha">
+            <code>{s ? s.running_sha.slice(0, 10) : "—"}</code>
           </span>
           <span className="tile-foot">
             {s?.branch ?? "—"}
@@ -130,7 +130,7 @@ export default function ServicePage() {
           title={t("Updates")}
           aside={
             v.can_approve && s ? (
-              <span className="row" style={{ gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
+              <span className="row service-update-aside">
                 <DeployChecksSelect compact />
                 {s.upstream_sha && s.pending.length > 0 && (
                   <button
@@ -157,7 +157,7 @@ export default function ServicePage() {
           ) : (
             <div className="list">
               {s.pending.map((c) => (
-                <div key={c.sha} className="list-row">
+                <div key={c.sha} className="list-row service-commit-row">
                   <code>{c.sha.slice(0, 8)}</code>
                   <span className="main">
                     <span className="t">{c.subject}</span>
@@ -177,7 +177,7 @@ export default function ServicePage() {
                 const base = p.base ?? v.branch ?? "main";
                 const conflicting = !!p.conflicting;
                 return (
-                  <div key={p.number} className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div key={p.number} className="list-row service-pr-row">
                     <Icon name="merge" />
                     <span className="main">
                       <a className="t" href={p.url} target="_blank" rel="noreferrer">
@@ -188,18 +188,22 @@ export default function ServicePage() {
                         {conflicting ? ` · ${t("conflicts with")} ${base}` : ""}
                       </span>
                     </span>
-                    {conflicting && <Status value="conflict" />}
-                    {v.can_approve && (
-                      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                        <ServiceMergeBaseButton number={p.number} base={base} conflicting={conflicting} size="sm" />
-                        <button
-                          className={conflicting ? "sm" : "sm primary"}
-                          disabled={merge.isPending || conflicting}
-                          title={conflicting ? `${t("conflicts with")} ${base}` : undefined}
-                          onClick={() => merge.mutate(p.number, { onSuccess: () => toast({ title: `#${p.number} ${t("merged")}`, icon: "merge" }) })}
-                        >
-                          {t("Approve and merge")}
-                        </button>
+                    {(conflicting || v.can_approve) && (
+                      <div className="row service-pr-actions">
+                        {conflicting && <Status value="conflict" />}
+                        {v.can_approve && (
+                          <>
+                            <ServiceMergeBaseButton number={p.number} base={base} conflicting={conflicting} size="sm" />
+                            <button
+                              className={conflicting ? "sm" : "sm primary"}
+                              disabled={merge.isPending || conflicting}
+                              title={conflicting ? `${t("conflicts with")} ${base}` : undefined}
+                              onClick={() => merge.mutate(p.number, { onSuccess: () => toast({ title: `#${p.number} ${t("merged")}`, icon: "merge" }) })}
+                            >
+                              {t("Approve and merge")}
+                            </button>
+                          </>
+                        )}
                       </div>
                     )}
                   </div>
@@ -251,25 +255,29 @@ function LogsSection() {
     if (el && live) el.scrollTop = el.scrollHeight;
   }, [lines.length, live]);
   return (
-    <section className="stack" style={{ gap: 10, marginTop: 18 }}>
-      <div className="row">
-        <h2>{t("Logs")}</h2>
-        {logs.data?.path && (
-          <code className="small muted ellipsis" title={logs.data.path} style={{ maxWidth: 260 }}>
-            {logs.data.path.split("/").pop()}
-          </code>
-        )}
+    <section className="stack logs-section" style={{ gap: 10 }}>
+      <div className="logs-head">
+        <div className="row logs-title" style={{ gap: 8 }}>
+          <h2>{t("Logs")}</h2>
+          {logs.data?.path && (
+            <code className="small muted ellipsis" title={logs.data.path} style={{ maxWidth: 260 }}>
+              {logs.data.path.split("/").pop()}
+            </code>
+          )}
+        </div>
         <span className="spacer" />
         <input placeholder={t("Filter")} value={filter} onChange={(e) => setFilter(e.target.value)} className="log-filter" />
-        <label className="row small" style={{ gap: 6 }}>
-          <input type="checkbox" checked={problems} onChange={(e) => setProblems(e.target.checked)} />
-          {t("Errors and warnings only")}
-        </label>
-        <label className="row small" style={{ gap: 6 }}>
-          <input type="checkbox" checked={requests} onChange={(e) => setRequests(e.target.checked)} />
-          {t("Show HTTP requests")}
-        </label>
-        <button className={`sm ${live ? "on" : ""}`} onClick={() => setLive(!live)}>
+        <div className="row logs-toggles">
+          <label className="row small" style={{ gap: 6 }}>
+            <input type="checkbox" checked={problems} onChange={(e) => setProblems(e.target.checked)} />
+            {t("Errors and warnings only")}
+          </label>
+          <label className="row small" style={{ gap: 6 }}>
+            <input type="checkbox" checked={requests} onChange={(e) => setRequests(e.target.checked)} />
+            {t("Show HTTP requests")}
+          </label>
+        </div>
+        <button className={`sm logs-live ${live ? "on" : ""}`} onClick={() => setLive(!live)}>
           <Icon name={live ? "pause" : "play"} size={13} />
           {live ? t("Pause") : t("Follow")}
         </button>

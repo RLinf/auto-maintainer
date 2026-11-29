@@ -83,7 +83,7 @@ export function Section({
 }) {
   return (
     <section className={`card ${flush ? "flush" : ""}`} data-tour={tour}>
-      <header className="card-head" style={flush ? { padding: "14px 18px 0" } : undefined}>
+      <header className="card-head">
         <div className="row" style={{ gap: 8 }}>
           <h2>{title}</h2>
           {hint && <span className="hint">{hint}</span>}

@@ -64,10 +64,10 @@ export function ForgesCard({ canChange }: { canChange: boolean }) {
       ) : (
         <div className="list">
           {q.data.forges.map((f) => (
-            <div key={f.id} className="list-row">
+            <div key={f.id} className="list-row forge-row">
               <span className="main">
-                <span className="t row" style={{ gap: 6 }}>
-                  <span className="mono">{f.id}</span>
+                <span className="row forge-title" style={{ gap: 6 }}>
+                  <span className="t mono">{f.id}</span>
                   <span className="pill">{KINDS[f.kind] ?? f.kind}</span>
                   {f.default && <span className="pill status-info">{t("default")}</span>}
                 </span>
