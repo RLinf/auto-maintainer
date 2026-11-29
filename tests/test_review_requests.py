@@ -727,6 +727,42 @@ async def test_an_agent_resolves_conflicts_and_the_merge_is_pushed_as_the_approv
     assert pushed["author"][0] == "maria"
 
 
+async def test_watched_repo_merge_base_still_blocks_steering_file_conflicts(
+    demo,
+) -> None:
+    """Conflicts in agent instruction files remain blocked on watched repositories."""
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h, app = demo
+    pr = h.forge.prs[(REPO, 42)]
+    h.forge.prs[(REPO, 42)] = pr.model_copy(update={"mergeable": Mergeable.CONFLICTING})
+    h.service.a.workspace.merge_conflicts = {  # type: ignore[attr-defined]
+        "AGENTS.md": "<<<<<<< HEAD\nour rule\n=======\nmain's rule\n>>>>>>> main\n"
+    }
+    h.service.a.workspace.merge_steering = ["AGENTS.md"]  # type: ignore[attr-defined]
+    await h.service.a.user_tokens.set("maria", UserToken(token="t"))
+    async with _as(app, "maria") as maria:
+        out = (await maria.post(f"/api/prs/{REPO}/42/merge-base", json={})).json()
+        assert out["run"] == "resolve"
+        await h.settle()
+        proposals = [
+            p
+            for p in (await maria.get("/api/proposals")).json()
+            if p["action"]["action"]["kind"] == "pr.fix"
+        ]
+    assert h.service.a.workspace.merge_allow_steering == [False]  # type: ignore[attr-defined]
+    assert proposals == []
+    assert not [t for t in h.runner.tasks if str(t.kind) == "fix"]
+    [job] = [
+        j
+        for j in await h.service.store.list_jobs(limit=20)
+        if j.playbook == "merge_base"
+    ]
+    assert job.status == "failed"
+    assert "files that steer coding agents" in (job.error or "")
+    assert job.result == {"steering": ["AGENTS.md"]}
+
+
 async def test_talking_with_the_merge_agent_changes_only_its_resolution(demo) -> None:
     """The conversation about a merge of the base changes the conflicted files'
     resolution on the pending draft; the draft stays a merge, and a file outside

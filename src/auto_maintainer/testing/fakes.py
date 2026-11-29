@@ -798,6 +798,8 @@ class FakeWorkspace:
         """Each conflicted file on each side of the merge, as git would record it."""
         self.merge_steering: list[str] = []
         """Conflicted files that steer coding agents (``MergeAttempt.steering``)."""
+        self.merge_allow_steering: list[bool] = []
+        """``allow_steering`` argument passed to each ``merge`` call."""
 
     async def prepare(
         self,
@@ -827,8 +829,11 @@ class FakeWorkspace:
     async def merge_base(self, path: Any, a: str, b: str) -> str | None:
         return "b" * 40
 
-    async def merge(self, path: Any, branch: str) -> MergeAttempt:
+    async def merge(
+        self, path: Any, branch: str, *, allow_steering: bool = False
+    ) -> MergeAttempt:
         self.merged.append(branch)
+        self.merge_allow_steering.append(allow_steering)
         for name, text in self.merge_conflicts.items():
             target = Path(path) / name
             target.parent.mkdir(parents=True, exist_ok=True)
