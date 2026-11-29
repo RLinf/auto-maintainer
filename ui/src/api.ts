@@ -117,6 +117,11 @@ export interface ServiceView {
     head_sha?: string;
     mergeable?: string;
     conflicting?: boolean;
+    ci_status?: "passed" | "failed" | "pending" | "unknown";
+    ci_failed?: string[];
+    ci_running?: string[];
+    ready_to_merge?: boolean;
+    merge_blocker?: string | null;
     self_improvement: boolean;
   }[];
   history?: { kind: string; status: string; summary: string; error: string | null; at: string | null }[];

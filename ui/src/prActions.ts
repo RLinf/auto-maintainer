@@ -219,3 +219,66 @@ export function fixableFindings(result: unknown): number {
   const r = (result ?? {}) as { findings?: unknown[]; new_findings?: unknown[]; statuses?: { status?: string }[] };
   return (r.findings?.length ?? 0) + (r.new_findings?.length ?? 0) + (r.statuses ?? []).filter((s) => s.status !== "resolved").length;
 }
+
+export type ServicePrCiStatus = "passed" | "failed" | "pending" | "unknown";
+
+export interface ServicePrMergeInput {
+  conflicting?: boolean;
+  ci_status?: ServicePrCiStatus;
+  ci_failed?: string[];
+  ci_running?: string[];
+  ready_to_merge?: boolean;
+  merge_blocker?: string | null;
+}
+
+export interface ServicePrMergeState {
+  ready: boolean;
+  conflicting: boolean;
+  ciStatus: ServicePrCiStatus;
+  ciPill: "passing" | "failed" | "running" | "pending";
+  ciLabel: string;
+  /** Short English i18n key explaining why CI blocks merging, or null when CI passed. */
+  reasonKey: string | null;
+  checkNames: string[];
+}
+
+/** Merge readiness and CI display state for a self-improvement PR on ``code_repo``. */
+export function describeServicePrMerge(pr: ServicePrMergeInput): ServicePrMergeState {
+  const conflicting = !!pr.conflicting;
+  const ciStatus: ServicePrCiStatus = pr.ci_status ?? "unknown";
+  const ready = !conflicting && (pr.ready_to_merge ?? ciStatus === "passed") && ciStatus === "passed";
+  if (ciStatus === "passed") {
+    return { ready, conflicting, ciStatus, ciPill: "passing", ciLabel: "CI passed", reasonKey: null, checkNames: [] };
+  }
+  if (ciStatus === "failed") {
+    return {
+      ready: false,
+      conflicting,
+      ciStatus,
+      ciPill: "failed",
+      ciLabel: "CI failed",
+      reasonKey: "CI checks failed",
+      checkNames: pr.ci_failed ?? [],
+    };
+  }
+  if (ciStatus === "pending") {
+    return {
+      ready: false,
+      conflicting,
+      ciStatus,
+      ciPill: "running",
+      ciLabel: "CI running",
+      reasonKey: "CI checks are still running",
+      checkNames: pr.ci_running ?? [],
+    };
+  }
+  return {
+    ready: false,
+    conflicting,
+    ciStatus,
+    ciPill: "pending",
+    ciLabel: "CI not passed",
+    reasonKey: "Waiting for CI checks to pass",
+    checkNames: [],
+  };
+}

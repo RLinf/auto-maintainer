@@ -122,7 +122,13 @@ from ..domain.review import (
     review_quality,
 )
 from ..domain.review_progress import checks_key, load_checks, review_progress
-from ..domain.run_ci import ci_view, latest_checks, plan_run_ci
+from ..domain.run_ci import (
+    ci_view,
+    latest_checks,
+    plan_run_ci,
+    service_pr_ci,
+    service_pr_merge_blocker,
+)
 from ..domain.scoring import Evaluation, priority_key, recompute
 from ..domain.secrets import redact_secrets
 from ..domain.snapshot import (
@@ -4290,8 +4296,11 @@ def build_router() -> APIRouter:
         owner = await shows_owner(service, user.login)
         allowed, reason = owner.allowed, "" if owner.allowed else owner.reason
         status = await service.a.updater.status() if service.a.updater else None
-        prs = [
-            {
+
+        def _service_pr(pr: PrSnapshot) -> dict[str, Any]:
+            ci = service_pr_ci(pr)
+            blocker = service_pr_merge_blocker(pr)
+            return {
                 "number": pr.number,
                 "title": pr.title,
                 "author": pr.author,
@@ -4301,9 +4310,17 @@ def build_router() -> APIRouter:
                 "head_sha": pr.head_sha,
                 "mergeable": pr.mergeable,
                 "conflicting": pr.mergeable == Mergeable.CONFLICTING,
+                "ci_status": ci.status,
+                "ci_failed": ci.failed,
+                "ci_running": ci.running,
+                "ready_to_merge": blocker is None,
+                "merge_blocker": blocker,
                 "self_improvement": pr.head_ref.startswith("am/self/")
                 and pr.head_repo in (None, "", repo),
             }
+
+        prs = [
+            _service_pr(pr)
             # Kept half a minute: the page reloads after each action it runs.
             for pr in await service.view_cached(
                 ("service_prs", repo),
@@ -4416,12 +4433,9 @@ def build_router() -> APIRouter:
         pr = await service.a.forge.get_pr(repo, number)
         if pr is None or pr.state != PrState.OPEN:
             raise HTTPException(404, f"{repo}#{number} is not an open PR")
-        if pr.mergeable == Mergeable.CONFLICTING:
-            raise HTTPException(
-                409,
-                f"{repo}#{number} conflicts with {pr.base_ref}; "
-                f"resolve conflicts with {pr.base_ref} first",
-            )
+        blocker = service_pr_merge_blocker(pr)
+        if blocker is not None:
+            raise HTTPException(409, blocker)
         action = make_action(
             ActionKind.CODE_MERGE,
             repo,

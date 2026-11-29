@@ -65,11 +65,11 @@ from ..domain.memory import MemoryChange, MemoryChangeState
 from ..domain.ports import ReviewCommentSpec
 from ..domain.profile import RepoProfile
 from ..domain.records import AuditEntry, ChatMessage, ReviewRecord
+from ..domain.run_ci import service_pr_merge_blocker
 from ..domain.snapshot import (
     FAILED_CONCLUSIONS,
     CheckRun,
     CiVerdict,
-    Mergeable,
     PrSnapshot,
     ci_verdict,
 )
@@ -1141,11 +1141,10 @@ async def _code_merge(
         raise RuntimeError("no code repo is configured")
     p = CodeMergePayload.model_validate(action.payload)
     current = pr or await x.reader.get_pr(x.code_repo, p.number)
-    if current is not None and current.mergeable == Mergeable.CONFLICTING:
-        raise NotWritten(
-            f"{x.code_repo}#{p.number} conflicts with {current.base_ref}; "
-            f"resolve conflicts with {current.base_ref} first"
-        )
+    if current is not None:
+        blocker = service_pr_merge_blocker(current)
+        if blocker is not None:
+            raise NotWritten(blocker)
     sha = await x.writer.merge_service_pr(x.code_repo, p.number, p.method)
     return {"sha": sha, "approved_by": p.approved_by}
 
