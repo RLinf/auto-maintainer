@@ -1312,3 +1312,42 @@ async def test_settings_and_personal_agents_expose_choices_and_save_model_and_ef
             "effort": "medium",
             "options": {},
         }
+
+
+async def test_pypi_mirror_setting_validates_and_applies_live(demo) -> None:
+    h, app = demo
+
+    class _Box:
+        pypi_mirror: str | None = None
+
+    class _Starter:
+        sandbox = _Box()
+
+    h.service.a.agent_sandbox = _Starter()
+    h.service.a.sandbox.pypi_mirror = None  # type: ignore[attr-defined]
+    h.service.a.updater.pypi_mirror = None  # type: ignore[union-attr]
+    mirror = "https://pypi.tuna.tsinghua.edu.cn/simple"
+
+    async with _client(app, "maria") as maria:
+        bad = await maria.put(
+            "/api/settings/pypi-mirror", json={"url": "https://user:pass@mirror/simple"}
+        )
+        assert bad.status_code == 422, bad.text
+        not_url = await maria.put(
+            "/api/settings/pypi-mirror", json={"url": "not-a-url"}
+        )
+        assert not_url.status_code == 422, not_url.text
+        ok = await maria.put("/api/settings/pypi-mirror", json={"url": f" {mirror} "})
+        assert ok.status_code == 200 and ok.json()["approved"] is True
+        view = (await maria.get("/api/settings")).json()
+        assert view["system"]["pypi_mirror"] == mirror
+        assert "pypi_mirror" in view["system"]["from_settings"]
+        assert h.service.settings.pypi_mirror == mirror
+        assert h.service.a.agent_sandbox.sandbox.pypi_mirror == mirror
+        assert h.service.a.sandbox.pypi_mirror == mirror  # type: ignore[attr-defined]
+        assert h.service.a.updater.pypi_mirror == mirror  # type: ignore[union-attr]
+
+        cleared = await maria.put("/api/settings/pypi-mirror", json={"url": ""})
+        assert cleared.status_code == 200 and cleared.json()["approved"] is True
+        assert h.service.settings.pypi_mirror is None
+        assert h.service.a.updater.pypi_mirror is None  # type: ignore[union-attr]

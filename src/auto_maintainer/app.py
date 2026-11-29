@@ -42,7 +42,12 @@ from .domain import forges
 from .domain.clock import SystemClock
 from .domain.profile import Route
 from .domain.records import AgentRunRecord
-from .domain.settings import ProviderBinding, RuntimeConfig, UserToken
+from .domain.settings import (
+    ProviderBinding,
+    RuntimeConfig,
+    UserToken,
+    effective_pypi_mirror,
+)
 from .forges.base import ForgeSite
 from .forges.registry import kind as forge_kind
 from .forges.router import ForgeRouter
@@ -145,6 +150,8 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
         host.sandbox = host.sandbox.model_copy(update=values)
         save_host_config(host)
 
+    host_mirror = effective_pypi_mirror(parent=os.environ)
+    uv_cache = data / "sandbox" / "uv-cache"
     starter = SandboxStarter(
         ContainerSandbox(
             cfg.sandbox.image or image_tag(),
@@ -159,6 +166,8 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
             # Every checkout an agent works in is a worktree of a mirror here
             # (``GitWorkspace.mirror``).
             git_roots=[data / "mirrors"],
+            uv_cache=uv_cache,
+            pypi_mirror=host_mirror,
         ),
         lambda: router.runtimes,
         enabled=cfg.sandbox.enabled,
@@ -275,6 +284,7 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
             source=code_source,
             repo=cfg.code_repo or "origin",
             test_command=cfg.self_update.test_command,
+            pypi_mirror=host_mirror,
         )
         if cfg.code_repo and (checkout / ".git").exists()
         else None
@@ -304,7 +314,12 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
         store=store,
         agents=router,
         workspace=workspace,
-        sandbox=ContainedSandbox(starter, LocalSandbox(), data / "sandbox"),
+        sandbox=ContainedSandbox(
+            starter,
+            LocalSandbox(pypi_mirror=host_mirror),
+            data / "sandbox",
+            pypi_mirror=host_mirror,
+        ),
         notifier=WebhookNotifier(channels),
         clock=clock,
         labs=labs,
@@ -349,6 +364,7 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
         standby=cfg.standby,
         code_branch=cfg.self_update.branch,
         owner=cfg.owner,
+        pypi_mirror=host_mirror,
     )
     service = Service(adapters, settings)
     # A review's agent starts the skill's reproduction through its session's socket.

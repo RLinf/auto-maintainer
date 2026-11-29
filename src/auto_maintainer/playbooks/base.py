@@ -182,6 +182,8 @@ class ServiceInfo:
     can_post_as: Callable[[str], Awaitable[bool]] | None = None
     """Whether a person signed in in a way that lets the service act as them
     (``Service.can_post_as``): a step only they may take waits for that."""
+    pypi_mirror: str | None = None
+    """PyPI simple index URL for Python dependencies, when configured."""
 
 
 class LabSessionControl(Protocol):

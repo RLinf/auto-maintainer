@@ -401,6 +401,140 @@ class SystemSettings(BaseModel):
     deploy_checks: DeployChecks | None = None
     """How a deploy of the service's own code checks the commit first
     (``DEPLOY_CHECKS``); unset tests it on this host (``local``)."""
+    pypi_mirror: str | None = None
+    """PyPI simple index URL (such as ``https://pypi.tuna.tsinghua.edu.cn/simple``)
+    used when installing Python dependencies for checks, deploys, and agents; unset
+    keeps the host's ``UV_DEFAULT_INDEX`` / ``PIP_INDEX_URL`` or official PyPI."""
+
+    @field_validator("pypi_mirror")
+    @classmethod
+    def _pypi_mirror(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not v:
+            return None
+        if not re.match(r"^https?://[^\s/@]+(/\S*)?$", v):
+            raise ValueError("must be an http(s) URL without credentials in it")
+        return v
+
+
+PROXY_ENV_NAMES: tuple[str, ...] = (
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+)
+"""Proxy and CA environment variables forwarded to sandboxed commands."""
+
+PYPI_ENV_NAMES: tuple[str, ...] = (
+    "UV_DEFAULT_INDEX",
+    "UV_INDEX_URL",
+    "UV_EXTRA_INDEX_URL",
+    "UV_INDEX",
+    "UV_INDEX_STRATEGY",
+    "UV_PYTHON_INSTALL_MIRROR",
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+    "PIP_TRUSTED_HOST",
+)
+"""Python package index and mirror environment variables forwarded to agents and
+sandboxed commands."""
+
+DEFAULT_PYPI_URL = "https://pypi.org/simple"
+UV_OFFLINE_SYNC: tuple[str, ...] = ("uv", "sync", "--frozen", "--offline")
+UV_MIRROR_REQ = ".venv/.am-requirements.txt"
+
+
+def effective_pypi_mirror(
+    mirror: str | None = None, parent: Mapping[str, str] | None = None
+) -> str | None:
+    """The configured PyPI mirror URL, else one from ``parent``'s index variables;
+    ``None`` when unset or pointing at official PyPI."""
+    raw = (
+        mirror
+        or (parent or {}).get("UV_DEFAULT_INDEX")
+        or (parent or {}).get("UV_INDEX_URL")
+        or (parent or {}).get("PIP_INDEX_URL")
+    )
+    if not raw:
+        return None
+    url = raw.strip()
+    if not url or url.rstrip("/") == DEFAULT_PYPI_URL:
+        return None
+    return url
+
+
+def pypi_env(
+    mirror: str | None = None, parent: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Proxy and Python package index variables from ``parent``, overridden by
+    ``mirror`` when set. Clears deprecated ``UV_INDEX_URL`` when ``mirror`` sets
+    ``UV_DEFAULT_INDEX`` so they do not conflict."""
+    env: dict[str, str] = {}
+    if parent is not None:
+        for name in (*PROXY_ENV_NAMES, *PYPI_ENV_NAMES):
+            if name in parent:
+                env[name] = parent[name]
+    if mirror:
+        url = mirror.strip()
+        if url:
+            env["UV_DEFAULT_INDEX"] = url
+            env["PIP_INDEX_URL"] = url
+            env.pop("UV_INDEX_URL", None)
+    return env
+
+
+def uv_mirror_prep() -> list[list[str]]:
+    """Commands that create ``.venv`` and export the frozen lockfile with hashes."""
+    return [
+        ["uv", "venv", "--allow-existing", ".venv"],
+        [
+            "uv",
+            "export",
+            "--frozen",
+            "--no-emit-project",
+            "--no-annotate",
+            "-o",
+            UV_MIRROR_REQ,
+        ],
+    ]
+
+
+def uv_mirror_install(mirror: str) -> list[tuple[list[str], list[str]]]:
+    """``(offline_argv, online_argv)`` pairs that sync ``.venv`` from ``UV_MIRROR_REQ``
+    and install the project editable through ``mirror`` without touching ``uv.lock``."""
+    steps = [
+        [
+            "uv",
+            "pip",
+            "sync",
+            "--python",
+            ".venv/bin/python",
+            "--default-index",
+            mirror,
+            UV_MIRROR_REQ,
+        ],
+        [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            ".venv/bin/python",
+            "--default-index",
+            mirror,
+            "--no-deps",
+            "-e",
+            ".",
+        ],
+    ]
+    return [([*argv[:3], "--offline", *argv[3:]], argv) for argv in steps]
 
 
 class TokenLimit(BaseModel):

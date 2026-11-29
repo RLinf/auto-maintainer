@@ -32,6 +32,7 @@ from typing import Any
 
 from ..domain.forges import fs_parts, slug
 from ..domain.ports import CommandResult, ConflictSides, MergeAttempt, WorkChanges
+from ..domain.settings import pypi_env
 from ..subproc import ProcError, run
 
 log = logging.getLogger(__name__)
@@ -790,6 +791,9 @@ class LocalSandbox:
     which its maintainers reviewed, run here.
     """
 
+    def __init__(self, *, pypi_mirror: str | None = None) -> None:
+        self.pypi_mirror = pypi_mirror
+
     async def run(
         self,
         argv: list[str],
@@ -810,6 +814,11 @@ class LocalSandbox:
                 "UV_CACHE_DIR": os.environ.get(
                     "UV_CACHE_DIR", str(Path.home() / ".cache" / "uv")
                 ),
+                "UV_PYTHON_INSTALL_DIR": os.environ.get(
+                    "UV_PYTHON_INSTALL_DIR",
+                    str(Path.home() / ".local" / "share" / "uv" / "python"),
+                ),
+                **pypi_env(self.pypi_mirror, os.environ),
             }
             base.update(env or {})
             result = await run(argv, cwd=cwd, env=base, timeout=timeout)

@@ -1248,6 +1248,8 @@ export interface SettingsView {
     agent_slots_in_use: { people: number; service: number };
     /** How a deploy of the service's code checks the commit first. */
     deploy_checks?: "ci" | "local" | "none";
+    /** PyPI simple index URL for Python dependencies, or null for the host default. */
+    pypi_mirror?: string | null;
     from_settings: string[];
   };
   host: {

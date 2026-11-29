@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from ..domain.ports import CommandResult
+from ..domain.settings import pypi_env
 from ..subproc import run
 
 log = logging.getLogger(__name__)
@@ -168,6 +169,9 @@ class ContainerSandbox:
         home: The home folder path agents see; the host's own by default.
         git_roots: Where the repositories of the checkouts agents work in are (the
             workspace's mirrors): a checkout's git metadata is mounted only from there.
+        uv_cache: Shared ``uv`` package cache mounted only for self-improvement runs
+            (``use_uv_cache=True``), never for untrusted repository tasks.
+        pypi_mirror: PyPI simple index URL passed into containers when configured.
     """
 
     def __init__(
@@ -185,6 +189,8 @@ class ContainerSandbox:
         installs: Path | None = None,
         home: Path | None = None,
         git_roots: Sequence[Path] = (),
+        uv_cache: Path | None = None,
+        pypi_mirror: str | None = None,
     ) -> None:
         self.image = image
         self.git_roots = list(git_roots)
@@ -200,6 +206,8 @@ class ContainerSandbox:
         """Where the dashboard installs agent CLIs (``agents/install.py``); a CLI
         from there runs in place, with its folder mounted read-only."""
         self.home = home or Path.home()
+        self.uv_cache = uv_cache
+        self.pypi_mirror = pypi_mirror
 
     async def ready(self) -> bool:
         """Whether docker answers and the image is there."""
@@ -249,6 +257,7 @@ class ContainerSandbox:
         ro: Sequence[Path] = (),
         home_paths: Sequence[str] = (),
         home_source: Path | None = None,
+        use_uv_cache: bool = False,
     ) -> Prepared:
         """The ``docker run`` that runs ``argv`` (whose first word is ``binary``) for
         one agent run, with ``env`` inside the container. ``home_paths`` come from
@@ -271,6 +280,9 @@ class ContainerSandbox:
             source = (home_source or self.home) / rel
             if source.exists():
                 binds.append((source, str(self.home / rel), False))
+        if use_uv_cache and self.uv_cache is not None:
+            self.uv_cache.mkdir(parents=True, exist_ok=True)
+            binds.append((self.uv_cache, str(self.uv_cache), False))
         binds += [(p, str(p), False) for p in rw if p.exists()]
         binds += [(p, str(p), True) for p in [*ro, *self.mounts] if p.exists()]
         real = Path(os.path.realpath(binary))
@@ -301,6 +313,11 @@ class ContainerSandbox:
             "PATH": f"{bin_dir}:{PATH}" if bin_dir.is_dir() else PATH,
         }
         inner = {k: v for k, v in env.items() if k not in plain}
+        if use_uv_cache and self.uv_cache is not None:
+            inner.setdefault("UV_CACHE_DIR", str(self.uv_cache))
+        if self.pypi_mirror:
+            inner.update(pypi_env(self.pypi_mirror))
+            inner.pop("UV_INDEX_URL", None)
         if lab_socket:
             inner["AM_LAB_SOCKET"] = LAB_SOCKET
         else:
@@ -495,10 +512,24 @@ class ContainedSandbox:
             share (``uv``), so a second run of the tests does not download again.
     """
 
-    def __init__(self, starter: SandboxStarter, fallback: Any, root: Path) -> None:
+    def __init__(
+        self,
+        starter: SandboxStarter,
+        fallback: Any,
+        root: Path,
+        *,
+        pypi_mirror: str | None = None,
+    ) -> None:
         self.starter = starter
         self.fallback = fallback
         self.root = root
+        self.pypi_mirror = pypi_mirror
+
+    def set_pypi_mirror(self, mirror: str | None) -> None:
+        """Apply a new PyPI mirror to container checks and the host fallback."""
+        self.pypi_mirror = mirror
+        if hasattr(self.fallback, "pypi_mirror"):
+            self.fallback.pypi_mirror = mirror
 
     async def run(
         self,
@@ -519,7 +550,13 @@ class ContainedSandbox:
         run_dir.mkdir(parents=True)
         cache = self.root / "uv-cache"
         cache.mkdir(parents=True, exist_ok=True)
-        inner = {"LANG": "C.UTF-8", "UV_CACHE_DIR": str(cache), **(env or {})}
+        mirror = self.pypi_mirror or getattr(self.starter.sandbox, "pypi_mirror", None)
+        inner = {
+            "LANG": "C.UTF-8",
+            **pypi_env(mirror, os.environ),
+            "UV_CACHE_DIR": str(cache),
+            **(env or {}),
+        }
         box = self.starter.sandbox
         prepared = box.prepare(
             name, Path(cwd), run_dir, binary, argv, inner, rw=[cache]

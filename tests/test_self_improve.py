@@ -838,3 +838,52 @@ async def test_self_improve_never_uses_requesters_token_when_someone_else_approv
     assert record.status == ActionStatus.EXECUTED
     assert record.post_as is None
     assert "posted_as" not in record.external_ref
+
+
+async def test_self_improve_syncs_through_pypi_mirror_when_configured(
+    h: Harness,
+) -> None:
+    """With ``system.pypi_mirror`` set, self-improvement passes mirror env to the
+    agent, instructs ``uv run --frozen``, and pre-syncs ``.venv`` through the mirror
+    (trying ``--offline`` first) before running checks."""
+    mirror = "https://mirror.example/simple"
+    h.memory.files["config/service.yaml"] = f"system:\n  pypi_mirror: {mirror}\n"
+    await h.service.reload_settings()
+    h.runner.on("self_improve", _implement)
+    # Pre-agent sync: offline fails -> venv + export succeed -> pip sync offline fails
+    # -> pip sync online succeeds -> pip install offline succeeds.
+    # Pre-checks sync: offline succeeds immediately (already synced).
+    # Then TESTS, LINT, FORMAT succeed.
+    h.sandbox.results = [
+        _failing("not synced yet"),  # pre-agent: uv sync --frozen --offline
+        CommandResult(exit_code=0),  # uv venv --allow-existing .venv
+        CommandResult(exit_code=0),  # uv export --frozen ...
+        _failing("cache miss"),  # uv pip sync --offline ...
+        CommandResult(exit_code=0),  # uv pip sync --default-index <mirror> ...
+        CommandResult(exit_code=0),  # uv pip install --offline ...
+        CommandResult(exit_code=0),  # pre-checks: uv sync --frozen --offline
+        CommandResult(exit_code=0),  # TESTS
+        CommandResult(exit_code=0),  # LINT
+        CommandResult(exit_code=0),  # FORMAT
+    ]
+    await _improve(h)
+
+    [edit] = [
+        t
+        for t in h.runner.tasks
+        if t.kind == "self_improve" and t.mode == "workspace_write"
+    ]
+    assert edit.env["UV_DEFAULT_INDEX"] == mirror
+    assert edit.env["PIP_INDEX_URL"] == mirror
+    assert "uv run --frozen pytest" in edit.prompt
+    assert any(
+        cmd[:3] == ["uv", "pip", "sync"]
+        and "--offline" not in cmd
+        and "--default-index" in cmd
+        and mirror in cmd
+        for cmd in h.sandbox.runs
+    )
+    assert (
+        TESTS in h.sandbox.runs and LINT in h.sandbox.runs and FORMAT in h.sandbox.runs
+    )
+    assert len(h.forge.writes_of("create_service_pr")) == 1
