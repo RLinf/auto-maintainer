@@ -258,7 +258,7 @@ class MergePlaybook(Playbook):
             return PlaybookResult(result={"done": "scheduled again since"})
         if arm is None or event.kind == EventKind.MERGE_DISARMED:
             return await self._leave(ctx, profile, repo, number)
-        pr = await ctx.forge.get_pr(repo, number)
+        pr = await ctx.read_pr(repo, number)
         if pr is None or pr.state != PrState.OPEN:
             await ctx.store.delete_arm(repo, number)
             return await self._leave(
@@ -1030,11 +1030,7 @@ class MergePlaybook(Playbook):
             actions = await self._look_into(
                 ctx, profile, pr, arm, state, what, minutes, step
             )
-        detail = state.finding or (
-            f"{view.passed} passed, {view.running} running"
-            if phase == "running"
-            else what
-        )
+        detail = state.finding or ("" if phase == "running" else what)
         await self._set(ctx, profile, info, pr, state, phase, detail)
         # Read again at the limit, and frequently while CI is running so mid-run
         # failures are caught promptly even without a webhook.
@@ -1418,7 +1414,7 @@ class MergePlaybook(Playbook):
         state.finding = found.cause + (
             f" {found.for_maintainer}" if found.for_maintainer else ""
         )
-        fresh = await ctx.forge.get_pr(pr.repo, pr.number)
+        fresh = await ctx.read_pr(pr.repo, pr.number)
         if fresh is not None:
             if not same_commit(fresh.head_sha, pr.head_sha):
                 return []

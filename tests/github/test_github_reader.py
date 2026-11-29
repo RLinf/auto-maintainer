@@ -159,6 +159,66 @@ async def test_list_open_prs_fetches_only_changed(client, router):
     assert "p42: pullRequest(number: 42)" in full_queries[0]
 
 
+async def test_get_pr_updates_cached_snapshot_for_list_open_prs(client, router):
+    """A direct ``get_pr`` refreshes the cached snapshot for ``list_open_prs``,
+    so a later poll whose check-suite light fingerprint did not change does not
+    overwrite the fresher check counts backwards."""
+    suite = [{"updatedAt": "2026-10-02T09:10:00Z", "status": "IN_PROGRESS"}]
+    full_queries: list[str] = []
+    e2e_done = [False]
+
+    def pr_node() -> dict:
+        node = load_fixture("pr_node.json")
+        if e2e_done[0]:
+            for cs in node["headCommit"]["nodes"][0]["commit"]["checkSuites"]["nodes"]:
+                for cr in cs["checkRuns"]["nodes"]:
+                    if cr["name"] == "e2e":
+                        cr["status"] = "COMPLETED"
+                        cr["conclusion"] = "SUCCESS"
+        return node
+
+    def graphql(request: httpx.Request) -> httpx.Response:
+        query = json.loads(request.content)["query"]
+        if "pullRequests(states: OPEN" in query:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "repository": {
+                            "pullRequests": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [_light(42, "2026-10-02T09:30:00Z", suite)],
+                            }
+                        }
+                    }
+                },
+            )
+        full_queries.append(query)
+        return httpx.Response(200, json={"data": {"repository": {"p42": pr_node()}}})
+
+    router.post("/graphql").mock(side_effect=graphql)
+    reader = GitHubReader(client)
+    [initial] = await reader.list_open_prs("acme/widget")
+    assert next(c for c in initial.checks if c.name == "e2e").status == (
+        CheckStatus.IN_PROGRESS
+    )
+    assert len(full_queries) == 1
+
+    e2e_done[0] = True
+    fresh = await reader.get_pr("acme/widget", 42)
+    assert fresh is not None
+    assert next(c for c in fresh.checks if c.name == "e2e").status == (
+        CheckStatus.COMPLETED
+    )
+    assert len(full_queries) == 2
+
+    [after] = await reader.list_open_prs("acme/widget")
+    assert next(c for c in after.checks if c.name == "e2e").status == (
+        CheckStatus.COMPLETED
+    )
+    assert len(full_queries) == 2, "light fingerprint unchanged, served updated cache"
+
+
 async def test_list_open_prs_refetches_after_cache_age(client, router):
     now = [1000.0]
 

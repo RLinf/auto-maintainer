@@ -787,7 +787,12 @@ class GitHubReader:
         return [cache[n][2] for n in sorted(fingerprints) if n in cache]
 
     async def get_pr(self, repo: str, number: int) -> PrSnapshot | None:
-        return (await self._fetch_prs(repo, [number])).get(number)
+        pr = (await self._fetch_prs(repo, [number])).get(number)
+        if pr is not None:
+            cache = self._snapshots.get(repo)
+            if cache is not None and number in cache:
+                cache[number] = (cache[number][0], self._clock(), pr)
+        return pr
 
     async def _fetch_prs(self, repo: str, numbers: list[int]) -> dict[int, PrSnapshot]:
         owner, name = _split(repo)

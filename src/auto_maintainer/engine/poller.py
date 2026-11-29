@@ -306,12 +306,23 @@ class Poller:
             await self.store.save_repo(record)
         for event in events:
             await self.bus.publish(event)
-        notify = getattr(self.bus, "notify", None)
-        if saved and callable(notify):
+        if saved:
             # Dashboards show more than what starts playbooks (a resolved thread, a
             # review asked for): one notice per poll that the repository's PRs changed.
-            notify(Event(kind=EventKind.PR_REFRESHED, repo=repo, source="poller"))
+            self._notify_refreshed(repo)
         return events
+
+    def _notify_refreshed(self, repo: str, number: int | None = None) -> None:
+        notify = getattr(self.bus, "notify", None)
+        if callable(notify):
+            notify(
+                Event(
+                    kind=EventKind.PR_REFRESHED,
+                    repo=repo,
+                    number=number,
+                    source="poller",
+                )
+            )
 
     async def poll_pr(self, repo: str, number: int) -> list[Event]:
         """Refresh one PR's snapshot now, as the next poll would, and publish what
@@ -320,22 +331,64 @@ class Poller:
         async with self._lock(repo):
             return await self._poll_pr(repo, number)
 
+    async def fetch_pr(
+        self,
+        repo: str,
+        number: int,
+        *,
+        only_existing: bool = False,
+        before_publish: Callable[[list[Event]], None] | None = None,
+    ) -> PrSnapshot | None:
+        """Read ``repo#number`` from the forge under the repository's poll lock,
+        update the stored snapshot as ``poll_pr`` does, and return the snapshot.
+
+        With ``only_existing``, snapshots of PRs not yet stored are left for the
+        repository poll to discover, so a playbook read never emits ``pr.opened``.
+        ``before_publish`` runs before the diff's events are queued on the bus, so a
+        caller already acting on the snapshot can avoid waking itself on them."""
+        async with self._lock(repo):
+            fresh = await self.forge.get_pr(repo, number)
+            if fresh is None:
+                return None
+            await self._record_pr(
+                fresh, only_existing=only_existing, before_publish=before_publish
+            )
+            return fresh
+
     async def _poll_pr(self, repo: str, number: int) -> list[Event]:
-        profile = await self.profiles.active(repo)
-        prefix = profile.comments.command_prefix if profile else "/am"
         fresh = await self.forge.get_pr(repo, number)
         if fresh is None:
             return []
-        old = await self.store.get_snapshot(repo, number)
-        await sync_roles(self.store, fresh)
+        return await self._record_pr(fresh)
+
+    async def _record_pr(
+        self,
+        fresh: PrSnapshot,
+        *,
+        only_existing: bool = False,
+        before_publish: Callable[[list[Event]], None] | None = None,
+    ) -> list[Event]:
+        profile = await self.profiles.active(fresh.repo)
+        prefix = profile.comments.command_prefix if profile else "/am"
+        old = await self.store.get_snapshot(fresh.repo, fresh.number)
+        if only_existing and old is None:
+            return []
+        changed = await sync_roles(self.store, fresh)
         if old is not None and old.fingerprint() == fresh.fingerprint():
             if old != fresh:
                 await self.store.save_snapshot(fresh)
+                changed = True
+            if changed:
+                self._notify_refreshed(fresh.repo, fresh.number)
             return []
         events = diff_snapshots(old, fresh, self.service_login, prefix)
         await self.store.save_snapshot(fresh)
+        if before_publish is not None and events:
+            before_publish(events)
         for event in events:
             await self.bus.publish(event)
+        if not events:
+            self._notify_refreshed(fresh.repo, fresh.number)
         return events
 
     async def _file_hashes(self, repo: str) -> dict[str, str]:
