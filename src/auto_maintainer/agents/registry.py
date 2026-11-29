@@ -83,9 +83,9 @@ def build_runtime(
     """
     cls = ADAPTERS[config.adapter]
     if provider is not None:
+        if provider.api_key:
+            register_secret(provider.api_key)
         provider = bind(provider, config.adapter, config.model)
-    if provider is not None and provider.api_key:
-        register_secret(provider.api_key)
     kwargs: dict[str, Any] = {
         "runs_dir": runs_dir,
         "provider": provider,

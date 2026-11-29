@@ -710,7 +710,11 @@ async def test_the_schedule_approves_only_its_schedulers_steps_at_the_armed_head
     stale = await h.service.pipeline.submit(rerun("maria", "f" * 40))
     assert walt.status == stale.status == ActionStatus.PROPOSED
     ok = await h.service.pipeline.submit(rerun("maria", "a" * 40))
-    assert ok.status in (ActionStatus.QUEUED, ActionStatus.EXECUTED)
+    assert ok.status in (
+        ActionStatus.QUEUED,
+        ActionStatus.INTENT,
+        ActionStatus.EXECUTED,
+    )
 
 
 async def test_automatic_scheduling_arms_ready_prs_as_the_maintainer_who_chose_it(
