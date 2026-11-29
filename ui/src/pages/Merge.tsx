@@ -177,6 +177,8 @@ interface Merging {
   resolve: { enabled: boolean; union_only: boolean; kinds: ResolveKind[] };
   /** The schedule fixes static checks' findings by itself (``merge.schedule.fix``). */
   fix: { enabled: boolean; max_lines: number };
+  /** The schedule resolves all non-steering conflicts and all non-infra CI failures by itself (``merge.schedule.resolve_all``). */
+  resolve_all: boolean;
   merge_queue: boolean | null;
   warnings: string[];
 }
@@ -209,6 +211,7 @@ interface MergeView {
   parallel: number;
   auto: boolean;
   auto_by: string | null;
+  resolve_all: boolean;
   paused: boolean;
   checking: boolean;
   check_progress: { done: number; total: number } | null;
@@ -512,6 +515,17 @@ function Controls({ v }: { v: MergeView }) {
           </span>
         </span>
       </label>
+      <label className="merge-control merge-auto">
+        <input type="checkbox" checked={v.resolve_all} disabled={!v.can_configure} onChange={(e) => save({ resolve_all: e.target.checked })} />
+        <span className="stack" style={{ gap: 2 }}>
+          <strong className="small">{t("Automatically resolve all PR issues")}</strong>
+          <span className="small muted">
+            {v.resolve_all
+              ? t("On: on its turn, an agent resolves any conflict with the base (except agent instruction files) and fixes any failing CI job, pushed as the maintainer who scheduled the PR. Approvals and review rules still apply.")
+              : t("Off: the schedule handles only the minor conflicts and lint failures allowed below.")}
+          </span>
+        </span>
+      </label>
       {v.paused && (
         <span className="pill status-warn" style={{ alignSelf: "center" }}>
           {t("Paused: nothing is merged until the pause ends")}
@@ -640,7 +654,7 @@ function ScheduleSection({ v }: { v: MergeView }) {
                 <div className="stack merge-main">
                   <PrLink repo={v.repo} row={s} />
                   <span className="row merge-meta">
-                    <span className={`pill ${p.cls}`}>{t(p.label)}</span>
+                    <span className={`pill ${p.cls}`}>{t(s.phase === "fixing" && v.resolve_all ? "Fixing CI" : p.label)}</span>
                     {showDetail && <span className={`small muted ${s.phase === "blocked" ? "" : "clamp1"}`}>{t(s.detail)}</span>}
                     {s.since && (
                       <span className="small muted">
@@ -1926,17 +1940,25 @@ function LintFixCard({ v }: { v: MergeView }) {
           <ErrorBox error={save.error} />
         </div>
       ) : (
-        <span className="small">
-          {f.enabled ? (
-            <>
+        <div className="stack" style={{ gap: 6 }}>
+          {v.resolve_all && (
+            <span className="small">
               <Icon name="check" size={12} />{" "}
-              {t("On its turn, a scheduled PR whose CI fails only on static checks gets an agent's fix at once; it is pushed as the maintainer who scheduled it when it changes only the files the checks name, in at most")} {f.max_lines}{" "}
-              {t("lines. Any other fix waits under Approvals, and the PR goes to the failure lane.")}
-            </>
-          ) : (
-            <span className="muted">{t("Off: a scheduled PR whose lint fails goes to the failure lane for a person.")}</span>
+              {t("Automatically resolve all PR issues is on: every non-infrastructure CI failure is fixed without the static-check, file-list, or line-count limits below.")}
+            </span>
           )}
-        </span>
+          <span className="small">
+            {f.enabled ? (
+              <>
+                <Icon name="check" size={12} />{" "}
+                {t("On its turn, a scheduled PR whose CI fails only on static checks gets an agent's fix at once; it is pushed as the maintainer who scheduled it when it changes only the files the checks name, in at most")} {f.max_lines}{" "}
+                {t("lines. Any other fix waits under Approvals, and the PR goes to the failure lane.")}
+              </>
+            ) : (
+              <span className="muted">{t("Off: a scheduled PR whose lint fails goes to the failure lane for a person.")}</span>
+            )}
+          </span>
+        </div>
       )}
     </Section>
   );
@@ -2031,6 +2053,12 @@ function ConflictsCard({ v }: { v: MergeView }) {
         </div>
       ) : (
         <div className="stack" style={{ gap: 8 }}>
+          {v.resolve_all && (
+            <span className="small">
+              <Icon name="check" size={12} />{" "}
+              {t("Automatically resolve all PR issues is on: every conflict with the base (except agent instruction files) is resolved without the file-kind or union-only limits below.")}
+            </span>
+          )}
           <span className="small">
             {r.enabled ? (
               <>

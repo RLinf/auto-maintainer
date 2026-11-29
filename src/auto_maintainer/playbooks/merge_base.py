@@ -74,6 +74,13 @@ RESOLVE_MINOR = """You are resolving conflicts between pull request #{number} an
 - Change nothing outside the conflicted files. Do not commit, push, post, or run anything, and do not ask anyone: nobody waits on this.
 - End with a short message in {public_language}: how you resolved each file, or why you left it."""
 
+RESOLVE_SCHEDULE_ALL = """You are resolving merge conflicts between pull request #{number} and `{base}` for the merge schedule of {repo}, inside an automated maintainer service. The working directory is a checkout of the PR's head with `{base}` merged into it; the files listed below still have conflict markers.
+- Resolve every conflict in those files, keeping what both sides meant: the PR's change and what landed on `{base}` since it branched. When they cannot both stand, keep `{base}`'s behavior and adapt the PR's change to it.
+- Remove every conflict marker. Change nothing outside the conflicted files, and do not commit, push, or post.
+{no_code}
+- Do not ask anyone anything: nobody waits on this. When a conflict cannot be resolved safely, leave its conflict markers in place and say why.
+- End with a short message in {public_language}: how you resolved each file, or why you left it."""
+
 
 def _git_path(raw: str, prefix: str = "") -> str | None:
     text = raw.rstrip("\r\n\t")
@@ -321,8 +328,9 @@ class MergeBasePlaybook(Playbook):
         )
 
     async def _for_schedule(self, ctx: PlaybookContext, event: Event) -> PlaybookResult:
-        """Resolve a scheduled PR's minor conflicts for the maintainer who scheduled
-        it, or refuse, with why; either way, note the outcome and wake its merge job."""
+        """Resolve a scheduled PR's conflicts for the maintainer who scheduled it
+        (only minor ones unless ``merge.schedule.resolve_all`` is enabled), or
+        refuse, with why; either way, note the outcome and wake its merge job."""
         profile = ctx.require_profile()
         assert event.repo and event.number
         by = str(event.payload["by"])
@@ -340,6 +348,7 @@ class MergeBasePlaybook(Playbook):
                 result={"skipped": f"{by} does not schedule it at this head"}
             )
         plan = profile.merge.schedule.resolve
+        resolve_all = profile.merge.schedule.resolve_all
         wake = Event(
             kind=EventKind.MERGE_QUEUE,
             repo=pr.repo,
@@ -364,7 +373,7 @@ class MergeBasePlaybook(Playbook):
             await note("refused", why)
             return PlaybookResult(events=[wake], result={"refused": why})
 
-        if not plan.enabled:
+        if not plan.enabled and not resolve_all:
             return await refuse(
                 "the repository does not let the schedule resolve conflicts"
             )
@@ -375,6 +384,7 @@ class MergeBasePlaybook(Playbook):
             return await refuse(
                 "its author does not let maintainers push to its branch"
             )
+        ctx.trusted_input = await ctx.author_is_team(pr)
         default_branch = (await ctx.forge.get_repo(pr.repo)).default_branch
         base = pr.base_ref or default_branch
         workdir = await ctx.workspace.prepare(
@@ -390,48 +400,61 @@ class MergeBasePlaybook(Playbook):
                     "files that steer coding agents conflict, which no agent "
                     "resolves: " + ", ".join(attempt.steering)
                 )
-            kinds = {name: kind_of(name, plan.kinds) for name in attempt.conflicts}
-            other = [name for name, kind in kinds.items() if kind is None]
-            if other:
-                return await refuse(
-                    ", ".join(other[:5])
-                    + (f" and {len(other) - 5} more" if len(other) > 5 else "")
-                    + (" is" if len(other) == 1 else " are")
-                    + " not of a kind the schedule resolves (enabled: "
-                    + ", ".join(k.name for k in plan.kinds if k.enabled)
-                    + ")"
+            kinds: dict = {}
+            if resolve_all:
+                listing = "\n".join(f"- {name}" for name in attempt.conflicts)
+                lead = RESOLVE_SCHEDULE_ALL.format(
+                    number=pr.number,
+                    base=base,
+                    repo=pr.repo,
+                    no_code=no_code_rule(pr.repo),
+                    public_language=profile.languages.public,
                 )
-            if plan.union_only:
-                gone = [
-                    name
-                    for name in attempt.conflicts
-                    if (side := attempt.sides.get(name)) is None
-                    or side.ours is None
-                    or side.theirs is None
-                ]
-                if gone:
+                header = "Files with conflicts:\n"
+            else:
+                kinds = {name: kind_of(name, plan.kinds) for name in attempt.conflicts}
+                other = [name for name, kind in kinds.items() if kind is None]
+                if other:
                     return await refuse(
-                        "a side deleted, or the service could not read, "
-                        + ", ".join(gone[:5])
+                        ", ".join(other[:5])
+                        + (f" and {len(other) - 5} more" if len(other) > 5 else "")
+                        + (" is" if len(other) == 1 else " are")
+                        + " not of a kind the schedule resolves (enabled: "
+                        + ", ".join(k.name for k in plan.kinds if k.enabled)
+                        + ")"
                     )
-            listing = "\n".join(
-                f"- {name}: {kind.name}: {kind.description}"
-                for name, kind in kinds.items()
-                if kind is not None
-            )
+                if plan.union_only:
+                    gone = [
+                        name
+                        for name in attempt.conflicts
+                        if (side := attempt.sides.get(name)) is None
+                        or side.ours is None
+                        or side.theirs is None
+                    ]
+                    if gone:
+                        return await refuse(
+                            "a side deleted, or the service could not read, "
+                            + ", ".join(gone[:5])
+                        )
+                listing = "\n".join(
+                    f"- {name}: {kind.name}: {kind.description}"
+                    for name, kind in kinds.items()
+                    if kind is not None
+                )
+                lead = RESOLVE_MINOR.format(
+                    number=pr.number,
+                    base=base,
+                    repo=pr.repo,
+                    public_language=profile.languages.public,
+                )
+                header = "Files with conflicts, and their kind:\n"
             answer = await ctx.ask(
                 AgentTask(
                     kind=TaskKind.FIX,
                     prompt="\n\n".join(
                         [
-                            RESOLVE_MINOR.format(
-                                number=pr.number,
-                                base=base,
-                                repo=pr.repo,
-                                public_language=profile.languages.public,
-                            ),
-                            "Files with conflicts, and their kind:\n"
-                            + untrusted("merge.conflicts", listing, 12_000),
+                            lead,
+                            header + untrusted("merge.conflicts", listing, 12_000),
                             work_lessons_block(
                                 await ctx.knowledge.agent_lessons(pr.repo)
                             ),
@@ -440,6 +463,7 @@ class MergeBasePlaybook(Playbook):
                     ),
                     workdir=workdir,
                     mode="workspace_write",
+                    skill_dirs=ctx.skill_dirs() if resolve_all else [],
                     repo=pr.repo,
                     pr=pr.number,
                     timeout_seconds=1800,
@@ -454,14 +478,16 @@ class MergeBasePlaybook(Playbook):
             resolved: dict[str, str] = {}
             problems: list[str] = []
             for name in attempt.conflicts:
-                text = (Path(workdir) / name).read_text(
-                    encoding="utf-8", errors="replace"
-                )
+                target = Path(workdir) / name
+                if not target.exists():
+                    problems.append(f"{name}: file is missing after resolution")
+                    continue
+                text = target.read_text(encoding="utf-8", errors="replace")
                 resolved[name] = text
                 side = attempt.sides.get(name)
                 if unresolved(text):
                     problems.append(f"{name}: left unresolved")
-                elif plan.union_only and side is not None:
+                elif not resolve_all and plan.union_only and side is not None:
                     why = union_problem(side.base, side.ours, side.theirs, text)
                     if why:
                         problems.append(f"{name}: {why}")
@@ -512,11 +538,13 @@ def _resolution(
     maintainer who scheduled it: a merge commit only ``only_base_merged`` keeps the
     schedule through (``Merge <base> into #<n>``)."""
     names = sorted({k.name for k in kinds.values() if k is not None})
-    body = (
-        (clip(account, 2500) + "\n\n" if account else "")
-        + f"Minor conflicts ({', '.join(names)}) resolved by the merge schedule "
-        f"for {by}, who scheduled the PR."
+    what = (
+        f"Minor conflicts ({', '.join(names)})" if names else f"Conflicts with {base}"
     )
+    rationale_what = "minor conflicts" if names else "conflicts"
+    body = (
+        clip(account, 2500) + "\n\n" if account else ""
+    ) + f"{what} resolved by the merge schedule for {by}, who scheduled the PR."
     action = make_action(
         ActionKind.PR_FIX,
         pr.repo,
@@ -538,7 +566,7 @@ def _resolution(
         # One per schedule of the PR: scheduled again, it is resolved anew.
         discriminator=f"schedule:{armed}:resolve:{pr.head_sha[:12]}",
         rationale=f"merge {base} at {short_sha(merge_sha)} into "
-        f"{short_sha(pr.head_sha)}, resolving minor conflicts in "
+        f"{short_sha(pr.head_sha)}, resolving {rationale_what} in "
         f"{len(resolved)} files; scheduled by {by}",
         draft_for=by,
         provenance=Provenance(requested_by=by, scheduled_by=by),
