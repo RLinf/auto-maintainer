@@ -55,6 +55,7 @@ from .api import (
     sees_internals,
     service_of,
     shows_gate,
+    shows_owner,
     visible_repos,
 )
 from .auth import User, current_user
@@ -343,6 +344,15 @@ for work polls by the request's id until it learns the job's."""
 REQUESTS_KEPT = 4096
 
 
+async def _sees_outside_repo(service: Service, user: User) -> bool:
+    """Whether ``user`` sees jobs outside any repository (such as ``self_improve``):
+    operators and the service's owner."""
+    return (
+        user.login in service.settings.operators
+        or (await shows_owner(service, user.login)).allowed
+    )
+
+
 async def _job(service: Service, user: User, job_id: str) -> Job:
     """The job ``job_id`` names: a job id, or the id of the request event that
     started it (what the dashboard knows right after asking for the work)."""
@@ -372,12 +382,13 @@ async def _job(service: Service, user: User, job_id: str) -> Job:
         raise HTTPException(404, "no such job yet")
     if job.repo:
         await require_view(service, user, job.repo)
-    elif (
-        user.login not in service.settings.operators
-        and (_payload(job).get("by") or "").lower() != user.login.lower()
+    elif (_payload(job).get("by") or "").lower() != user.login.lower() and not (
+        await _sees_outside_repo(service, user)
     ):
         raise HTTPException(
-            403, "only operators and whoever asked see jobs outside repositories"
+            403,
+            "only operators, the service's owner, and whoever asked see jobs outside "
+            "repositories",
         )
     return job
 
@@ -640,6 +651,7 @@ def build_router() -> APIRouter:
         async def compute() -> list[dict[str, Any]]:
             code_repo = service.settings.code_repo if repo is None else None
             code_visible: bool | None = None
+            outside_visible: bool | None = None
             since = service.clock.now() - timedelta(days=max(1, min(days, 90)))
             if playbook is not None and playbook not in AGENT_PLAYBOOKS:
                 return []
@@ -662,9 +674,19 @@ def build_router() -> APIRouter:
             ):
                 seen.setdefault(job.id, job)
             candidates: list[Job] = []
+            me_lower = user.login.lower()
             for job in seen.values():
-                if job.repo not in visible:
-                    if job.repo != code_repo:
+                by = (_payload(job).get("by") or "").lower()
+                if job.repo is None:
+                    if repo is not None:
+                        continue
+                    if by != me_lower:
+                        if outside_visible is None:
+                            outside_visible = await _sees_outside_repo(service, user)
+                        if not outside_visible:
+                            continue
+                elif job.repo not in visible:
+                    if not code_repo or job.repo != code_repo:
                         continue
                     if code_visible is None:
                         code_visible = await may_view(service, user, code_repo)
@@ -672,14 +694,9 @@ def build_router() -> APIRouter:
                         continue
                 if job.status not in ACTIVE and job.updated_at < since:
                     continue
-                by = (_payload(job).get("by") or "").lower()
-                if not everyone and by != user.login.lower():
+                if not everyone and by != me_lower:
                     continue
-                if (
-                    by != user.login.lower()
-                    and job.repo in others
-                    and not others[job.repo]
-                ):
+                if by != me_lower and job.repo in others and not others[job.repo]:
                     continue
                 if (
                     job.playbook == "quick_quality"
@@ -766,7 +783,10 @@ def build_router() -> APIRouter:
                     Permission.MAINTAIN
                 )
                 if job.repo
-                else user.login in service.settings.operators
+                else (
+                    user.login in service.settings.operators
+                    or (await service.service_gate(user.login)).allowed
+                )
             )
             if not allowed:
                 raise HTTPException(

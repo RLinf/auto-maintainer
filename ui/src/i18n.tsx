@@ -2986,6 +2986,7 @@ const zh: Record<string, string> = {
   "Make this change…": "做这项改动…",
   "Decided": "已决定",
   "change started by": "改动发起人",
+  "View the work": "查看该工作",
   "dismissed by": "忽略人",
   "Lessons about the service's tools and test machines, waiting for you": "关于服务工具和测试机器的经验，等你批准",
   "None waiting. A repository's own lessons wait for its maintainers on the Memory page.": "暂无待处理。仓库自己的经验在记忆页面等待其维护者批准。",
