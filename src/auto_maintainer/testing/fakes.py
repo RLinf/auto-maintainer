@@ -796,6 +796,8 @@ class FakeWorkspace:
         self.applied: list[tuple[Path, str]] = []
         self.merge_sides: dict[str, ConflictSides] = {}
         """Each conflicted file on each side of the merge, as git would record it."""
+        self.merge_steering: list[str] = []
+        """Conflicted files that steer coding agents (``MergeAttempt.steering``)."""
 
     async def prepare(
         self,
@@ -838,6 +840,7 @@ class FakeWorkspace:
                 n: self.merge_sides.get(n, ConflictSides())
                 for n in self.merge_conflicts
             },
+            steering=list(self.merge_steering),
         )
 
     async def archive(self, path: Any, ref: str, max_bytes: int = 200_000_000) -> str:

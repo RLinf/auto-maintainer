@@ -79,6 +79,7 @@ from ..domain.merge_schedule import (
     FIX_SECONDS,
     FIXES_PER_SCHEDULE,
     LANDING_SECONDS,
+    RESOLVE_ALL_FIXES_PER_SCHEDULE,
     RESOLVE_SECONDS,
     UNKNOWN_READS,
     UPDATES_PER_TURN,
@@ -327,7 +328,10 @@ class MergePlaybook(Playbook):
             resolution = None
         resolvable = (
             conflict is not None
-            and profile.merge.schedule.resolve.enabled
+            and (
+                profile.merge.schedule.resolve.enabled
+                or profile.merge.schedule.resolve_all
+            )
             and (resolution or {}).get("outcome") != "refused"
         )
         if state.phase == "blocked" and same_commit(state.sha, pr.head_sha):
@@ -437,7 +441,11 @@ class MergePlaybook(Playbook):
                 wait=wait.model_copy(update={"reason": paused[0].name}),
                 result={"phase": "queued", "failing": [paused[0].name]},
             )
-        waiting = left_for_merge(gate, ready)
+        waiting = [
+            i
+            for i in left_for_merge(gate, ready)
+            if not (resolvable and i.name == "no_conflict")
+        ]
         if state.phase == "approval" and waiting:
             # Its CI passed; it takes a turn again once it meets what the merge
             # needs, so it neither holds the turn nor merges the base in meanwhile.
@@ -953,7 +961,11 @@ class MergePlaybook(Playbook):
                 )
             return await self._failed_ci(ctx, profile, info, pr, arm, state, wait, step)
         pending = [i for i in gate.items if not i.ok and i.pending]
-        waiting = left_for_merge(gate, ready_conditions(profile, arm))
+        waiting = [
+            i
+            for i in left_for_merge(gate, ready_conditions(profile, arm))
+            if not (resolvable and i.name == "no_conflict")
+        ]
         if view.state == "passed" and waiting and not pending:
             # CI passed; what the merge needs beyond the repository's target to
             # schedule (approvals, where reviewers approve after CI) is missing.
@@ -1649,20 +1661,35 @@ class MergePlaybook(Playbook):
         failures: list,
         causes: list[RootCause] | None,
     ) -> PlaybookResult | None:
-        """Start the schedule's own fix (``merge.schedule.fix``, by
-        ``playbooks/fix_ci``, for the scheduler) when every real failure is a static
-        check's finding, keeping the turn while it runs; ``None`` when it does not
-        fix this one: something else fails, its author lets no maintainer push to it,
-        a fix was tried at this head, or ``FIXES_PER_SCHEDULE`` were pushed."""
-        if not profile.merge.schedule.fix.enabled:
+        """Start the schedule's own fix (``merge.schedule.fix`` or
+        ``merge.schedule.resolve_all``, by ``playbooks/fix_ci``, for the scheduler),
+        keeping the turn while it runs; ``None`` when it does not fix this one:
+        outside the allowed failure scope, its author lets no maintainer push to it,
+        a fix was tried at this head, or the per-schedule fix cap was reached."""
+        resolve_all = profile.merge.schedule.resolve_all
+        if not profile.merge.schedule.fix.enabled and not resolve_all:
             return None
-        real = sorted({f.check.name for f in failures if f.real})
         by_job = {job: c for c in causes or [] for job in c.jobs}
-        if not real or any(
-            (c := by_job.get(name)) is None or not c.static or c.origin == "infra"
-            for name in real
-        ):
-            return None
+        if resolve_all:
+            targets = sorted(
+                {
+                    f.check.name
+                    for f in failures
+                    if f.real
+                    and f.diagnosis.category != "infra"
+                    and ((c := by_job.get(f.check.name)) is None or c.origin != "infra")
+                }
+            )
+            if not targets:
+                return None
+        else:
+            real = sorted({f.check.name for f in failures if f.real})
+            if not real or any(
+                (c := by_job.get(name)) is None or not c.static or c.origin == "infra"
+                for name in real
+            ):
+                return None
+            targets = real
         if (
             pr.head_repo not in (None, "", pr.repo)
             and pr.maintainer_can_modify is False
@@ -1681,7 +1708,8 @@ class MergePlaybook(Playbook):
             )
             if r.action.payload.get("schedule_fix")
         ]
-        if len(pushed) >= FIXES_PER_SCHEDULE:
+        limit = RESOLVE_ALL_FIXES_PER_SCHEDULE if resolve_all else FIXES_PER_SCHEDULE
+        if len(pushed) >= limit:
             return None
         await self._fix_noted(ctx, pr, "started")
         info = await ctx.forge.get_repo(pr.repo)
@@ -1692,7 +1720,9 @@ class MergePlaybook(Playbook):
             pr,
             state,
             "fixing",
-            "an agent fixes what " + ", ".join(real) + " reports",
+            "an agent fixes " + ", ".join(targets)
+            if resolve_all
+            else "an agent fixes what " + ", ".join(targets) + " reports",
         )
         return PlaybookResult(
             events=[
@@ -1703,15 +1733,19 @@ class MergePlaybook(Playbook):
                     payload={
                         "command": "fix_ci",
                         "by": arm.armed_by,
-                        "jobs": real,
+                        "jobs": targets,
                         "schedule": True,
                     },
                 )
             ],
             wait=Wait(
-                kinds=WAIT_KINDS, seconds=FIX_SECONDS, reason="fixing its static checks"
+                kinds=WAIT_KINDS,
+                seconds=FIX_SECONDS,
+                reason="fixing its CI failures"
+                if resolve_all
+                else "fixing its static checks",
             ),
-            result={"phase": "fixing", "jobs": real},
+            result={"phase": "fixing", "jobs": targets},
         )
 
     async def _fix_noted(
@@ -1744,11 +1778,14 @@ class MergePlaybook(Playbook):
         """Follow the schedule's fix of the PR's static checks at this head until its
         push shows (a new head, which the schedule keeps as its scheduler's own
         push), or send the PR to the failure lane with why it was not fixed."""
+        resolve_all = profile.merge.schedule.resolve_all
         tried = await ctx.store.get_state(fix_key(pr.repo, pr.number)) or {}
         if not same_commit(tried.get("sha"), pr.head_sha):
             tried = {}
         outcome = tried.get("outcome")
-        jobs = ", ".join(state.failed_jobs) or "its static checks"
+        jobs = ", ".join(state.failed_jobs) or (
+            "its CI failures" if resolve_all else "its static checks"
+        )
         if outcome not in ("started", "proposed"):
             why = tried.get("why") or "it was not kept"
             return await self._lane(
@@ -1761,7 +1798,11 @@ class MergePlaybook(Playbook):
             )
         now = ctx.clock.now()
         began = datetime.fromisoformat(str(tried["at"]))
-        detail = f"an agent fixes what {jobs} reports"
+        detail = (
+            f"an agent fixes {jobs}"
+            if resolve_all
+            else f"an agent fixes what {jobs} reports"
+        )
         pending = False
         if outcome == "proposed":
             record_ = await ctx.store.get_action(str(tried.get("action_id") or ""))
@@ -1804,7 +1845,9 @@ class MergePlaybook(Playbook):
                     "seconds": WAIT_SECONDS
                     if pending
                     else max(60, int(FIX_SECONDS - spent)),
-                    "reason": "fixing its static checks",
+                    "reason": "fixing its CI failures"
+                    if resolve_all
+                    else "fixing its static checks",
                 }
             ),
             result={"phase": "fixing"},
@@ -2085,9 +2128,15 @@ class MergePlaybook(Playbook):
             resolve_key(pr.repo, pr.number),
             {"sha": pr.head_sha, "outcome": "started", "at": now.isoformat()},
         )
-        kinds = ", ".join(
-            k.name for k in profile.merge.schedule.resolve.kinds if k.enabled
-        )
+        if profile.merge.schedule.resolve_all:
+            resolve_detail = f"an agent resolves its conflicts with {base}"
+        else:
+            kinds = ", ".join(
+                k.name for k in profile.merge.schedule.resolve.kinds if k.enabled
+            )
+            resolve_detail = (
+                f"an agent resolves its conflicts with {base} (only {kinds})"
+            )
         await self._set(
             ctx,
             profile,
@@ -2095,7 +2144,7 @@ class MergePlaybook(Playbook):
             pr,
             state,
             "resolving",
-            f"an agent resolves its conflicts with {base} (only {kinds})",
+            resolve_detail,
         )
         return PlaybookResult(
             events=[

@@ -3923,3 +3923,285 @@ async def test_running_ci_poll_refreshes_snapshot_and_avoids_duplicate_detail(
             "running": 1,
             "failed": [],
         }
+
+
+# -- resolve_all switch (auto-resolve all conflicts and CI failures) --------------------
+
+
+async def test_resolve_all_resolves_code_conflicts_without_kind_or_union_limits(
+    tmp_path: Path,
+) -> None:
+    """With ``merge.schedule.resolve_all`` enabled, conflicts in code files (outside
+    ``resolve.kinds``) and resolutions that adapt code (outside ``union_only``) are
+    resolved and pushed as the scheduler even when ``resolve.enabled`` is off."""
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "merge": {
+                "enabled": True,
+                "schedule": {
+                    "resolve": {"enabled": False},
+                    "resolve_all": True,
+                },
+            }
+        },
+    )
+    try:
+        await h.service.a.user_tokens.set("maria", UserToken(token="m"))
+        h.forge.set_permission(REPO, "bob", Permission.WRITE)
+        pr = _conflicting(h, path="src/core.py")
+        adapted = "def run():\n    return adapted_behavior()\n"
+        h.runner.on("fix", _resolving(adapted))
+        await _schedule(h, 42)
+        await h.settle()
+        [fix] = await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+        assert fix.status == ActionStatus.EXECUTED
+        assert fix.approver == "maria" and fix.post_as == "maria"
+        publisher = await h.service.a.publisher_for_user("maria", None)  # type: ignore[misc]
+        [pushed] = publisher.published
+        assert pushed["message"].startswith("Merge main into #42")
+        assert pushed["resolved"] == {"src/core.py": adapted}
+        assert (await _phase(h, 42)).phase == "resolving"
+
+        merged_in = Commit(
+            sha="e" * 40, message=pushed["message"], author_login="maria"
+        )
+        h.forge.put_pr(
+            pr.model_copy(
+                update={
+                    "head_sha": "e" * 40,
+                    "mergeable": Mergeable.MERGEABLE,
+                    "commits": [*pr.commits, merged_in],
+                    "checks": _ci(42, "success", run=4201),
+                }
+            )
+        )
+        await h.emit(
+            Event(kind=EventKind.PR_SYNCHRONIZED, repo=REPO, number=42, sha="e" * 40)
+        )
+        await h.settle()
+        assert [w["number"] for w in h.forge.writes_of("merge")] == [42]
+    finally:
+        await h.close()
+
+
+async def test_resolve_all_still_refuses_conflicts_in_steering_files(
+    tmp_path: Path,
+) -> None:
+    """Conflicts in agent instruction files are never resolved automatically, even
+    with ``merge.schedule.resolve_all`` enabled."""
+    h = await Harness.create(
+        tmp_path,
+        layer={"merge": {"enabled": True, "schedule": {"resolve_all": True}}},
+    )
+    try:
+        await h.service.a.user_tokens.set("maria", UserToken(token="m"))
+        h.forge.set_permission(REPO, "bob", Permission.WRITE)
+        _conflicting(h, path="AGENTS.md")
+        h.service.a.workspace.merge_steering = ["AGENTS.md"]  # type: ignore[attr-defined]
+        await _schedule(h, 42)
+        await h.settle()
+        failed = await _phase(h, 42)
+        assert failed.phase == "failed"
+        assert "files that steer coding agents conflict" in failed.detail
+        assert not [t for t in h.runner.tasks if str(t.kind) == "fix"]
+        assert not await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+    finally:
+        await h.close()
+
+
+async def test_resolve_all_fixes_non_static_ci_failures_beyond_file_and_line_limits(
+    tmp_path: Path,
+) -> None:
+    """With ``merge.schedule.resolve_all`` enabled, non-static CI failures (such as
+    unit tests) are fixed and pushed as the scheduler regardless of ``fix.enabled``,
+    culprit files, or ``fix.max_lines``."""
+    from auto_maintainer.domain.agents import AgentResult
+
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "ci": {"required_workflows": ["CI"]},
+            "merge": {
+                "enabled": True,
+                "schedule": {
+                    "fix": {"enabled": False, "max_lines": 5},
+                    "resolve_all": True,
+                },
+            },
+        },
+    )
+    try:
+        await h.service.a.user_tokens.set("maria", UserToken(token="m"))
+        h.forge.set_permission(REPO, "bob", Permission.WRITE)
+        h.runner.on(
+            "ci_diagnose",
+            lambda t: {
+                "category": "pr_caused",
+                "confidence": 0.9,
+                "explanation": "unit test assertion failed",
+            },
+        )
+        h.runner.on(
+            "ci_root_cause",
+            lambda t: {
+                "causes": [
+                    {
+                        "jobs": ["unit"],
+                        "failing": "tests/test_m.py::test_x",
+                        "origin": "change",
+                        "cause": "compute() returns None on empty input.",
+                        "culprits": [{"path": "src/m42.py", "line": 10}],
+                        "fix": "Handle empty input.",
+                        "static": False,
+                        "confidence": 0.9,
+                    }
+                ]
+            },
+        )
+
+        def big_fix(task: Any) -> Any:
+            if task.mode == "read_only":
+                return {
+                    "title": "fix: handle empty input in unit tests",
+                    "summary": "Handled empty input and updated helper.",
+                    "fixed": [{"id": "unit", "change": "added empty-input guard"}],
+                }
+            # Touches a file outside culprits and exceeds max_lines=5.
+            target = task.workdir / "src" / "helper.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("".join(f"line_{i} = {i}\n" for i in range(20)))
+            return AgentResult(runtime="scripted", ok=True, text="fixed unit test")
+
+        h.runner.on("fix", big_fix)
+        h.forge.job_logs[420] = "FAILED tests/test_m.py::test_x\n"
+        pr = _ready(42, "a" * 40, [_job(420, "unit", "failure", 4200, workflow="CI")])
+        h.forge.put_pr(pr)
+        await _schedule(h, 42)
+        await h.settle()
+
+        [work, _] = [t for t in h.runner.tasks if str(t.kind) == "fix"]
+        assert "pushes it onto the PR's branch as maria" in work.prompt
+        assert "static checks below" not in work.prompt
+        [fix] = await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+        assert fix.status == ActionStatus.EXECUTED and fix.post_as == "maria"
+        assert fix.action.payload["target"] == "branch"
+        assert fix.action.payload["schedule_fix"] is True
+        assert (await _phase(h, 42)).phase == "fixing"
+
+        # Once the pushed commit passes CI, it merges cleanly.
+        h.forge.put_pr(
+            pr.model_copy(
+                update={
+                    "head_sha": "c" * 40,
+                    "commits": [
+                        *pr.commits,
+                        Commit(
+                            sha="c" * 40,
+                            message="fix: handle empty input",
+                            author_login="maria",
+                        ),
+                    ],
+                    "checks": [_job(421, "unit", "success", 4201, workflow="CI")],
+                }
+            )
+        )
+        await h.emit(
+            Event(kind=EventKind.PR_SYNCHRONIZED, repo=REPO, number=42, sha="c" * 40)
+        )
+        await h.settle()
+        assert [w["number"] for w in h.forge.writes_of("merge")] == [42]
+    finally:
+        await h.close()
+
+
+async def test_resolve_all_skips_pure_infra_ci_failures(tmp_path: Path) -> None:
+    """Runner/infrastructure outages are not sent to ``fix_ci`` even with
+    ``merge.schedule.resolve_all`` enabled."""
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "ci": {"required_workflows": ["CI"], "rerun": {"max_per_sha": 0}},
+            "merge": {"enabled": True, "schedule": {"resolve_all": True}},
+        },
+    )
+    try:
+        await h.service.a.user_tokens.set("maria", UserToken(token="m"))
+        h.forge.set_permission(REPO, "bob", Permission.WRITE)
+        h.runner.on(
+            "ci_diagnose",
+            lambda t: {
+                "category": "infra",
+                "confidence": 0.95,
+                "explanation": "runner lost connection",
+            },
+        )
+        h.forge.job_logs[420] = "The hosted runner lost communication with the server\n"
+        h.forge.put_pr(
+            _ready(42, "a" * 40, [_job(420, "unit", "failure", 4200, workflow="CI")])
+        )
+        await _schedule(h, 42)
+        await h.settle()
+        assert (await _phase(h, 42)).phase == "failed"
+        assert not [t for t in h.runner.tasks if str(t.kind) == "fix"]
+        assert not await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+    finally:
+        await h.close()
+
+
+async def test_resolve_all_still_proposes_without_auto_push_on_automatic_schedule(
+    tmp_path: Path,
+) -> None:
+    """Hard identity rules stay intact with ``resolve_all``: an automatic schedule
+    never pushes an agent's resolution or fix as the scheduler without approval."""
+    h = await Harness.create(
+        tmp_path,
+        layer={"merge": {"enabled": True, "schedule": {"resolve_all": True}}},
+    )
+    try:
+        await h.service.a.user_tokens.set("maria", UserToken(token="m"))
+        h.forge.set_permission(REPO, "bob", Permission.WRITE)
+        _conflicting(h, path="src/core.py")
+        h.runner.on("fix", _resolving("def run():\n    return 1\n"))
+        await _schedule(h, 42, auto=True)
+        await h.settle()
+        [fix] = await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+        assert fix.status == ActionStatus.PROPOSED and fix.action.draft_for == "maria"
+    finally:
+        await h.close()
+
+
+async def test_resolve_all_switch_toggled_through_config_gate(
+    harness: Harness, tmp_path: Path
+) -> None:
+    """``merge.schedule.resolve_all`` defaults to off, is exposed on the Merge page
+    view, and toggles through the configuration gate."""
+    h = harness
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _as(app, "maria") as maria:
+        view = (await maria.get(f"/api/merge-schedule/{REPO}/view")).json()
+        assert view["resolve_all"] is False
+        assert view["merging"]["resolve_all"] is False
+
+        saved = await maria.put(
+            f"/api/merge-schedule/{REPO}/settings", json={"resolve_all": True}
+        )
+        assert saved.status_code == 200 and saved.json()["applied"], saved.text
+        view = (await maria.get(f"/api/merge-schedule/{REPO}/view")).json()
+        assert view["resolve_all"] is True
+        assert view["merging"]["resolve_all"] is True
+
+        saved_off = await maria.put(
+            f"/api/merge-schedule/{REPO}/merging", json={"resolve_all": False}
+        )
+        assert saved_off.status_code == 200 and saved_off.json()["applied"]
+        view = (await maria.get(f"/api/merge-schedule/{REPO}/view")).json()
+        assert view["resolve_all"] is False
+
+    async with _as(app, "bob") as bob:
+        proposed = await bob.put(
+            f"/api/merge-schedule/{REPO}/settings", json={"resolve_all": True}
+        )
+        assert proposed.status_code == 200 and not proposed.json()["applied"]
