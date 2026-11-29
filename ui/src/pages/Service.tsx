@@ -301,6 +301,7 @@ interface Suggestion {
   last_at: string;
   state: "open" | "approved" | "dismissed";
   decided_by: string | null;
+  improvement: string | null;
 }
 
 interface PendingLesson {
@@ -320,7 +321,10 @@ function LearningSection() {
   const q = useQuery({ queryKey: ["learning"], queryFn: () => api.get<{ owner: boolean; suggestions: Suggestion[]; lessons: PendingLesson[] }>("/api/learning") });
   const [editing, setEditing] = useState<string | null>(null);
   const [text, setText] = useState("");
-  const approve = useAct((x: { id: string; text: string }) => api.post<{ thread: string }>(`/api/learning/suggestions/${x.id}/approve`, { text: x.text }), [["learning"], ["service"]]);
+  const approve = useAct(
+    (x: { id: string; text: string }) => api.post<{ suggestion: Suggestion; thread: string }>(`/api/learning/suggestions/${x.id}/approve`, { text: x.text }),
+    [["learning"], ["service"], ["work"]],
+  );
   const dismiss = useAct((id: string) => api.post(`/api/learning/suggestions/${id}/dismiss`), [["learning"]]);
   const accept = useAct((id: string) => api.post(`/api/memory/changes/${id}/approve`), [["learning"]]);
   const reject = useAct((id: string) => api.post(`/api/memory/changes/${id}/reject`, { reason: "not a lesson to keep" }), [["learning"]]);
@@ -371,9 +375,15 @@ function LearningSection() {
                         approve.mutate(
                           { id: s.id, text },
                           {
-                            onSuccess: () => {
+                            onSuccess: (out) => {
                               setEditing(null);
-                              toast({ title: t("Self-improvement started"), body: t("It opens a PR once its tests pass; the conversation says how it goes."), icon: "sparkles" });
+                              const jobId = out.suggestion.improvement;
+                              toast({
+                                title: t("Self-improvement started"),
+                                body: t("It opens a PR once its tests pass; the conversation says how it goes."),
+                                icon: "sparkles",
+                                action: jobId ? { label: t("Watch"), onClick: () => openJob(jobId) } : undefined,
+                              });
                             },
                           },
                         )
@@ -408,8 +418,15 @@ function LearningSection() {
               </summary>
               <ul className="merge-rules" style={{ marginTop: 6 }}>
                 {decided.map((s) => (
-                  <li key={s.id} className="small muted">
-                    {s.title} · {s.state === "approved" ? t("change started by") : t("dismissed by")} {s.decided_by}
+                  <li key={s.id} className="row small muted" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <span>
+                      {s.title} · {s.state === "approved" ? t("change started by") : t("dismissed by")} {s.decided_by}
+                    </span>
+                    {s.improvement && (
+                      <button type="button" className="link-button" style={{ color: "var(--accent)" }} onClick={() => openJob(s.improvement!)}>
+                        {t("View the work")}
+                      </button>
+                    )}
                   </li>
                 ))}
               </ul>
