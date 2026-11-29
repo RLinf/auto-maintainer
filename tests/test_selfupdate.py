@@ -300,3 +300,125 @@ async def test_an_old_fetch_shows_at_once_while_the_branch_is_fetched_again(
     updater._fetched_at -= module.STATUS_STALE_SECONDS + 1
     third = _push_change(other, "v4\n")
     assert (await updater.status()).upstream_sha == third, "too old: waited for"
+
+
+async def test_deploy_syncs_through_pypi_mirror_without_modifying_lockfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``pypi_mirror`` set, ``GitServiceUpdater`` downloads locked wheels from
+    the mirror (not ``files.pythonhosted.org``), leaves ``uv.lock`` untouched, and
+    syncs subsequent deploys offline from ``UV_CACHE_DIR``."""
+    import hashlib
+    import http.server
+    import threading
+    import zipfile
+
+    whl_name = "amdemo-1.0.0-py3-none-any.whl"
+    mirror_dir = tmp_path / "mirror"
+    (mirror_dir / "packages").mkdir(parents=True)
+    whl_path = mirror_dir / "packages" / whl_name
+    with zipfile.ZipFile(whl_path, "w") as z:
+        z.writestr("amdemo/__init__.py", "VALUE = 7\n")
+        z.writestr(
+            "amdemo-1.0.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: amdemo\nVersion: 1.0.0\n",
+        )
+        z.writestr(
+            "amdemo-1.0.0.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        z.writestr("amdemo-1.0.0.dist-info/RECORD", "")
+    sha = hashlib.sha256(whl_path.read_bytes()).hexdigest()
+    (mirror_dir / "simple" / "amdemo").mkdir(parents=True)
+    (mirror_dir / "simple" / "amdemo" / "index.html").write_text(
+        f'<html><body><a href="/packages/{whl_name}#sha256={sha}">{whl_name}</a></body></html>',
+        encoding="utf-8",
+    )
+
+    hits: list[str] = []
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(mirror_dir), **kwargs)
+
+        def log_message(self, fmt: str, *args) -> None:
+            hits.append(fmt % args)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    mirror_url = f"http://127.0.0.1:{port}/simple/"
+
+    # Block real PyPI so any fetch to files.pythonhosted.org fails immediately.
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))
+
+    origin, checkout, other = (
+        tmp_path / "origin.git",
+        tmp_path / "checkout",
+        tmp_path / "other",
+    )
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    git(tmp_path, "clone", "-q", str(origin), str(checkout))
+    (checkout / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    (checkout / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n'
+        'requires-python = ">=3.11"\ndependencies = ["amdemo==1.0.0"]\n\n'
+        '[build-system]\nrequires = []\nbuild-backend = "_backend"\nbackend-path = ["."]\n',
+        encoding="utf-8",
+    )
+    (checkout / "_backend.py").write_text(
+        "import os, zipfile\n"
+        "def build_editable(wheel_directory, config_settings=None, metadata_directory=None):\n"
+        '    name = "demo-0.1.0-py3-none-any.whl"\n'
+        '    with zipfile.ZipFile(os.path.join(wheel_directory, name), "w") as z:\n'
+        '        z.writestr("demo-0.1.0.dist-info/METADATA", "Metadata-Version: 2.1\\nName: demo\\nVersion: 0.1.0\\n")\n'
+        '        z.writestr("demo-0.1.0.dist-info/WHEEL", "Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")\n'
+        '        z.writestr("demo-0.1.0.dist-info/RECORD", "")\n'
+        "    return name\n",
+        encoding="utf-8",
+    )
+    lock_text = (
+        'version = 1\nrevision = 3\nrequires-python = ">=3.11"\n\n'
+        '[[package]]\nname = "demo"\nversion = "0.1.0"\n'
+        'source = { editable = "." }\ndependencies = [{ name = "amdemo" }]\n\n'
+        '[[package]]\nname = "amdemo"\nversion = "1.0.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        f'wheels = [{{ url = "https://files.pythonhosted.org/packages/xx/{whl_name}", hash = "sha256:{sha}" }}]\n'
+    )
+    (checkout / "uv.lock").write_text(lock_text, encoding="utf-8")
+    (checkout / "app.txt").write_text("v1\n", encoding="utf-8")
+    git(checkout, "add", ".")
+    git(checkout, "commit", "-q", "-m", "v1")
+    git(checkout, "push", "-q", "origin", "HEAD:main")
+    git(tmp_path, "clone", "-q", str(origin), str(other))
+
+    target1 = _push_change(other, "v2\n")
+    updater = GitServiceUpdater(
+        checkout,
+        tmp_path / "state",
+        test_command=[
+            "uv",
+            "run",
+            "--frozen",
+            "python",
+            "-c",
+            "import amdemo; assert amdemo.VALUE == 7",
+        ],
+        pypi_mirror=mirror_url,
+    )
+    try:
+        res1 = await updater.deploy(target1)
+        assert res1.ok, res1.log
+        assert hits, "downloaded wheel from local mirror"
+        assert (checkout / "uv.lock").read_text(encoding="utf-8") == lock_text
+        assert git(checkout, "status", "--porcelain", "--untracked-files=no") == ""
+    finally:
+        server.shutdown()
+
+    # With the mirror shut down, a second deploy still passes from UV_CACHE_DIR.
+    target2 = _push_change(other, "v3\n")
+    res2 = await updater.deploy(target2)
+    assert res2.ok, res2.log
+    assert (checkout / "uv.lock").read_text(encoding="utf-8") == lock_text

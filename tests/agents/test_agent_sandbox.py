@@ -87,3 +87,24 @@ def test_scrub_redacts_tokens_keys_and_url_credentials() -> None:
 def test_scrub_leaves_ordinary_text_alone() -> None:
     text = "Fixed the token parser in src/auth.py; see https://github.com/o/r/pull/12."
     assert scrub(text) == text
+
+
+def test_pypi_and_uv_index_vars_pass_through() -> None:
+    parent = {
+        **PARENT,
+        "UV_DEFAULT_INDEX": "https://mirror.example/simple",
+        "UV_INDEX_URL": "https://mirror.example/simple",
+        "UV_EXTRA_INDEX_URL": "https://extra.example/simple",
+        "UV_PYTHON_INSTALL_MIRROR": "https://py.example",
+        "PIP_INDEX_URL": "https://mirror.example/simple",
+        "PIP_TRUSTED_HOST": "mirror.example",
+        "UV_UNRELATED_SECRET": "nope",
+    }
+    env = build_env(_task(), base=parent)
+    assert env["UV_DEFAULT_INDEX"] == "https://mirror.example/simple"
+    assert env["UV_INDEX_URL"] == "https://mirror.example/simple"
+    assert env["UV_EXTRA_INDEX_URL"] == "https://extra.example/simple"
+    assert env["UV_PYTHON_INSTALL_MIRROR"] == "https://py.example"
+    assert env["PIP_INDEX_URL"] == "https://mirror.example/simple"
+    assert env["PIP_TRUSTED_HOST"] == "mirror.example"
+    assert "UV_UNRELATED_SECRET" not in env

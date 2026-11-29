@@ -1615,6 +1615,68 @@ function WriteCapRow({ v, which, icon, title, sub, custom }: { v: SettingsView; 
   );
 }
 
+/** PyPI simple index URL used when installing Python dependencies for checks,
+ * deploys, and agents; the owner changes it here and it applies at once. */
+function PypiMirrorRow({ v, custom }: { v: SettingsView; custom: boolean }) {
+  const t = useT();
+  const toast = useToast();
+  const [draft, setDraft] = useState<string | null>(null);
+  const current = v.system.pypi_mirror ?? "";
+  const set = useAct(
+    (url: string | null) => api.put<{ approved: boolean }>("/api/settings/pypi-mirror", { url }),
+    [["settings"], ["memory"]],
+  );
+  const value = draft ?? current;
+  const trimmed = value.trim();
+  const changed = draft !== null && trimmed !== current;
+  return (
+    <Row
+      icon="globe"
+      title={
+        <span className="row" style={{ gap: 6 }}>
+          {t("PyPI mirror")} <FromSettings on={custom} />
+        </span>
+      }
+      sub={t("Simple index URL for Python dependencies during tests, deploys, and agent runs; leave empty to use the host default")}
+      value={
+        v.access.allowed ? (
+          <div className="stack" style={{ gap: 4, alignItems: "flex-end" }}>
+            <span className="row" style={{ gap: 6, justifyContent: "flex-end" }}>
+              <input
+                type="url"
+                value={value}
+                aria-label={t("PyPI mirror")}
+                placeholder="https://pypi.org/simple"
+                style={{ width: "min(260px, 100%)" }}
+                onChange={(e) => setDraft(e.target.value)}
+              />
+              {changed && (
+                <button
+                  className="primary sm"
+                  disabled={set.isPending}
+                  onClick={() =>
+                    set.mutate(trimmed || null, {
+                      onSuccess: (r) => {
+                        setDraft(null);
+                        toast({ title: r.approved ? t("Saved") : t("Change proposed"), icon: r.approved ? "check" : "inbox" });
+                      },
+                    })
+                  }
+                >
+                  {t("Save")}
+                </button>
+              )}
+            </span>
+            <ErrorBox error={set.error} />
+          </div>
+        ) : (
+          <span>{current ? <code>{current}</code> : <span className="muted">{t("host default")}</span>}</span>
+        )
+      }
+    />
+  );
+}
+
 function SystemTab({ v, ask }: { v: SettingsView; ask: (p: string, send?: boolean) => void }) {
   const t = useT();
   const custom = new Set(v.system.from_settings);
@@ -1660,6 +1722,7 @@ function SystemTab({ v, ask }: { v: SettingsView; ask: (p: string, send?: boolea
             sub={t("How a deploy on the Service page checks the commit first")}
             value={<DeployChecksSelect />}
           />
+          <PypiMirrorRow v={v} custom={custom.has("pypi_mirror")} />
         </div>
       </Section>
       <Section

@@ -302,6 +302,9 @@ class ServiceSettings:
     recorded, not made (``local.yaml``)."""
     lab_socket: Path | None = None
     """Where reproductions' agents reach their sessions on test machines."""
+    pypi_mirror: str | None = None
+    """PyPI simple index URL for Python dependencies; host env default, overridden by
+    ``system.pypi_mirror`` in ``config/service.yaml``."""
 
 
 class Service:
@@ -381,6 +384,7 @@ class Service:
             "write_caps": settings.write_caps,
             "default_agent": settings.default_agent,
             "agent_slots": settings.pools.get("agent", 3),
+            "pypi_mirror": settings.pypi_mirror,
         }
         self.service_config = ServiceConfig()
         """The settings in force, from ``config/service.yaml``."""
@@ -496,6 +500,7 @@ class Service:
             machines=self.machines,
             lab_socket=settings.lab_socket,
             can_post_as=self.can_post_as,
+            pypi_mirror=settings.pypi_mirror,
         )
         self.engine = Engine(
             adapters.store,
@@ -1237,6 +1242,19 @@ class Service:
         )
         self.settings.write_caps = caps
         self.pipeline.write_caps = caps
+        mirror = system.pypi_mirror or self.host_values["pypi_mirror"]
+        self.settings.pypi_mirror = mirror
+        self.info.pypi_mirror = mirror
+        agent_box = getattr(self.a.agent_sandbox, "sandbox", None)
+        if agent_box is not None and hasattr(agent_box, "pypi_mirror"):
+            agent_box.pypi_mirror = mirror
+        set_mirror = getattr(self.a.sandbox, "set_pypi_mirror", None)
+        if callable(set_mirror):
+            set_mirror(mirror)
+        elif hasattr(self.a.sandbox, "pypi_mirror"):
+            self.a.sandbox.pypi_mirror = mirror
+        if self.a.updater is not None and hasattr(self.a.updater, "pypi_mirror"):
+            self.a.updater.pypi_mirror = mirror
         await self.refresh_machines(config.labs)
         if self.a.reconfigure is not None:
             await self.a.reconfigure(

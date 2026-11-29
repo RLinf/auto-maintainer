@@ -38,6 +38,13 @@ from ..domain.events import Event, EventKind
 from ..domain.ports import CommandResult
 from ..domain.profile import RepoProfile
 from ..domain.records import ChatMessage
+from ..domain.settings import (
+    UV_OFFLINE_SYNC,
+    effective_pypi_mirror,
+    pypi_env,
+    uv_mirror_install,
+    uv_mirror_prep,
+)
 from .answers import clip
 from .base import Playbook, PlaybookContext, PlaybookResult, may_succeed_later
 from .prompts import schema_hint, untrusted
@@ -129,7 +136,13 @@ class SelfImprove(Playbook):
         path = await ctx.workspace.prepare(
             code_repo, None, base, ctx.service.code_branch
         )
+        mirror = effective_pypi_mirror(ctx.service.pypi_mirror)
+        task_env = pypi_env(mirror) if mirror else {}
         try:
+            if mirror:
+                # Pre-populate ``.venv`` from the mirror before the agent runs tests so
+                # ``uv run --frozen`` does not fetch from ``files.pythonhosted.org``.
+                await _sync_with_mirror(ctx, path, mirror)
             work = await ctx.ask(
                 AgentTask(
                     kind=TaskKind.SELF_IMPROVE,
@@ -137,6 +150,7 @@ class SelfImprove(Playbook):
                     workdir=path,
                     mode="workspace_write",
                     repo=code_repo,
+                    env=task_env,
                 )
             )
             if not work.ok:
@@ -161,7 +175,7 @@ class SelfImprove(Playbook):
                     + (f" {clip(account, 1500)}" if account else ""),
                 )
                 return PlaybookResult(result={"done": False})
-            checks = await _run_checks(ctx, path)
+            checks = await _run_checks(ctx, path, mirror=mirror)
             repairs = 0
             tried: set[str] = set()
             while _failed(checks) and repairs < MAX_REPAIRS:
@@ -178,6 +192,7 @@ class SelfImprove(Playbook):
                         workdir=path,
                         mode="workspace_write",
                         repo=code_repo,
+                        env=task_env,
                     ),
                     after=work,
                 )
@@ -185,7 +200,7 @@ class SelfImprove(Playbook):
                     break
                 work = fixed
                 account = fixed.text.strip() or account
-                checks = await _run_checks(ctx, path)
+                checks = await _run_checks(ctx, path, mirror=mirror)
             if _failed(checks):
                 changes = await ctx.workspace.changes(path)
                 failing = ", ".join(_failed(checks))
@@ -295,8 +310,9 @@ def _prompt(request: str, by: Any, context: str) -> str:
     parts.append(
         "Implement what was asked, and no more, with the smallest change that fits the "
         "existing design, with tests, and update AGENTS.md and docs/design.md where the "
-        "behavior they describe changes. Run `uv run ruff format .`, `uv run ruff check "
-        ".`, and the tests of what you changed (`uv run pytest -q tests/<file>`), and fix "
+        "behavior they describe changes. Run `uv run --frozen ruff format .`, `uv run "
+        "--frozen ruff check .`, and the tests of what you changed (`uv run --frozen "
+        "pytest -q tests/<file>`), and fix "
         "what fails. After you finish, the service runs the whole suite, Ruff, and the "
         "format check, and sends you anything that fails. If the request cannot or "
         "should not be done, change nothing and say why. If doing it well needs more "
@@ -338,9 +354,42 @@ def _repair_prompt(
     )
 
 
+async def _sync_with_mirror(
+    ctx: PlaybookContext, path: Any, mirror: str
+) -> tuple[list[str], CommandResult] | None:
+    """Populate ``path/.venv`` from ``uv.lock`` through ``mirror`` without touching
+    ``uv.lock``: ``uv run --frozen`` ignores ``UV_DEFAULT_INDEX`` and fetches from
+    the ``files.pythonhosted.org`` URLs recorded in ``uv.lock``."""
+    offline = await ctx.sandbox.run(
+        list(UV_OFFLINE_SYNC), cwd=path, timeout=300, untrusted=True
+    )
+    if offline.exit_code == 0:
+        return None
+    for argv in uv_mirror_prep():
+        result = await ctx.sandbox.run(argv, cwd=path, timeout=300, untrusted=True)
+        if result.exit_code != 0:
+            return argv, result
+    for offline_argv, online_argv in uv_mirror_install(mirror):
+        result = await ctx.sandbox.run(
+            offline_argv, cwd=path, timeout=600, untrusted=True
+        )
+        if result.exit_code != 0:
+            result = await ctx.sandbox.run(
+                online_argv, cwd=path, timeout=600, untrusted=True
+            )
+            if result.exit_code != 0:
+                return online_argv, result
+    return None
+
+
 async def _run_checks(
-    ctx: PlaybookContext, path: Any
+    ctx: PlaybookContext, path: Any, *, mirror: str | None = None
 ) -> list[tuple[str, list[str], CommandResult]]:
+    if mirror:
+        failed = await _sync_with_mirror(ctx, path, mirror)
+        if failed is not None:
+            argv, result = failed
+            return [("sync", argv, result)]
     return [
         (
             name,

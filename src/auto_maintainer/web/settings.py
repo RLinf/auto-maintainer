@@ -239,6 +239,7 @@ async def settings_view(service: Service, user: User) -> dict[str, Any]:
             "max_repo_public_writes_per_hour": service.settings.write_caps[1],
             "agent_slots": service.engine.slots("agent")["size"],
             "deploy_checks": system.deploy_checks or "local",
+            "pypi_mirror": service.settings.pypi_mirror,
             "agent_slots_in_use": {
                 k: service.engine.slots("agent")[k] for k in ("people", "service")
             },
@@ -373,6 +374,11 @@ class WriteCapsBody(BaseModel):
 class DeployChecksBody(BaseModel):
     mode: DeployChecks | None = None
     """``None`` keeps the default, testing on this host."""
+
+
+class PypiMirrorBody(BaseModel):
+    url: str | None = Field(default=None, max_length=500)
+    """PyPI simple index URL; ``None`` or empty clears it and keeps the host's."""
 
 
 class AgentSlotsBody(BaseModel):
@@ -888,6 +894,35 @@ def build_router() -> APIRouter:
             DocumentBody(
                 yaml=yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
                 title=f"settings: deploys check commits by {body.mode or 'local'} tests",
+            ),
+            user,
+        )
+
+    @r.put("/pypi-mirror")
+    async def set_pypi_mirror(
+        request: Request, body: PypiMirrorBody, user: User = Depends(current_user)
+    ) -> dict[str, Any]:
+        """PyPI simple index URL used when installing Python dependencies for checks,
+        deploys, and agents. A settings change like any other: the owner's applies
+        at once."""
+        service = service_of(request)
+        text, _ = await service.settings_text()
+        data = _settings_data(text)
+        system = dict(data.get("system") or {})
+        url = (body.url or "").strip() or None
+        if url is None:
+            system.pop("pypi_mirror", None)
+        else:
+            system["pypi_mirror"] = url
+        if system:
+            data["system"] = system
+        else:
+            data.pop("system", None)
+        return await save(
+            request,
+            DocumentBody(
+                yaml=yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+                title="settings: PyPI mirror" if url else "settings: clear PyPI mirror",
             ),
             user,
         )

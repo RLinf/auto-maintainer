@@ -36,7 +36,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..domain.ports import CommitInfo, DeployResult, UpdateStatus
-from ..subproc import run
+from ..domain.settings import (
+    UV_OFFLINE_SYNC,
+    effective_pypi_mirror,
+    pypi_env,
+    uv_mirror_install,
+    uv_mirror_prep,
+)
+from ..subproc import ProcResult, run
 
 STATUS_FETCH_SECONDS = 60.0
 """How long ``status`` reuses its last fetch of the branch: the Service page reads the
@@ -51,6 +58,7 @@ a long pause."""
 RESTART_EXIT_CODE = 75
 """``am serve`` exits with this code to ask its supervisor for a restart."""
 
+DEFAULT_SYNC = ["uv", "sync", "--frozen"]
 DEFAULT_TEST = [
     "uv",
     "run",
@@ -100,6 +108,7 @@ class GitServiceUpdater:
         repo: str = "origin",
         test_command: list[str] | None = None,
         sync_command: list[str] | None = None,
+        pypi_mirror: str | None = None,
     ) -> None:
         self.checkout = checkout
         self.state_dir = state_dir
@@ -107,9 +116,59 @@ class GitServiceUpdater:
         self.source = source
         self.repo = repo
         self.test_command = test_command or DEFAULT_TEST
-        self.sync_command = sync_command or ["uv", "sync", "--frozen"]
+        self.sync_command = sync_command or list(DEFAULT_SYNC)
+        self.pypi_mirror = pypi_mirror
         self._fetched_at: float | None = None
         self._fetching: asyncio.Future[None] | None = None
+
+    def _uv_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        if self.pypi_mirror:
+            env.update(pypi_env(self.pypi_mirror))
+            env.pop("UV_INDEX_URL", None)
+        return env
+
+    async def _sync(self, cwd: Path, log: list[str], *, tail: int = 4000) -> ProcResult:
+        """Sync ``cwd/.venv``; when a PyPI mirror is configured and the default
+        ``uv sync --frozen`` is in use, export the locked hashes and install through
+        the mirror without touching ``uv.lock``."""
+        env = self._uv_env()
+        mirror = (
+            effective_pypi_mirror(self.pypi_mirror, os.environ)
+            if self.sync_command == DEFAULT_SYNC
+            else None
+        )
+        if mirror is None:
+            result = await run(self.sync_command, cwd=cwd, env=env, timeout=1800)
+            log.append(
+                f"$ {' '.join(self.sync_command)}\n{(result.stdout + result.stderr)[-tail:]}"
+            )
+            return result
+        offline = await run(list(UV_OFFLINE_SYNC), cwd=cwd, env=env, timeout=300)
+        if offline.ok:
+            log.append(
+                f"$ {' '.join(UV_OFFLINE_SYNC)}\n{(offline.stdout + offline.stderr)[-tail:]}"
+            )
+            return offline
+        for argv in uv_mirror_prep():
+            result = await run(argv, cwd=cwd, env=env, timeout=300)
+            if not result.ok:
+                log.append(
+                    f"$ {' '.join(argv)}\n{(result.stdout + result.stderr)[-tail:]}"
+                )
+                return result
+        last = offline
+        for offline_argv, online_argv in uv_mirror_install(mirror):
+            result = await run(offline_argv, cwd=cwd, env=env, timeout=1800)
+            used = offline_argv
+            if not result.ok:
+                result = await run(online_argv, cwd=cwd, env=env, timeout=1800)
+                used = online_argv
+            log.append(f"$ {' '.join(used)}\n{(result.stdout + result.stderr)[-tail:]}")
+            last = result
+            if not result.ok:
+                return result
+        return last
 
     @property
     def upstream(self) -> str:
@@ -274,15 +333,21 @@ class GitServiceUpdater:
         staging.parent.mkdir(parents=True, exist_ok=True)
         await self._git("worktree", "add", "-q", "--detach", str(staging), target)
         try:
-            for argv in (self.sync_command, self.test_command):
-                result = await run(argv, cwd=staging, timeout=1800)
-                log.append(
-                    f"$ {' '.join(argv)}\n{(result.stdout + result.stderr)[-4000:]}"
+            sync = await self._sync(staging, log)
+            if not sync.ok:
+                return DeployResult(
+                    ok=False, sha=target, previous_sha=previous, log="\n".join(log)
                 )
-                if not result.ok:
-                    return DeployResult(
-                        ok=False, sha=target, previous_sha=previous, log="\n".join(log)
-                    )
+            result = await run(
+                self.test_command, cwd=staging, env=self._uv_env(), timeout=1800
+            )
+            log.append(
+                f"$ {' '.join(self.test_command)}\n{(result.stdout + result.stderr)[-4000:]}"
+            )
+            if not result.ok:
+                return DeployResult(
+                    ok=False, sha=target, previous_sha=previous, log="\n".join(log)
+                )
         finally:
             await run(
                 ["git", "worktree", "remove", "--force", str(staging)],
@@ -299,10 +364,7 @@ class GitServiceUpdater:
             await self._git("merge", "--ff-only", "-q", target)
         else:
             await self._git("checkout", "-q", "--detach", target)
-        sync = await run(self.sync_command, cwd=self.checkout, timeout=1800)
-        log.append(
-            f"$ {' '.join(self.sync_command)}\n{(sync.stdout + sync.stderr)[-2000:]}"
-        )
+        await self._sync(self.checkout, log, tail=2000)
         if (self.checkout / "ui" / "package.json").is_file() and shutil.which("npm"):
             for argv in (
                 ["npm", "ci", "--no-audit", "--no-fund"],
