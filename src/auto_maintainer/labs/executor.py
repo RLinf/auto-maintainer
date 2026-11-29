@@ -52,6 +52,7 @@ from ..domain.labs import (
 )
 from ..domain.ports import GpuStatus, LabHost, Store
 from ..domain.profile import LabBinding, RepoProfile
+from ..domain.records import JobStatus
 from ..domain.secrets import redact_secrets
 from ..domain.settings import LabMachine
 from ..domain.snapshot import PrState
@@ -79,6 +80,13 @@ RUN_TAG = "AM_LAB_RUN"
 the command starts inherits it, servers left in the background too, so closing the
 session stops them all (``STOP``). Never the session's token, which stays with the
 agent."""
+
+CMD_TAG = "AM_LAB_CMD"
+"""Set to a unique id on each command ``run_in_session`` starts so a timed-out or
+cancelled command's process tree is stopped without disturbing earlier commands in
+the same session."""
+
+TERMINAL_JOBS = (JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED)
 
 KEEP_VAR = "AM_LAB_KEEP"
 """Set in every command to the PR's lasting folder (``keep_path``)."""
@@ -137,26 +145,105 @@ PR_FOLDER = re.compile(r"^([A-Za-z0-9_.-]+?)__([A-Za-z0-9_.-]+)-(\d+)$")
 
 STOP = """tag=%(tag)s
 dir=%(dir)s
-me=$$
-pids=""
-for p in /proc/[0-9]*; do
-  pid=${p#/proc/}
-  [ "$pid" = "$me" ] && continue
-  if [ -n "$tag" ] && grep -qzx -- "$tag" "$p/environ" 2>/dev/null; then
-    pids="$pids $pid"; continue
+me=${BASHPID:-$$}
+declare -A skip=() skip_pgid=() all_seen=()
+cur=$me
+while [ -n "$cur" ] && [ "$cur" != "0" ] && [ "$cur" != "1" ] && [ -z "${skip[$cur]+x}" ]; do
+  skip[$cur]=1
+  if IFS= read -r st < "/proc/$cur/stat" 2>/dev/null; then
+    rest=${st##*) }
+    read -r _ pp pg _ <<< "$rest"
+    [ -n "$pg" ] && skip_pgid[$pg]=1
+    cur=$pp
+  else
+    break
   fi
-  cwd=$(readlink "$p/cwd" 2>/dev/null) || continue
-  case "$cwd" in "$dir"|"$dir"/*) pids="$pids $pid";; esac
 done
-if [ -n "$pids" ]; then
-  kill -TERM $pids 2>/dev/null
-  sleep 5
-  kill -KILL $pids 2>/dev/null
+scan_pids() {
+  found=()
+  found_pgids=()
+  local -A ppid=() pgrp=() hit=() hit_pgid=()
+  local p pid st rest state pp pg cwd arg
+  for p in /proc/[0-9]*; do
+    pid=${p#/proc/}
+    [ -n "${skip[$pid]+x}" ] && continue
+    IFS= read -r st < "$p/stat" 2>/dev/null || continue
+    rest=${st##*) }
+    read -r state pp pg _ <<< "$rest"
+    [ "$state" = "Z" ] && continue
+    [ "$pp" = "$me" ] && continue
+    ppid[$pid]=$pp
+    pgrp[$pid]=$pg
+    if [ -n "$tag" ] && grep -qzx -- "$tag" "$p/environ" 2>/dev/null; then
+      hit[$pid]=1; continue
+    fi
+    if [ -n "$dir" ]; then
+      cwd=$(readlink "$p/cwd" 2>/dev/null) || cwd=""
+      case "$cwd" in
+        "$dir"|"$dir"/*) hit[$pid]=1; continue ;;
+      esac
+      if [ -r "$p/cmdline" ]; then
+        while IFS= read -r -d '' arg || [ -n "$arg" ]; do
+          case "$arg" in
+            "$dir"|"$dir"/*|*"=$dir"|*"=$dir"/*|*":$dir"|*":$dir"/*|*" $dir"|*" $dir"/*|*" $dir "*)
+              hit[$pid]=1; break ;;
+          esac
+        done < "$p/cmdline" 2>/dev/null
+        [ -n "${hit[$pid]+x}" ] && continue
+      fi
+    fi
+  done
+  local changed=1
+  while [ "$changed" -eq 1 ]; do
+    changed=0
+    for pid in "${!hit[@]}"; do
+      pg=${pgrp[$pid]}
+      if [ -n "$pg" ] && [ "$pg" != "0" ] && [ "$pg" != "1" ] && [ -z "${skip_pgid[$pg]+x}" ]; then
+        hit_pgid[$pg]=1
+      fi
+    done
+    for pid in "${!ppid[@]}"; do
+      [ -n "${hit[$pid]+x}" ] && continue
+      pp=${ppid[$pid]}
+      pg=${pgrp[$pid]}
+      if [ -n "${hit[$pp]+x}" ] || [ -n "${hit_pgid[$pg]+x}" ]; then
+        hit[$pid]=1
+        changed=1
+      fi
+    done
+  done
+  found=("${!hit[@]}")
+  found_pgids=("${!hit_pgid[@]}")
+}
+scan_pids
+if [ "${#found[@]}" -gt 0 ]; then
+  for pid in "${found[@]}"; do all_seen[$pid]=1; done
+  kill -TERM "${found[@]}" 2>/dev/null || true
+  for pg in "${found_pgids[@]}"; do kill -TERM -- "-$pg" 2>/dev/null || true; done
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.5
+    scan_pids
+    [ "${#found[@]}" -eq 0 ] && break
+  done
+  if [ "${#found[@]}" -gt 0 ]; then
+    for pid in "${found[@]}"; do all_seen[$pid]=1; done
+    kill -KILL "${found[@]}" 2>/dev/null || true
+    for pg in "${found_pgids[@]}"; do kill -KILL -- "-$pg" 2>/dev/null || true; done
+    sleep 0.5
+    scan_pids
+    if [ "${#found[@]}" -gt 0 ]; then
+      for pid in "${found[@]}"; do all_seen[$pid]=1; done
+      kill -KILL "${found[@]}" 2>/dev/null || true
+      for pg in "${found_pgids[@]}"; do kill -KILL -- "-$pg" 2>/dev/null || true; done
+    fi
+  fi
 fi
-printf 'stopped %%s\n' "$(echo $pids | wc -w)"
+printf 'stopped %%s\n' "${#all_seen[@]}"
 """
-"""Stop every process of a session: those carrying its tag, and those running in its
-run folder (from before the tag, or that cleared their environment)."""
+"""Stop every process of a session or timed-out command: those carrying its tag,
+those running in or referencing its run folder, and every live descendant or shared
+process group; re-scan before and after ``SIGKILL`` so workers respawned during the
+grace window (for example by Ray or multi-process GPU servers) are stopped too."""
 
 SURVEY = """root=%(root)s
 for d in "$root"/*/; do
@@ -235,6 +322,10 @@ class LabSession:
     """Absolute ceiling beyond which sliding activity extensions stop."""
     active_commands: int = 0
     """Number of commands currently running in this session."""
+    active_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    """Tasks currently executing commands in this session, cancelled on close/stop."""
+    stopping_processes: bool = False
+    """True while ``stop_session_processes`` is stopping the whole session's tree."""
     progress: Callable[[LabProgress], Awaitable[None]] | None = None
     log: list[dict[str, Any]] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -361,6 +452,7 @@ class LabExecutor:
         self._fixed = dict(hosts)
         self._sessions: dict[str, LabSession] = {}
         self._opening: dict[str, LabSession] = {}
+        self._retry_clean: dict[str, dict[str, Any]] = {}
         self.progress_sink: (
             Callable[[str, str, int | None, str, LabProgress], Awaitable[None]] | None
         ) = None
@@ -533,73 +625,79 @@ class LabExecutor:
         )
         await self._remember(session)
 
-        used_git = False
-        if (
-            sync_git is not None
-            and default_branch
-            and head_sha
-            and callable(getattr(host, "mirror_url", None))
-            and callable(getattr(host, "ssh_command", None))
-        ):
-            mirror = f"{root}/mirrors/{repo.replace('/', '__')}.git"
-            await tell(phase=f"Syncing git mirror on {payload.lab}")
-            init = await host.run(
-                f"mkdir -p {shlex.quote(root + '/mirrors')} {shlex.quote(keep)} "
-                f"{shlex.quote(run_dir)} && touch {shlex.quote(keep + '/' + KEEP_MARK)} "
-                f"&& ([ -d {shlex.quote(mirror + '/objects')} ] || git init -q --bare {shlex.quote(mirror)})",
-                timeout=120,
-            )
-            if init.exit_code == 0:
-                await sync_git(host.mirror_url(mirror), host.ssh_command())  # type: ignore[attr-defined]
-                head_wt = f"{run_dir}/head"
-                await tell("head", phase=f"Checking out PR worktree on {payload.lab}")
-                wt_cmd = (
-                    f"git --git-dir {shlex.quote(mirror)} worktree add -q --detach "
-                    f"{shlex.quote(head_wt)} {shlex.quote(head_sha)}"
+        try:
+            used_git = False
+            if (
+                sync_git is not None
+                and default_branch
+                and head_sha
+                and callable(getattr(host, "mirror_url", None))
+                and callable(getattr(host, "ssh_command", None))
+            ):
+                mirror = f"{root}/mirrors/{repo.replace('/', '__')}.git"
+                await tell(phase=f"Syncing git mirror on {payload.lab}")
+                init = await host.run(
+                    f"mkdir -p {shlex.quote(root + '/mirrors')} {shlex.quote(keep)} "
+                    f"{shlex.quote(run_dir)} && touch {shlex.quote(keep + '/' + KEEP_MARK)} "
+                    f"&& ([ -d {shlex.quote(mirror + '/objects')} ] || git init -q --bare {shlex.quote(mirror)})",
+                    timeout=120,
                 )
-                wt_res = await host.run(wt_cmd, timeout=300)
-                if wt_res.exit_code == 0:
-                    # Restore instruction/skill files from default branch so PR cannot hijack them.
-                    await host.run(
-                        _RESTORE_INSTRUCTIONS_SH
-                        % {
-                            "wt": shlex.quote(head_wt),
-                            "ref": shlex.quote(f"origin/{default_branch}"),
-                        },
-                        timeout=120,
+                if init.exit_code == 0:
+                    await sync_git(host.mirror_url(mirror), host.ssh_command())  # type: ignore[attr-defined]
+                    head_wt = f"{run_dir}/head"
+                    await tell(
+                        "head", phase=f"Checking out PR worktree on {payload.lab}"
                     )
-                    if "base" in payload.sides and base_sha:
+                    wt_cmd = (
+                        f"git --git-dir {shlex.quote(mirror)} worktree add -q --detach "
+                        f"{shlex.quote(head_wt)} {shlex.quote(head_sha)}"
+                    )
+                    wt_res = await host.run(wt_cmd, timeout=300)
+                    if wt_res.exit_code == 0:
+                        # Restore instruction/skill files from default branch so PR cannot hijack them.
                         await host.run(
-                            f"git --git-dir {shlex.quote(mirror)} worktree add -q --detach "
-                            f"{shlex.quote(run_dir + '/base')} {shlex.quote(base_sha)}",
-                            timeout=300,
+                            _RESTORE_INSTRUCTIONS_SH
+                            % {
+                                "wt": shlex.quote(head_wt),
+                                "ref": shlex.quote(f"origin/{default_branch}"),
+                            },
+                            timeout=120,
                         )
-                    session.worktree = head_wt
-                    session.mirror = mirror
-                    used_git = True
+                        if "base" in payload.sides and base_sha:
+                            await host.run(
+                                f"git --git-dir {shlex.quote(mirror)} worktree add -q --detach "
+                                f"{shlex.quote(run_dir + '/base')} {shlex.quote(base_sha)}",
+                                timeout=300,
+                            )
+                        session.worktree = head_wt
+                        session.mirror = mirror
+                        used_git = True
 
-        if not used_git:
-            # Archive fallback (fakes, non-git machines, or when git mirror sync is unavailable).
-            lasting = f"mkdir -p {shlex.quote(keep)} && touch {shlex.quote(keep + '/' + KEEP_MARK)} && "
-            for side in payload.sides:
-                if side not in code:
-                    continue
-                await tell(side, phase=f"Copying the {side} code to {payload.lab}")
-                put = await host.run(
-                    lasting
-                    + f"mkdir -p {shlex.quote(run_dir + '/' + side)} && base64 -d "
-                    f"| tar -xzf - -C {shlex.quote(run_dir + '/' + side)}",
-                    timeout=900,
-                    stdin=code[side],
-                )
-                lasting = ""
-                if put.exit_code != 0:
-                    await self.close_session(session.id)
-                    return {
-                        "lab": payload.lab,
-                        "error": f"could not copy the {side} code to the machine",
-                        "tail": _tail(put.stdout + "\n" + put.stderr),
-                    }
+            if not used_git:
+                # Archive fallback (fakes, non-git machines, or when git mirror sync is unavailable).
+                lasting = f"mkdir -p {shlex.quote(keep)} && touch {shlex.quote(keep + '/' + KEEP_MARK)} && "
+                for side in payload.sides:
+                    if side not in code:
+                        continue
+                    await tell(side, phase=f"Copying the {side} code to {payload.lab}")
+                    put = await host.run(
+                        lasting
+                        + f"mkdir -p {shlex.quote(run_dir + '/' + side)} && base64 -d "
+                        f"| tar -xzf - -C {shlex.quote(run_dir + '/' + side)}",
+                        timeout=900,
+                        stdin=code[side],
+                    )
+                    lasting = ""
+                    if put.exit_code != 0:
+                        await self.close_session(session.id)
+                        return {
+                            "lab": payload.lab,
+                            "error": f"could not copy the {side} code to the machine",
+                            "tail": _tail(put.stdout + "\n" + put.stderr),
+                        }
+        except BaseException:
+            await self.close_session(session.id)
+            raise
 
         self._sessions[session.id] = session
         self._opening.pop(session.id, None)
@@ -707,6 +805,11 @@ class LabExecutor:
                 with contextlib.suppress(Exception):
                     await on_line(line)
 
+        cmd_id = new_id("cmd")
+        cmd_env = {**session.env, CMD_TAG: cmd_id}
+        current = asyncio.current_task()
+        if current is not None:
+            session.active_tasks.add(current)
         session.active_commands += 1
         try:
             async with session.lock:
@@ -714,13 +817,26 @@ class LabExecutor:
                 result = await host.run(
                     "\n".join([*session.before, command]),
                     cwd=f"{session.run_dir}/{side}",
-                    env=session.env,
+                    env=cmd_env,
                     timeout=timeout,
                     on_output=output,
                 )
+        except asyncio.CancelledError:
+            if not session.closed and not session.stopping_processes:
+                with contextlib.suppress(BaseException):
+                    await asyncio.shield(
+                        self._stop_processes(session.lab, tag=f"{CMD_TAG}={cmd_id}")
+                    )
+            raise
         finally:
+            if current is not None:
+                session.active_tasks.discard(current)
             session.active_commands = max(0, session.active_commands - 1)
             session.slide(self.clock.now())
+        if result.timed_out and not session.closed:
+            # Killing the local ssh client on timeout leaves remote processes running;
+            # stop this command's remote process tree before returning to the agent.
+            await self._stop_processes(session.lab, tag=f"{CMD_TAG}={cmd_id}")
         outcome = {
             "exit_code": result.exit_code,
             "timed_out": result.timed_out,
@@ -847,9 +963,27 @@ class LabExecutor:
         )
         return outcome
 
+    async def stop_session_processes(self, session_id: str) -> None:
+        """Stop any running commands and processes of ``session_id`` on its test
+        machine while keeping the session and its run folder open (for a retry or
+        restart)."""
+        session = self._sessions.get(session_id) or self._opening.get(session_id)
+        if session is None or session.closed:
+            return
+        session.stopping_processes = True
+        try:
+            for task in list(session.active_tasks):
+                task.cancel()
+            await self._stop_processes(
+                session.lab, session.run_dir, f"{RUN_TAG}={session.id}"
+            )
+        finally:
+            session.stopping_processes = False
+
     async def close_session(self, session_id: str) -> dict[str, Any] | None:
-        """End a session: remove its run folder and release its GPU. Returns what
-        ran in it; ``None`` when there is no such session."""
+        """End a session: cancel active commands, stop its processes, remove its run
+        folder, and release its GPU. Returns what ran in it; ``None`` when there is
+        no such session."""
         session = self._sessions.pop(session_id, None) or self._opening.pop(
             session_id, None
         )
@@ -858,14 +992,30 @@ class LabExecutor:
         self._opening.pop(session_id, None)
         if not session.closed:
             session.closed = True
+            for task in list(session.active_tasks):
+                task.cancel()
             await session.tell(phase=f"Removing the run folder on {session.lab}")
-            await self._clean(
+            cleaned = await self._clean(
                 session.lab,
                 session.run_dir,
                 session.id,
                 mirror=session.mirror,
             )
-            await self._forget(session_id)
+            if cleaned:
+                self._retry_clean.pop(session_id, None)
+                await self._forget(session_id)
+            else:
+                self._retry_clean[session_id] = {
+                    "id": session.id,
+                    "lab": session.lab,
+                    "run_dir": session.run_dir,
+                    "mirror": session.mirror,
+                }
+                open_ = await self.store.get_state(SESSIONS_KEY) or {}
+                record = session.record()
+                record["ready"] = False
+                open_[session_id] = record
+                await self.store.set_state(SESSIONS_KEY, open_)
         return {
             "lab": session.lab,
             "gpu": session.gpu,
@@ -873,44 +1023,89 @@ class LabExecutor:
             "commands": session.log,
         }
 
-    async def expire_sessions(self) -> int:
-        """Close sessions that are idle past their sliding deadline or past their
-        hard wall-clock ceiling; never interrupt an actively running command before
-        its hard ceiling."""
-        now = self.clock.now()
-        late = [
+    async def close_job_sessions(self, job_id: str) -> int:
+        """Close every open or opening session belonging to ``job_id``."""
+        ids = [
             s.id
-            for s in self._sessions.values()
-            if (s.hard_deadline or s.deadline) <= now
-            or (s.active_commands == 0 and s.deadline <= now)
+            for s in [*self._sessions.values(), *self._opening.values()]
+            if s.job == job_id
         ]
+        for session_id in ids:
+            await self.close_session(session_id)
+        return len(ids)
+
+    async def _job_ended(self, job_id: str | None) -> bool:
+        if not job_id:
+            return False
+        job = await self.store.get_job(job_id)
+        return job is not None and job.status in TERMINAL_JOBS
+
+    async def expire_sessions(self) -> int:
+        """Close sessions that are idle past their sliding deadline, past their hard
+        wall-clock ceiling, or belong to a job that has already ended; never
+        interrupt an actively running command before its hard ceiling unless its job
+        ended. Also retry any earlier remote cleanups that failed transiently."""
+        for session_id, pending in list(self._retry_clean.items()):
+            cleaned = await self._clean(
+                pending["lab"],
+                pending["run_dir"],
+                pending.get("id") or session_id,
+                mirror=pending.get("mirror"),
+            )
+            if cleaned:
+                self._retry_clean.pop(session_id, None)
+                await self._forget(session_id)
+        now = self.clock.now()
+        late: list[str] = []
+        for s in list(self._sessions.values()):
+            if (
+                (s.hard_deadline or s.deadline) <= now
+                or (s.active_commands == 0 and s.deadline <= now)
+                or await self._job_ended(s.job)
+            ):
+                late.append(s.id)
         for session_id in late:
             await self.close_session(session_id)
         return len(late)
 
     async def recover_sessions(self) -> int:
         """After a restart: keep the sessions the last process left open that are
-        ready and have time left, with new tokens, for their jobs' agents to resume
-        in (the folders, environments, and GPU stay theirs); clean up the rest.
-        Returns how many were cleaned up."""
+        ready, have time left, and whose job has not ended, with new tokens, for
+        their jobs' agents to resume in (stopping any orphaned processes from before
+        the restart while keeping their folders); clean up the rest. Returns how
+        many were cleaned up."""
         left = await self.store.get_state(SESSIONS_KEY) or {}
         now = self.clock.now()
         kept: dict[str, Any] = {}
         cleaned = 0
         for session_id, record in left.items():
             session = self._adopted(session_id, record, now)
-            if session is not None:
+            if session is not None and not await self._job_ended(session.job):
+                await self._stop_processes(
+                    session.lab, session.run_dir, f"{RUN_TAG}={session.id}"
+                )
                 self._sessions[session.id] = session
                 kept[session.id] = session.record()
                 continue
             cleaned += 1
+            ok = False
             with contextlib.suppress(Exception):
-                await self._clean(
+                ok = await self._clean(
                     record["lab"],
                     record["run_dir"],
                     str(record.get("id") or session_id),
                     mirror=record.get("mirror"),
                 )
+            if not ok:
+                failed = dict(record)
+                failed["ready"] = False
+                kept[session_id] = failed
+                self._retry_clean[session_id] = {
+                    "id": str(record.get("id") or session_id),
+                    "lab": record["lab"],
+                    "run_dir": record["run_dir"],
+                    "mirror": record.get("mirror"),
+                }
         await self.store.set_state(SESSIONS_KEY, kept)
         return cleaned
 
@@ -965,6 +1160,20 @@ class LabExecutor:
                 return session
         return None
 
+    async def _stop_processes(self, lab: str, run_dir: str = "", tag: str = "") -> bool:
+        """Stop processes matching ``tag`` and/or ``run_dir`` on ``lab``."""
+        host = self.hosts.get(lab)
+        if host is None:
+            return True
+        try:
+            res = await host.run(
+                STOP % {"tag": shlex.quote(tag), "dir": shlex.quote(run_dir)},
+                timeout=60,
+            )
+            return res.exit_code == 0 and not res.timed_out
+        except Exception:
+            return False
+
     async def _clean(
         self,
         lab: str,
@@ -972,32 +1181,35 @@ class LabExecutor:
         session_id: str | None = None,
         *,
         mirror: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Stop what the session started (``STOP``), remove any git worktrees and
-        its run folder. The PR's lasting folder stays."""
+        its run folder. The PR's lasting folder stays. Returns whether the cleanup
+        command succeeded."""
         host = self.hosts.get(lab)
-        if host is not None:
-            wt_clean = ""
-            if mirror:
-                qmirror = shlex.quote(mirror)
-                wt_clean = (
-                    f"git --git-dir {qmirror} worktree remove --force {shlex.quote(run_dir + '/head')} 2>/dev/null || true; "
-                    f"git --git-dir {qmirror} worktree remove --force {shlex.quote(run_dir + '/base')} 2>/dev/null || true; "
-                    f"git --git-dir {qmirror} worktree prune 2>/dev/null || true; "
-                )
-            with contextlib.suppress(Exception):
-                await host.run(
-                    STOP
-                    % {
-                        "tag": shlex.quote(
-                            f"{RUN_TAG}={session_id}" if session_id else ""
-                        ),
-                        "dir": shlex.quote(run_dir),
-                    }
-                    + wt_clean
-                    + f"rm -rf {shlex.quote(run_dir)}",
-                    timeout=300,
-                )
+        if host is None:
+            return True
+        wt_clean = ""
+        if mirror:
+            qmirror = shlex.quote(mirror)
+            wt_clean = (
+                f"git --git-dir {qmirror} worktree remove --force {shlex.quote(run_dir + '/head')} 2>/dev/null || true; "
+                f"git --git-dir {qmirror} worktree remove --force {shlex.quote(run_dir + '/base')} 2>/dev/null || true; "
+                f"git --git-dir {qmirror} worktree prune 2>/dev/null || true; "
+            )
+        try:
+            res = await host.run(
+                STOP
+                % {
+                    "tag": shlex.quote(f"{RUN_TAG}={session_id}" if session_id else ""),
+                    "dir": shlex.quote(run_dir),
+                }
+                + wt_clean
+                + f"rm -rf {shlex.quote(run_dir)}",
+                timeout=300,
+            )
+            return res.exit_code == 0 and not res.timed_out
+        except Exception:
+            return False
 
     async def _root(self, lab: str, host: LabHost, machine: LabMachine) -> str:
         """The machine's work folder, made absolute against its login's home."""
@@ -1129,7 +1341,8 @@ class LabExecutor:
             if binding.throwaway_env_root
             else None
         )
-        env: dict[str, str] = {}
+        run_id = new_id("labrun")
+        env: dict[str, str] = {RUN_TAG: run_id}
         command_template = template.run
         gpu: int | None = None
         deferred = False
@@ -1195,7 +1408,12 @@ class LabExecutor:
             }
         finally:
             cleanup = (
-                f"git -C {base} worktree remove --force {wt} 2>/dev/null; rm -rf {wt}"
+                STOP
+                % {
+                    "tag": shlex.quote(f"{RUN_TAG}={run_id}"),
+                    "dir": shlex.quote(worktree),
+                }
+                + f"git -C {base} worktree remove --force {wt} 2>/dev/null; rm -rf {wt}"
             )
             if throwaway:
                 cleanup += f"; rm -rf {shlex.quote(throwaway)}"

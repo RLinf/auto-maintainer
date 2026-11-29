@@ -504,6 +504,9 @@ class Service:
             adapters.clock,
             settings.pools,
             serves=self.serves,
+            on_job_ended=adapters.lab_runner.close_job_sessions
+            if adapters.lab_runner is not None
+            else None,
         )
         self.engine.on_change = lambda job: self.progress.changed(
             job.id, job.repo, job.number

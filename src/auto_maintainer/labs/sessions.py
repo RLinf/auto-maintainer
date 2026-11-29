@@ -225,11 +225,17 @@ class LabSessionServer:
         job = asyncio.create_task(work())
 
         async def stream() -> AsyncIterator[bytes]:
-            while True:
-                line = await lines.get()
-                if line is None:
-                    break
-                yield (line + "\n").encode()
-            yield (END + json.dumps(await job) + "\n").encode()
+            try:
+                while True:
+                    line = await lines.get()
+                    if line is None:
+                        break
+                    yield (line + "\n").encode()
+                yield (END + json.dumps(await job) + "\n").encode()
+            finally:
+                if not job.done():
+                    job.cancel()
+                    with contextlib.suppress(BaseException):
+                        await job
 
         return StreamingResponse(stream(), media_type="text/plain")

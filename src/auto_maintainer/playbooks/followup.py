@@ -88,6 +88,7 @@ from .review_session import (
     earlier_work,
     review_machine,
     session_task_fields,
+    stop_processes,
     testing_block,
 )
 
@@ -258,8 +259,11 @@ class Followup(Playbook):
             )
         finally:
             await ctx.workspace.release(workdir)
-            # A run the job's next try (or the next start) picks up keeps its session.
-            if not keeps_session(ctx, answer):
+            # A run the job's next try (or the next start) picks up keeps its session
+            # folder, but stops any processes left running on the test machine.
+            if keeps_session(ctx, answer):
+                await stop_processes(ctx, machine)
+            else:
                 await close(ctx, machine)
         await forget_report(ctx)
 

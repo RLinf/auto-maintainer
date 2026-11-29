@@ -16,6 +16,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import sys
+
+import pytest
+
 from auto_maintainer.subproc import run
 
 
@@ -42,3 +48,25 @@ async def test_a_failing_listener_never_stops_the_run_and_timeouts_still_kill() 
         ["bash", "-c", "echo start; sleep 30"], timeout=0.5, on_line=broken
     )
     assert slow.timed_out and slow.stdout == "start\n"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+async def test_cancelling_a_run_kills_its_process_group() -> None:
+    started = asyncio.Event()
+    child_pid: list[int] = []
+
+    async def hear(line: str) -> None:
+        if line.isdigit():
+            child_pid.append(int(line))
+            started.set()
+
+    task = asyncio.create_task(
+        run(["bash", "-c", "sleep 60 & echo $!; wait"], timeout=30, on_line=hear)
+    )
+    await asyncio.wait_for(started.wait(), 5)
+    assert child_pid
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.1)
+    assert not os.path.exists(f"/proc/{child_pid[0]}")

@@ -635,7 +635,11 @@ class ReproducePlaybook(Playbook):
         finally:
             await ctx.workspace.release(workdir)
             keep = keeps_session(ctx, answer)
-            closed = None if keep else await ctx.lab_sessions.close(session_id)
+            if keep:
+                await ctx.lab_sessions.stop_processes(session_id)
+                closed = None
+            else:
+                closed = await ctx.lab_sessions.close(session_id)
         if answer is None or not answer.ok or answer.structured is None:
             raise RuntimeError(
                 f"the reproduction agent failed: {answer.error if answer else 'no answer'}"

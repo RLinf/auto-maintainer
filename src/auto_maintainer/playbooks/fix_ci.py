@@ -366,9 +366,12 @@ class FixCiPlaybook(Playbook):
         finally:
             await ctx.workspace.release(workdir)
             keep = keeps_session(ctx, answer)
-            if session_id and ctx.lab_sessions is not None and not keep:
-                closed = await ctx.lab_sessions.close(session_id)
-                commands = list((closed or {}).get("commands") or [])
+            if session_id and ctx.lab_sessions is not None:
+                if keep:
+                    await ctx.lab_sessions.stop_processes(session_id)
+                else:
+                    closed = await ctx.lab_sessions.close(session_id)
+                    commands = list((closed or {}).get("commands") or [])
         if answer is None or not answer.ok:
             error = answer.error if answer else "no answer"
             if answer is not None and may_succeed_later(answer):

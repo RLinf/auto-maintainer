@@ -58,8 +58,10 @@ class Engine:
         pools: dict[str, int] | None = None,
         lease_seconds: int = 3900,
         serves: Callable[[str], bool] | None = None,
+        on_job_ended: Callable[[str], Awaitable[object]] | None = None,
     ) -> None:
         self.serves = serves or (lambda repo: True)
+        self._on_job_ended = on_job_ended
         self.store = store
         self.playbooks = {p.name: p for p in playbooks}
         self._context = context
@@ -224,6 +226,8 @@ class Engine:
             job.lease_until = None
             job.updated_at = now
             await self.store.save_job(job)
+            if job.status == JobStatus.FAILED:
+                await self._release_job(job.id)
         return len(left)
 
     def start(self) -> None:
@@ -345,6 +349,7 @@ class Engine:
             self._stopped[job_id] = by
             task.cancel()
             await asyncio.wait({task}, timeout=30)
+            await self._release_job(job_id)
             return await self.store.get_job(job_id)
         job.status = JobStatus.CANCELLED
         job.error = f"stopped by {by}"
@@ -352,8 +357,18 @@ class Engine:
         job.wait = None
         job.updated_at = self.clock.now()
         await self.store.save_job(job)
+        await self._release_job(job.id)
         self._changed(job)
         return job
+
+    async def _release_job(self, job_id: str) -> None:
+        """Close any lab sessions still open for a job that ended."""
+        if self._on_job_ended is None:
+            return
+        try:
+            await self._on_job_ended(job_id)
+        except Exception:
+            log.exception("releasing lab sessions for ended job %s failed", job_id)
 
     async def run_job(self, job: Job) -> PlaybookResult | None:
         current = asyncio.current_task()
@@ -374,6 +389,7 @@ class Engine:
             job.lease_until = None
             job.updated_at = self.clock.now()
             await self.store.save_job(job)
+            await self._release_job(job.id)
             self._changed(job)
             return None
         finally:
@@ -421,6 +437,8 @@ class Engine:
             job.lease_until = None
             job.updated_at = self.clock.now()
             await self.store.save_job(job)
+            if job.status == JobStatus.FAILED:
+                await self._release_job(job.id)
             self._changed(job)
             await self._finished(job)
             return None
@@ -471,6 +489,8 @@ class Engine:
         else:
             job.status = JobStatus.DONE
         await self.store.save_job(job)
+        if job.status in (JobStatus.DONE, JobStatus.FAILED):
+            await self._release_job(job.id)
         self._changed(job)
         for e in result.events:
             await self.bus.publish(e)
