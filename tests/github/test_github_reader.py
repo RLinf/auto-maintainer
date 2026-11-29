@@ -819,6 +819,181 @@ def test_light_fingerprint_tracks_individual_status_contexts():
     assert _light_fingerprint(base) != _light_fingerprint(finished_en)
 
 
+def test_light_fingerprint_tracks_mergeable_and_merge_state():
+    """Another PR merging into the base branch changes mergeability and merge state
+    without touching ``updatedAt``, ``headRefOid``, reviews, or checks."""
+    from auto_maintainer.forges.github.reader import _LIGHT_QUERY, _light_fingerprint
+
+    assert "mergeable" in _LIGHT_QUERY and "mergeStateStatus" in _LIGHT_QUERY
+    base = {
+        "updatedAt": "2026-11-20T00:00:00Z",
+        "headRefOid": "a" * 40,
+        "reviewDecision": None,
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "reviewThreads": {"totalCount": 0, "nodes": []},
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "status": None,
+                        "checkSuites": {"totalCount": 0, "nodes": []},
+                    }
+                }
+            ]
+        },
+    }
+    assert _light_fingerprint(base) != _light_fingerprint(
+        {**base, "mergeable": "UNKNOWN"}
+    )
+    assert _light_fingerprint(base) != _light_fingerprint(
+        {**base, "mergeable": "CONFLICTING"}
+    )
+    assert _light_fingerprint(base) != _light_fingerprint(
+        {**base, "mergeStateStatus": "BEHIND"}
+    )
+
+
+async def test_list_open_prs_refetches_when_mergeability_changes_or_was_unknown(
+    client, router
+):
+    """After another PR merges into the base branch, GitHub recalculates mergeability
+    (transiently returning ``UNKNOWN`` before settling on ``CONFLICTING``) without
+    changing ``updatedAt``; ``list_open_prs`` refreshes past both stale ``MERGEABLE``
+    and cached ``UNKNOWN``."""
+    state = {
+        "light_mergeable": "MERGEABLE",
+        "light_state": "CLEAN",
+        "full_mergeable": "MERGEABLE",
+        "full_state": "CLEAN",
+    }
+    full_queries: list[str] = []
+
+    def graphql(request: httpx.Request) -> httpx.Response:
+        query = json.loads(request.content)["query"]
+        if "pullRequests(states: OPEN" in query:
+            node = {
+                **_light(42, "2026-10-02T09:30:00Z", []),
+                "mergeable": state["light_mergeable"],
+                "mergeStateStatus": state["light_state"],
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "repository": {
+                            "pullRequests": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [node],
+                            }
+                        }
+                    }
+                },
+            )
+        full_queries.append(query)
+        full = {
+            **load_fixture("pr_node.json"),
+            "mergeable": state["full_mergeable"],
+            "mergeStateStatus": state["full_state"],
+        }
+        return httpx.Response(200, json={"data": {"repository": {"p42": full}}})
+
+    router.post("/graphql").mock(side_effect=graphql)
+    reader = GitHubReader(client)
+
+    [first] = await reader.list_open_prs("acme/widget")
+    assert first.mergeable == Mergeable.MERGEABLE
+    assert len(full_queries) == 1
+
+    # Unchanged settled mergeability stays cached.
+    [cached] = await reader.list_open_prs("acme/widget")
+    assert cached.mergeable == Mergeable.MERGEABLE
+    assert len(full_queries) == 1
+
+    # Another PR merges into main: GitHub transiently returns UNKNOWN.
+    state["light_mergeable"] = "UNKNOWN"
+    state["light_state"] = "UNKNOWN"
+    state["full_mergeable"] = "UNKNOWN"
+    state["full_state"] = "UNKNOWN"
+    [recomputing] = await reader.list_open_prs("acme/widget")
+    assert recomputing.mergeable == Mergeable.UNKNOWN
+    assert len(full_queries) == 2
+
+    # Even if the light query still sees UNKNOWN, a cached UNKNOWN snapshot is
+    # refetched so a full query can pick up the settled verdict immediately.
+    state["full_mergeable"] = "CONFLICTING"
+    state["full_state"] = "DIRTY"
+    [settled] = await reader.list_open_prs("acme/widget")
+    assert settled.mergeable == Mergeable.CONFLICTING
+    assert len(full_queries) == 3
+
+    # Once light and full agree on CONFLICTING/DIRTY, one refresh syncs the
+    # fingerprint and subsequent listings hit the cache.
+    state["light_mergeable"] = "CONFLICTING"
+    state["light_state"] = "DIRTY"
+    [synced] = await reader.list_open_prs("acme/widget")
+    assert synced.mergeable == Mergeable.CONFLICTING
+    assert len(full_queries) == 4
+    [hit] = await reader.list_open_prs("acme/widget")
+    assert hit.mergeable == Mergeable.CONFLICTING
+    assert len(full_queries) == 4
+
+
+async def test_list_open_prs_refetches_transient_unknown_cached_by_get_pr(
+    client, router
+):
+    """A ``get_pr`` that transiently reads ``UNKNOWN`` while keeping the prior light
+    fingerprint does not leave ``list_open_prs`` serving ``UNKNOWN``."""
+    full_mergeable = ["MERGEABLE"]
+    full_queries: list[str] = []
+
+    def graphql(request: httpx.Request) -> httpx.Response:
+        query = json.loads(request.content)["query"]
+        if "pullRequests(states: OPEN" in query:
+            node = {
+                **_light(42, "2026-10-02T09:30:00Z", []),
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+            }
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "repository": {
+                            "pullRequests": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": [node],
+                            }
+                        }
+                    }
+                },
+            )
+        full_queries.append(query)
+        full = {
+            **load_fixture("pr_node.json"),
+            "mergeable": full_mergeable[0],
+            "mergeStateStatus": "CLEAN",
+        }
+        return httpx.Response(200, json={"data": {"repository": {"p42": full}}})
+
+    router.post("/graphql").mock(side_effect=graphql)
+    reader = GitHubReader(client)
+
+    [initial] = await reader.list_open_prs("acme/widget")
+    assert initial.mergeable == Mergeable.MERGEABLE
+    assert len(full_queries) == 1
+
+    full_mergeable[0] = "UNKNOWN"
+    transient = await reader.get_pr("acme/widget", 42)
+    assert transient is not None and transient.mergeable == Mergeable.UNKNOWN
+    assert len(full_queries) == 2
+
+    full_mergeable[0] = "MERGEABLE"
+    [recovered] = await reader.list_open_prs("acme/widget")
+    assert recovered.mergeable == Mergeable.MERGEABLE
+    assert len(full_queries) == 3
+
+
 @pytest.mark.parametrize(
     ("bypass", "expected"),
     [("never", False), ("always", True), ("pull_requests_only", True), (None, None)],
