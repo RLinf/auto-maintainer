@@ -478,3 +478,33 @@ async def test_renaming_a_repository_to_its_spelling_on_github(tmp_path: Path) -
         assert state.candidate_hash is None, "the renamed lock still matches its layers"
     finally:
         await h.close()
+
+
+def test_load_defaults_caches_disk_parse_and_returns_isolated_copies(
+    monkeypatch,
+) -> None:
+    import yaml
+
+    from auto_maintainer.testing import harness as harness_mod
+
+    harness_mod._parse_defaults.cache_clear()
+    parses = 0
+    real_load = yaml.safe_load
+
+    def counted(stream):
+        nonlocal parses
+        parses += 1
+        return real_load(stream)
+
+    monkeypatch.setattr(yaml, "safe_load", counted)
+    first_profile, first_routing, first_schedules = load_defaults()
+    assert parses == 4
+    first_profile["policy"]["label.apply"]["level"] = "auto"
+    first_routing["review"].primary = "mutated"
+    first_schedules["extra"] = "0 * * * *"
+
+    second_profile, second_routing, second_schedules = load_defaults()
+    assert parses == 4, "repeated calls reuse cached parsed defaults"
+    assert second_profile["policy"]["label.apply"]["level"] == "shadow"
+    assert second_routing["review"].primary != "mutated"
+    assert "extra" not in second_schedules

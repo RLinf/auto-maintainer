@@ -333,10 +333,11 @@ for (const vw of [360, 375, 430]) {{
     }}
   }}
 
-  // Main page text containers at phone widths (content padding 2*14, card padding 2*18 + 2 border).
-  const contentWidth = vw - 28;
-  const cardInner = contentWidth - 38;
+  // Main page text containers at phone widths (content padding 2*12, card padding 2*14 + 2 border).
+  const contentWidth = vw - 24;
+  const cardInner = contentWidth - 30;
   const prCardTitle = contentWidth - 2 - 28 - 36;
+  const servicePrMain = cardInner - 4 - 28;
   const reviewerMain = cardInner - 64;
   const commentMain = cardInner - 10 - 12 - 30;
   const scoreBarName = 120;
@@ -344,6 +345,7 @@ for (const vw of [360, 375, 430]) {{
     contentWidth,
     cardInner,
     prCardTitle,
+    servicePrMain,
     reviewerMain,
     commentMain,
     scoreBarName,
@@ -351,7 +353,63 @@ for (const vw of [360, 375, 430]) {{
     assert.ok(width >= 120, `${{name}}=${{width}} < 120 at vw=${{vw}}`);
     assert.ok(width <= vw, `${{name}}=${{width}} > ${{vw}}`);
   }}
+  assert.ok(servicePrMain >= 240, `servicePrMain=${{servicePrMain}} too narrow at vw=${{vw}}`);
 }}
 """
     proc = subprocess.run([*argv, "-e", script], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_mobile_service_page_and_trailing_action_rows() -> None:
+    blocks = _extract_blocks(STYLES_CSS.read_text(encoding="utf-8"))
+
+    # Desktop keeps a non-zero flex basis on .service-pr-row > .main so trailing buttons wrap instead of crushing titles.
+    pr_main_desktop = _decls_for(blocks, ".service-pr-row > .main", 1280)
+    assert pr_main_desktop.get("flex") == "1 1 220px"
+    assert pr_main_desktop.get("min-width") == "0"
+    assert (
+        _decls_for(blocks, ".service-pr-row > .main .t", 1280).get("white-space")
+        == "normal"
+    )
+
+    for vw in (375, 640):
+        # Self-improvement PRs give the title full row width and stack action buttons neatly underneath.
+        pr_main = _decls_for(blocks, ".service-pr-row > .main", vw)
+        assert "calc(100% - 28px)" in pr_main.get("flex", "")
+        pr_title = _decls_for(blocks, ".service-pr-row > .main .t", vw)
+        assert pr_title.get("display") == "block"
+        assert pr_title.get("overflow") == "visible"
+        assert (
+            _decls_for(blocks, ".service-pr-row > .main .meta", vw).get("white-space")
+            == "normal"
+        )
+        pr_actions = _decls_for(blocks, ".service-pr-actions", vw)
+        assert pr_actions.get("width") == "100%"
+        assert pr_actions.get("justify-content") == "flex-start"
+        assert pr_actions.get("padding-left") == "26px"
+
+        # Logs header puts title + Pause/Follow on the first row and filter/toggles underneath.
+        assert _decls_for(blocks, ".logs-head > .spacer", vw).get("display") == "none"
+        assert _decls_for(blocks, ".logs-head > .logs-live", vw).get("order") == "2"
+        assert _decls_for(blocks, ".logs-head > .log-filter", vw).get("order") == "3"
+        assert (
+            _decls_for(blocks, ".logs-head > .logs-toggles", vw).get("width") == "100%"
+        )
+
+        # Tiles switch to a compact two-column summary row inside each single-column tile.
+        assert _decls_for(blocks, ".tiles", vw).get("gap") == "8px"
+        tile = _decls_for(blocks, ".tile", vw)
+        assert tile.get("display") == "grid"
+        assert tile.get("grid-template-columns") == "minmax(0, 1fr) auto"
+
+        # Other rows with trailing status pills or buttons expand .main to full width instead of squeezing it.
+        assert _decls_for(blocks, ".forge-row > .main", vw).get("flex") == "1 1 100%"
+        assert (
+            _decls_for(blocks, ".diagnosis-row > .main", vw).get("flex") == "1 1 100%"
+        )
+
+    service_tsx = (UI_SRC / "pages" / "Service.tsx").read_text(encoding="utf-8")
+    assert 'className="list-row service-pr-row"' in service_tsx
+    assert 'className="row service-pr-actions"' in service_tsx
+    assert 'className="logs-head"' in service_tsx
+    assert 'className="tile-value tile-sha"' in service_tsx

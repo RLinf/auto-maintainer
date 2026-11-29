@@ -766,7 +766,7 @@ function CiTab({ d, repo, canPush, actions }: { d: PrDetail; repo: string; canPu
           </summary>
           <div className="list">
             {earlier.map((o, i) => (
-              <div key={o.id ?? i} className="list-row" style={{ alignItems: "flex-start" }}>
+              <div key={o.id ?? i} className="list-row diagnosis-row">
                 <Status value={o.category} />
                 <span className="main">
                   <span className="t">{o.workflow ? `${o.workflow} / ${o.check_name}` : o.check_name}</span>
@@ -859,11 +859,11 @@ function ChecksList({ d }: { d: PrDetail }) {
     );
     // Each check opens its own details page on the forge, when it has one.
     return c.details_url ? (
-      <a key={c.id} className="list-row" href={c.details_url} target="_blank" rel="noreferrer" title={t("Open this check's details")}>
+      <a key={c.id} className="list-row check-row" href={c.details_url} target="_blank" rel="noreferrer" title={t("Open this check's details")}>
         {body}
       </a>
     ) : (
-      <div key={c.id} className="list-row">
+      <div key={c.id} className="list-row check-row">
         {body}
       </div>
     );

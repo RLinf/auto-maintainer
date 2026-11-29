@@ -93,20 +93,24 @@ UNKNOWN_READS = 5
 out yet is read again on its turn before the schedule goes on without it."""
 
 FIX_SECONDS = 3600
-"""How long the schedule's fix of a PR's static checks may take, from starting the
+"""How long the schedule's fix of a PR's failing CI may take, from starting the
 agent to its push showing on the forge, before the schedule takes it to have failed."""
 FIXES_PER_SCHEDULE = 2
 """How many fixes of its static checks the schedule pushes onto one scheduled PR: a
 fix that fails the checks again goes to a person after that."""
+RESOLVE_ALL_FIXES_PER_SCHEDULE = 5
+"""How many CI fixes the schedule pushes onto one scheduled PR when
+``merge.schedule.resolve_all`` is enabled."""
 RESOLVE_SECONDS = 3600
 """How long the schedule's resolution of a PR's conflict may take, from starting the
 agent to its push showing on the forge, before the schedule takes it to have failed."""
 
 
 def fix_key(repo: str, number: int) -> str:
-    """Where the store keeps how the schedule's fix of a PR's static checks went
-    (``merge.schedule.fix``): ``sha`` (the head it fixes), ``outcome`` (``started``,
-    ``proposed``, or ``refused``), ``why``, ``action_id``, ``at``."""
+    """Where the store keeps how the schedule's fix of a PR's failing CI went
+    (``merge.schedule.fix`` or ``merge.schedule.resolve_all``): ``sha`` (the head
+    it fixes), ``outcome`` (``started``, ``proposed``, or ``refused``), ``why``,
+    ``action_id``, ``at``."""
     return f"merge-schedule-fix:{repo}#{number}"
 
 

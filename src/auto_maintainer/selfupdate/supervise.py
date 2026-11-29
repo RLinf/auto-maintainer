@@ -98,8 +98,11 @@ class LogFile:
 
     def pump(self, stream: IO[str]) -> None:
         """Copy ``stream`` line by line until it closes."""
-        for line in stream:
-            self.write(line)
+        try:
+            for line in stream:
+                self.write(line)
+        finally:
+            stream.close()
 
 
 class _Stop(Exception):
@@ -164,8 +167,10 @@ def _run(
 ) -> int:
     backoff = 1.0
     child: subprocess.Popen | None = None
+    pump: threading.Thread | None = None
     try:
         while True:
+            pump = None
             if sink is None:
                 child = subprocess.Popen(command, cwd=checkout)
             else:
@@ -181,10 +186,13 @@ def _run(
                     bufsize=1,
                 )
                 assert child.stdout is not None
-                threading.Thread(
+                pump = threading.Thread(
                     target=sink.pump, args=(child.stdout,), daemon=True
-                ).start()
+                )
+                pump.start()
             code = child.wait()
+            if pump is not None:
+                pump.join(timeout=5.0)
             if code == 0:
                 return 0
             if code == RESTART_EXIT_CODE:
@@ -199,6 +207,8 @@ def _run(
             backoff = min(backoff * 2, max_backoff)
     except _Stop:
         if child is None or child.poll() is not None:
+            if pump is not None:
+                pump.join(timeout=5.0)
             return 0
         running = child
 
@@ -217,4 +227,6 @@ def _run(
             log(f"the service did not stop within {stop_grace:.0f} s; killing it")
             running.kill()
             running.wait()
+        if pump is not None:
+            pump.join(timeout=5.0)
         return 0

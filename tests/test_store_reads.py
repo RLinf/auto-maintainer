@@ -97,3 +97,54 @@ async def test_the_actions_of_some_jobs_are_read_without_the_rest(
         made["job_b"],
     }
     assert await store.list_actions(job_ids=[]) == []
+
+
+async def test_fresh_stores_reuse_cached_migrated_template_and_existing_dbs_still_migrate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sqlite3
+
+    from alembic import command
+    from alembic.config import Config
+
+    from auto_maintainer.store import sqlite as sqlite_mod
+
+    monkeypatch.setattr(sqlite_mod, "_TEMPLATE_DB", None)
+    calls: list[Path] = []
+    real_migrate = sqlite_mod.run_migrations
+
+    def tracked(db_path: Path) -> None:
+        calls.append(db_path)
+        real_migrate(db_path)
+
+    monkeypatch.setattr(sqlite_mod, "run_migrations", tracked)
+
+    first = await SqliteStore.open(tmp_path / "first.db")
+    second = await SqliteStore.open(tmp_path / "second.db")
+    assert calls == [tmp_path / "first.db"], (
+        "second fresh database reuses the cached migrated template"
+    )
+    await first.save_snapshot(make_pr(number=1, sha="a" * 40, title="only-in-first"))
+    assert await second.get_snapshot("acme/widget", 1) is None
+    await first.close()
+    await second.close()
+
+    # An existing database at an older Alembic revision still runs migrations to head.
+    older = tmp_path / "older.db"
+    cfg = Config()
+    cfg.set_main_option(
+        "script_location", str(Path(sqlite_mod.__file__).parent / "migrations")
+    )
+    cfg.set_main_option("sqlalchemy.url", f"sqlite:///{older}")
+    command.upgrade(cfg, "0001")
+    with sqlite3.connect(older) as conn:
+        conn.execute(
+            "INSERT INTO claims (repo, number, login) VALUES ('acme/widget', 9, 'maria')"
+        )
+        conn.commit()
+
+    upgraded = await SqliteStore.open(older)
+    assert calls[-1] == older
+    assignees = await upgraded.list_assignees("acme/widget", 9)
+    assert [a.login for a in assignees] == ["maria"]
+    await upgraded.close()

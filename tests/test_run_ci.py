@@ -307,3 +307,24 @@ async def test_after_an_approval_the_pr_is_read_again_as_the_forge_counts_it(
         assert reads.count(43) == 1, "at once"
         await asyncio.sleep(0.8)
     assert reads.count(43) == 3, "and twice more while the forge catches up"
+
+
+async def test_test_harnesses_skip_settle_sleeps_and_keep_settle_out_of_install_tasks(
+    demo,
+) -> None:
+    h, app = demo
+    assert h.service.settle_seconds == ()
+    assert not any(
+        t.get_name().startswith("settle-") for t in h.service._background_tasks
+    )
+    assert not h.service._install_tasks
+
+    h.service.settle_seconds = (60.0,)
+    async with _as(app, "walt") as walt:
+        await walt.post(f"/api/prs/{REPO}/43/ci")
+        await h.settle()
+    settle_tasks = [
+        t for t in h.service._background_tasks if t.get_name().startswith("settle-")
+    ]
+    assert len(settle_tasks) == 1
+    assert not h.service._install_tasks
