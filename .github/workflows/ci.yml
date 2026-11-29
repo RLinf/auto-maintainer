@@ -32,7 +32,7 @@ jobs:
       - run: uv sync --frozen
       - run: uv run --frozen ruff check .
       - run: uv run --frozen ruff format --check .
-      - run: uv run --frozen pytest -q -m "not live_agent and not live"
+      - run: uv run --frozen pytest -q -n auto -m "not live_agent and not live"
 
   dashboard:
     name: Dashboard build

@@ -293,6 +293,8 @@ class ServiceSettings:
     ``ConfigGate.check_service``."""
     confirm_deploy_after: float = 60.0
     """Seconds of running before a fresh deploy counts as healthy (no rollback)."""
+    settle_seconds: tuple[float, ...] = SETTLE_SECONDS
+    """Seconds after an action that wrote to a PR at which the service reads it again."""
     sandbox_repo: str | None = None
     """In dev mode, the only repository the service serves and may act on."""
     standby: bool = False
@@ -334,7 +336,8 @@ class Service:
         not be read) and when that was read (``latest_versions``)."""
         """The latest install of each agent CLI asked for since the service started."""
         self._install_tasks: set[asyncio.Task[None]] = set()
-        self.settle_seconds: tuple[float, ...] = SETTLE_SECONDS
+        self._background_tasks: set[asyncio.Task[None]] = set()
+        self.settle_seconds: tuple[float, ...] = settings.settle_seconds
         """When to read a PR again after an action wrote to it (an approval, a
         label, a rerun): the forge shows the effect a little after the call returns,
         so the read at once can miss it."""
@@ -762,6 +765,7 @@ class Service:
                 *self._polls.values(),
                 *self._checks.values(),
                 *self._install_tasks,
+                *self._background_tasks,
             ]
             if t is not None
         ]
@@ -1239,8 +1243,8 @@ class Service:
                 effective_agents(config, legacy), await self.provider_bindings(config)
             )
         sweep = asyncio.create_task(self.check_sign_ins(), name="check-sign-ins")
-        self._install_tasks.add(sweep)
-        sweep.add_done_callback(self._install_tasks.discard)
+        self._background_tasks.add(sweep)
+        sweep.add_done_callback(self._background_tasks.discard)
 
     async def refresh_machines(
         self, shared: dict[str, LabMachine] | None = None
@@ -1389,8 +1393,8 @@ class Service:
             self.tell_dashboards(EventKind.SERVICE_CHANGED)
 
         task = asyncio.create_task(granted(), name="scope-grant")
-        self._install_tasks.add(task)
-        task.add_done_callback(self._install_tasks.discard)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
         return self._scope_record
 
     async def _wake_blocked(self, repo: str | None) -> None:
@@ -1445,8 +1449,8 @@ class Service:
                     self._refresh_after(event.repo, event.number),
                     name=f"settle-{event.repo}#{event.number}",
                 )
-                self._install_tasks.add(task)
-                task.add_done_callback(self._install_tasks.discard)
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
             return
         if event.kind != EventKind.MEMORY_CHANGED:
             return
@@ -1629,8 +1633,8 @@ class Service:
             st = process.state
             if (st.agent, st.account) == (name, account) and st.state == "waiting":
                 task = asyncio.create_task(process.cancel())
-                self._install_tasks.add(task)
-                task.add_done_callback(self._install_tasks.discard)
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
                 del self.logins[key]
         state = AgentLogin(
             agent=name, account=account, by=by, started_at=self.clock.now()
@@ -1646,8 +1650,8 @@ class Service:
         task = asyncio.create_task(
             self._after_login(process, name, account), name=f"after-{state.id}"
         )
-        self._install_tasks.add(task)
-        task.add_done_callback(self._install_tasks.discard)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
         return state
 
     async def _after_login(self, process: Any, name: str, account: str | None) -> None:
