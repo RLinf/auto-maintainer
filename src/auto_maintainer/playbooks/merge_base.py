@@ -21,8 +21,11 @@ keeping what both sides meant, and may ask the maintainer; it never commits, pus
 runs the code. On a watched repository, the playbook proposes a ``pr.fix`` action with
 ``merge_ref`` drafted for that maintainer, who pushes the merge commit as themselves; on
 ``code_repo`` (``service_pr: true``), it proposes a ``code.update`` action for the owner
-to approve and push onto the ``am/self/*`` branch. A merge without conflicts does not
-come here: the dashboard updates the branch through the forge at once.
+to approve and push onto the ``am/self/*`` branch, and passes ``allow_steering=True`` so
+conflicts in agent instruction files (such as ``AGENTS.md``) are resolved too; on
+watched repositories, conflicts in steering files remain blocked for a person. A merge
+without conflicts does not come here: the dashboard updates the branch through the forge
+at once.
 
 The merge schedule asks too (``command: resolve_conflicts``), on a scheduled PR's
 turn, for the maintainer who scheduled it, when the repository lets the schedule
@@ -200,7 +203,9 @@ class MergeBasePlaybook(Playbook):
             pr.repo, pr.number, pr.head_sha, default_branch
         )
         try:
-            attempt = await ctx.workspace.merge(workdir, base)
+            attempt = await ctx.workspace.merge(
+                workdir, base, allow_steering=service_pr
+            )
             if not attempt.conflicts:
                 return PlaybookResult(
                     result={
@@ -208,7 +213,7 @@ class MergeBasePlaybook(Playbook):
                         "update the branch instead"
                     }
                 )
-            if attempt.steering:
+            if attempt.steering and not service_pr:
                 return PlaybookResult(
                     failed=f"{base} conflicts with the PR in files that steer coding "
                     "agents, which no agent resolves from a PR's side: "

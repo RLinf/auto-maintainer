@@ -152,6 +152,62 @@ async def test_a_conflict_in_agent_instructions_is_left_to_a_person(
     await ws.release(path)
 
 
+async def test_a_merge_allowing_steering_keeps_conflicts_changes_and_publishes(
+    tmp_path: Path,
+) -> None:
+    """Trusted self-improvement merges (``allow_steering=True``) leave conflicted
+    instruction files with their conflict markers, keep the checkout held from
+    ``sweep``, include the resolved file in ``changes()``, and publish the resolution."""
+    from datetime import timedelta
+
+    from auto_maintainer.playbooks.merge_base import only_files
+
+    forge, work, _ = _repo_with_pr(tmp_path)
+    (work / "AGENTS.md").write_text("the PR's rules\n")
+    head = _commit(work, "one\n", "pr change")
+    git(work, "push", "-q", "origin", "feature:refs/heads/am/self/test-46")
+    git(work, "push", "-q", "origin", "feature:refs/pull/46/head")
+    git(work, "checkout", "-q", "main")
+    (work / "AGENTS.md").write_text("main's rules\n")
+    main = _commit(work, "one\n", "main change")
+    git(work, "push", "-q", "origin", "main")
+
+    ws = GitWorkspace(tmp_path / "data", forge_url=f"file://{forge}")
+    path = await ws.prepare("acme/widget", 46, head, "main")
+    attempt = await ws.merge(path, "main", allow_steering=True)
+    assert attempt.merge_sha == main
+    assert attempt.conflicts == ["AGENTS.md"]
+    assert attempt.steering == ["AGENTS.md"]
+    conflicted = (path / "AGENTS.md").read_text()
+    assert "<<<<<<<" in conflicted
+    assert "the PR's rules" in conflicted and "main's rules" in conflicted
+    # Still held even though its swapped steering ref was cleared for resolution.
+    assert await ws.sweep(set(), older_than=timedelta(seconds=-1)) == 0
+    assert path.is_dir()
+
+    resolved_text = "the PR's rules\nmain's rules\n"
+    (path / "AGENTS.md").write_text(resolved_text)
+    changes = await ws.changes(path)
+    assert "AGENTS.md" in changes.files
+    shown = only_files(changes.patch, {"AGENTS.md"})
+    assert "AGENTS.md" in shown and "+main's rules" in shown
+    await ws.release(path)
+
+    sha = await ws.publish(
+        "acme/widget",
+        head,
+        "",
+        "am/self/test-46",
+        "chore(self): merge main into #46\n",
+        merge_sha=main,
+        resolved={"AGENTS.md": resolved_text},
+    )
+    upstream = forge / "acme" / "widget.git"
+    assert git(upstream, "rev-parse", "refs/heads/am/self/test-46") == sha
+    assert git(upstream, "log", "-1", "--format=%P", sha).split() == [head, main]
+    assert git(upstream, "show", f"{sha}:AGENTS.md") == "the PR's rules\nmain's rules"
+
+
 async def test_a_merge_git_refuses_is_not_read_as_a_clean_one(tmp_path: Path) -> None:
     forge, work, _ = _repo_with_pr(tmp_path)
     head = _commit(work, "one, from the PR\n", "pr change")

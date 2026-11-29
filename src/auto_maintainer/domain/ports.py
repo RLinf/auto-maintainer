@@ -466,9 +466,14 @@ class Workspace(Protocol):
         """The commit where ``b`` branched from ``a``, or ``None``."""
         ...
 
-    async def merge(self, path: Any, branch: str) -> MergeAttempt:
+    async def merge(
+        self, path: Any, branch: str, *, allow_steering: bool = False
+    ) -> MergeAttempt:
         """Start merging ``branch`` of the base repository into the worktree's commit,
-        without committing; the files that conflict keep their conflict markers."""
+        without committing; the files that conflict keep their conflict markers.
+        Unless ``allow_steering`` is true (for trusted self-improvement PRs on
+        ``code_repo``), instruction files that steer coding agents are restored from
+        the default branch afterward so no agent reads a PR's own."""
         ...
 
     async def archive(self, path: Any, ref: str, max_bytes: int = 200_000_000) -> str:
@@ -498,9 +503,11 @@ class MergeAttempt(BaseModel):
     sides: dict[str, ConflictSides] = Field(default_factory=dict)
     """Each conflicted file on each side, as git records them before resolving."""
     steering: list[str] = Field(default_factory=list)
-    """The conflicted files that steer coding agents (``AGENTS.md``, skills). The
-    checkout holds the default branch's version of them, so no agent reads a PR's own
-    instructions, and none resolves them: a person does."""
+    """The conflicted files that steer coding agents (``AGENTS.md``, skills). By
+    default the checkout holds the default branch's version of them so no agent reads
+    a PR's own instructions, and a person resolves them; with ``allow_steering=True``
+    (trusted self-improvement PRs on ``code_repo``), they keep their conflict markers
+    for the agent to resolve."""
 
 
 class WorkChanges(BaseModel):

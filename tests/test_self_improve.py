@@ -853,6 +853,67 @@ async def test_conflicting_self_pr_resolves_docs_conflict_and_pushes_after_appro
     )
 
 
+async def test_conflicting_self_pr_resolves_steering_file_conflict_with_owner_approval(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Trusted self-improvement PRs on ``code_repo`` can resolve conflicts in agent
+    instruction files such as ``AGENTS.md``, while ``code.update`` still requires
+    owner approval."""
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=46,
+            head_ref="am/self/agents-46",
+            mergeable=Mergeable.CONFLICTING,
+        )
+    )
+    h.service.a.workspace.merge_conflicts = {  # type: ignore[attr-defined]
+        "AGENTS.md": "<<<<<<< HEAD\nour rule\n=======\nmain's rule\n>>>>>>> main\n"
+    }
+    h.service.a.workspace.merge_steering = ["AGENTS.md"]  # type: ignore[attr-defined]
+
+    def resolve(task: AgentTask) -> AgentResult:
+        assert task.repo == CODE and "AGENTS.md" in task.prompt
+        (Path(task.workdir) / "AGENTS.md").write_text("our rule\nmain's rule\n")
+        return AgentResult(
+            runtime="codex",
+            ok=True,
+            text="Kept both rules in AGENTS.md.",
+        )
+
+    h.runner.on("fix", resolve)
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        started = await maria.post("/api/service/prs/46/merge-base")
+        assert started.status_code == 200, started.text
+        assert started.json()["run"] == "resolve"
+        await h.settle()
+        assert h.service.a.workspace.merge_allow_steering == [True]  # type: ignore[attr-defined]
+        [proposal] = [
+            p for p in (await maria.get("/api/proposals")).json() if p["repo"] == CODE
+        ]
+        assert proposal["action"]["action"]["kind"] == "code.update"
+        payload = proposal["action"]["action"]["payload"]
+        assert payload["resolved"] == {"AGENTS.md": "our rule\nmain's rule\n"}
+        assert "AGENTS.md" in payload["patch"]
+
+    async with _client(app, "walt") as walt:
+        assert (
+            await walt.post(f"/api/proposals/{proposal['id']}/approve", json={})
+        ).status_code == 403
+
+    async with _client(app, "maria") as maria:
+        approved = await maria.post(f"/api/proposals/{proposal['id']}/approve", json={})
+        assert approved.status_code == 200, approved.text
+        await h.settle()
+
+    [pushed] = h.service.a.publisher.published  # type: ignore[union-attr]
+    assert pushed["repo"] == CODE and pushed["branch"] == "am/self/agents-46"
+    assert pushed["resolved"] == {"AGENTS.md": "our rule\nmain's rule\n"}
+
+
 def test_only_files_keeps_resolved_files_from_git_patches() -> None:
     from auto_maintainer.playbooks.merge_base import only_files
 
