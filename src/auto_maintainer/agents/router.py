@@ -19,9 +19,11 @@ skips a runtime that is unknown, disabled, not installed (its ``installed()`` sa
 so), over its daily budget, or whose circuit breaker is open. A missing CLI opens
 no breaker, so installing it makes it usable at once. A breaker opens for the whole
 runtime after an ``auth``, ``quota``, or ``crash`` failure, and for one task kind on
-that runtime after a ``timeout`` or two invalid structured answers in a row (a long
-reproduction that runs out of time, or a CLI that cannot answer one kind of task,
-leaves the others running); both close after the cool-down. ``route.model`` applies to the primary runtime only, since
+that runtime after two invalid structured answers in a row, or after a ``timeout``
+when another runtime in the route is usable (a long reproduction that runs out of
+time leaves the other task kinds running, never locks out the sole usable runtime,
+and skips unusable fallbacks). A timed-out task holding a test-machine session stops
+without trying fallbacks on the expired session. Breakers close after the cool-down. ``route.model`` applies to the primary runtime only, since
 model names differ between CLIs; ``route.effort`` (unless the agent has its own
 ``effort``) and ``route.timeout_seconds`` apply to every attempt.
 
@@ -380,6 +382,15 @@ class AgentRouter:
                 if result.ok:
                     return result
             last = result
+            if result.error_kind == "timeout":
+                if await self._has_other_usable(name, names, whole, on_service):
+                    self._open_timeout_breaker(
+                        await self._breaker_key(runtime, attempt), str(attempt.kind)
+                    )
+                    if attempt.lab_session:
+                        return result
+                else:
+                    return result
         if last is not None:
             return last
         limits = {s.split(": ", 1)[1] for s in skipped if ": token limit: " in s}
@@ -873,6 +884,31 @@ class AgentRouter:
             )
         return result
 
+    async def _has_other_usable(
+        self,
+        current: str,
+        names: list[str],
+        whole: AgentTask,
+        on_service: set[str],
+    ) -> bool:
+        """Whether any runtime in ``names`` besides ``current`` can run ``whole`` now."""
+        for other in names:
+            if other == current:
+                continue
+            candidate = (
+                whole.model_copy(update={"service_account": True})
+                if other in on_service
+                else whole
+            )
+            if await self._unusable(other, str(candidate.kind), candidate) is None:
+                return True
+        return False
+
+    def _open_timeout_breaker(self, name: str, kind: str) -> None:
+        breaker = self.output_breakers.setdefault((name, kind), BreakerState())
+        breaker.open_until = self.clock.now() + self.cooldown
+        breaker.reason = "timeout"
+
     def _succeeded(self, name: str, kind: str = "") -> None:
         self.output_breakers.setdefault((name, kind), BreakerState()).invalid_streak = 0
 
@@ -883,11 +919,6 @@ class AgentRouter:
             breaker = self.breakers.setdefault(name, BreakerState())
             breaker.open_until = self.clock.now() + self.cooldown
             breaker.reason = str(result.error_kind)
-            return
-        if result.error_kind == "timeout":
-            breaker = self.output_breakers.setdefault((name, kind), BreakerState())
-            breaker.open_until = self.clock.now() + self.cooldown
-            breaker.reason = "timeout"
             return
         if result.error_kind == "invalid_output":
             breaker = self.output_breakers.setdefault((name, kind), BreakerState())

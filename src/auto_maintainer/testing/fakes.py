@@ -1077,6 +1077,10 @@ class FakeLabRunner:
         self.sessions: dict[str, str] = {}
         self.seconds_left = 3600
         """What ``session_info`` says a session has left."""
+        self.hard_seconds_left: int | None = None
+        """Optional override for ``session_info['hard_seconds_left']``."""
+        self.session_hard_limits: dict[str, int] = {}
+        """Per-session hard ceiling recorded on ``open_session``, keyed by token."""
         self.synced: dict[str, str] = {}
         """The checkout each session's agent may copy to the machine."""
         self.cannot_open: str | None = None
@@ -1146,7 +1150,12 @@ class FakeLabRunner:
                 "session": session_id,
             }
         )
-        self.sessions[session_id] = f"token-{session_id}"
+        token = f"token-{session_id}"
+        self.sessions[session_id] = token
+        requested_hard = getattr(payload, "hard_timeout_seconds", None) or 0
+        self.session_hard_limits[token] = max(
+            self.seconds_left, 6 * 3600, min(requested_hard, 12 * 3600)
+        )
         return {"lab": payload.lab, "session": session_id, "sides": payload.sides}
 
     def session_token(self, session_id: str) -> str | None:
@@ -1158,7 +1167,12 @@ class FakeLabRunner:
     def session_info(self, token: str) -> dict[str, Any] | None:
         if token not in self.sessions.values():
             return None
-        return {"seconds_left": self.seconds_left}
+        hard = (
+            self.hard_seconds_left
+            if self.hard_seconds_left is not None
+            else self.session_hard_limits.get(token, max(self.seconds_left, 6 * 3600))
+        )
+        return {"seconds_left": self.seconds_left, "hard_seconds_left": hard}
 
     async def close_session(self, session_id: str) -> dict[str, Any] | None:
         if self.sessions.pop(session_id, None) is None:

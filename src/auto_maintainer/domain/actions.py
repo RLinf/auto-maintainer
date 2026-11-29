@@ -490,6 +490,9 @@ class LabReproducePayload(_Payload):
     skill describes it (what to follow, the hardware it needs)."""
     timeout_seconds: int | None = None
     """Optional cap on the session's idle time limit; ``None`` uses the machine/repo limit."""
+    hard_timeout_seconds: int | None = None
+    """Optional hard wall-clock ceiling for the session when its task route configures a
+    longer timeout than the default ceiling; ``None`` uses the default ceiling."""
     sides: list[Literal["base", "head"]] = Field(
         default_factory=lambda: ["base", "head"]
     )

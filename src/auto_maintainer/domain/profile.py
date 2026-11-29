@@ -641,7 +641,7 @@ class Route(_Section):
     model: str | None = None
     effort: str | None = None
     transport: Literal["exec", "acp"] = "exec"
-    timeout_seconds: int = 1800
+    timeout_seconds: int = Field(default=1800, ge=60, le=12 * 3600)
     permissions: Literal["restricted", "auto", "bypass"] = "auto"
     """``auto`` (the default) runs each CLI in its own auto mode and sends what it
     would ask a person to the dashboard for a reviewer. ``restricted`` denies those

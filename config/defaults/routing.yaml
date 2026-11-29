@@ -17,6 +17,6 @@ learn:        {primary: claude-code, fallback: [codex, antigravity, opencode, ge
 chat:         {primary: claude-code, fallback: [codex, antigravity, opencode, gemini], timeout_seconds: 900}
 self_improve: {primary: claude-code, fallback: [codex, antigravity, opencode, gemini], timeout_seconds: 3600}
 fix:          {primary: claude-code, fallback: [codex, antigravity, opencode, gemini], timeout_seconds: 2400}
-reproduce:    {primary: claude-code, fallback: [codex, antigravity, opencode, gemini], timeout_seconds: 1800}
+reproduce:    {primary: claude-code, fallback: [codex, antigravity, opencode, gemini], timeout_seconds: 21600}
 translate:    {primary: claude-code, fallback: [codex, antigravity, opencode, gemini], effort: low, timeout_seconds: 600}
 comment_check: {primary: claude-code, fallback: [codex, antigravity, opencode, gemini], effort: low, timeout_seconds: 600}

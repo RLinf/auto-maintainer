@@ -313,6 +313,9 @@ async def review_machine(
                 "on a test machine on their own, so nothing ran."
             )
         machine = ctx.service.machines[lab]
+        route = profile.route(ctx.job.playbook, ctx.service.routing) or profile.route(
+            "review", ctx.service.routing
+        )
         action = make_action(
             ActionKind.LAB_REVIEW,
             pr.repo,
@@ -325,6 +328,7 @@ async def review_machine(
                 # review may need every GPU the machine has.
                 wants_gpu=False,
                 timeout_seconds=time_limit(machine, profile.labs.get(lab)),
+                hard_timeout_seconds=route.timeout_seconds if route else None,
                 requested_by=by,
             ),
             number=pr.number,
@@ -399,14 +403,15 @@ async def review_machine(
 
 def session_task_fields(ctx: PlaybookContext, machine: ReviewMachine) -> dict[str, Any]:
     """What the review's agent task gets with a session: its lab session token/socket
-    and headroom for large checkpoint downloads plus reproduction and review."""
+    and headroom matching the session's hard wall-clock ceiling plus grace to report."""
     if not machine.token or not machine.session_id or ctx.lab_sessions is None:
         return {}
     left = ctx.lab_sessions.seconds_left(machine.session_id)
+    hard_left = ctx.lab_sessions.hard_seconds_left(machine.session_id)
     return {
         "lab_session": machine.token,
         "env": {"AM_LAB_SOCKET": str(ctx.service.lab_socket or "")},
-        "min_timeout_seconds": max(left * 2, 7200) + SESSION_GRACE_SECONDS,
+        "min_timeout_seconds": max(hard_left, left * 2, 7200) + SESSION_GRACE_SECONDS,
     }
 
 
