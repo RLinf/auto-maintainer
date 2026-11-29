@@ -117,6 +117,7 @@ class SettingsBody(BaseModel):
     enabled: bool | None = None
     auto: bool | None = None
     parallel: int | None = Field(default=None, ge=1, le=20)
+    resolve_all: bool | None = None
 
 
 class FreezeBody(BaseModel):
@@ -148,6 +149,7 @@ class MergingBody(BaseModel):
     freezes: list[FreezeBody] | None = Field(default=None, max_length=50)
     resolve: ResolveBody | None = None
     fix: ScheduleFix | None = None
+    resolve_all: bool | None = None
 
 
 class CiStartBody(BaseModel):
@@ -658,6 +660,7 @@ def _merging(profile: RepoProfile, info: RepoInfo) -> dict[str, Any]:
         "freezes": [f.model_dump(mode="json") for f in merge.freezes],
         "resolve": resolve.model_dump(mode="json"),
         "fix": merge.schedule.fix.model_dump(mode="json"),
+        "resolve_all": merge.schedule.resolve_all,
         "merge_queue": info.merge_queue,
         "warnings": warnings,
     }
@@ -839,6 +842,7 @@ def build_router() -> APIRouter:
                 "parallel": profile.merge.schedule.parallel,
                 "auto": profile.merge.schedule.auto,
                 "auto_by": profile.merge.schedule.auto_by,
+                "resolve_all": profile.merge.schedule.resolve_all,
                 "paused": await service.pipeline.paused(repo),
                 "checking": service.checking_prs(repo),
                 "check_progress": service.check_progress(repo),
@@ -1251,6 +1255,8 @@ def build_router() -> APIRouter:
                     plan.pop("auto_by", None)
             if body.parallel is not None:
                 plan["parallel"] = body.parallel
+            if body.resolve_all is not None:
+                plan["resolve_all"] = body.resolve_all
             if not plan:
                 merge.pop("schedule", None)
 
@@ -1262,6 +1268,9 @@ def build_router() -> APIRouter:
             if body.auto is not None
             else "",
             f"{body.parallel} at once" if body.parallel is not None else "",
+            f"resolve all PR issues {'on' if body.resolve_all else 'off'}"
+            if body.resolve_all is not None
+            else "",
         ]
         out = await _save_layer(
             service, user, repo, change, "merge: " + ", ".join(p for p in parts if p)
@@ -1341,6 +1350,8 @@ def build_router() -> APIRouter:
                 )
             if body.fix is not None:
                 _section(merge, "schedule")["fix"] = body.fix.model_dump(mode="json")
+            if body.resolve_all is not None:
+                _section(merge, "schedule")["resolve_all"] = body.resolve_all
             ci = _section(layer, "ci")
             if body.required_workflows is not None:
                 ci["required_workflows"] = [

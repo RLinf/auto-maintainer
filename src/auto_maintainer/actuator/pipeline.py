@@ -95,8 +95,8 @@ SCHEDULED = frozenset(
 the maintainer who scheduled the PR (``Provenance.scheduled_by``) and approved as
 them when made, while their arm stands at the action's head. The repository's rule
 still decides on that approval (``off`` refuses it, a pause holds it). A ``pr.fix``
-counts only as the schedule's resolution of a conflict with the base: a merge
-commit onto the PR's own branch (``merge_ref``, ``target: branch``)."""
+counts only as the schedule's resolution of a conflict with the base (``merge_ref``)
+or its CI fix (``schedule_fix``), onto the PR's own branch (``target: branch``)."""
 AS_SCHEDULER = frozenset(
     {ActionKind.PR_UPDATE_BRANCH, ActionKind.CI_APPROVE_RUN, ActionKind.PR_FIX}
 )

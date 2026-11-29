@@ -683,13 +683,90 @@ async def test_clean_self_pr_updates_its_branch_through_the_forge(
         out = res.json()
         await h.settle()
         after = (await maria.get("/api/service")).json()
-    assert out["run"] == "update"
+    assert out["run"] == "update" and out["status"] == "executed"
     [update] = h.forge.writes_of("update_branch")
     assert update["repo"] == CODE and update["number"] == 7
     assert any(
         row["kind"] == "code.update" and row["status"] == "executed"
         for row in after["history"]
     )
+
+
+async def test_self_pr_falls_back_to_agent_when_unknown_mergeable_conflicts(
+    h: Harness, tmp_path: Path
+) -> None:
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=10,
+            head_ref="am/self/docs-10",
+            mergeable=Mergeable.UNKNOWN,
+        )
+    )
+    h.forge.fail_next["update_branch"] = RuntimeError(
+        f"GitHub API error 422: PUT /repos/{CODE}/pulls/10/update-branch: "
+        "merge conflict between base and head"
+    )
+    h.service.a.workspace.merge_conflicts = {  # type: ignore[attr-defined]
+        "docs/design.md": "<<<<<<< HEAD\nour section\n=======\nmain's section\n>>>>>>> main\n"
+    }
+
+    def resolve(task: AgentTask) -> AgentResult:
+        (Path(task.workdir) / "docs" / "design.md").write_text(
+            "our section\nmain's section\n"
+        )
+        return AgentResult(runtime="codex", ok=True, text="Kept both sections.")
+
+    h.runner.on("fix", resolve)
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        started = await maria.post(
+            "/api/service/prs/10/merge-base", json={"agent": "codex"}
+        )
+        assert started.status_code == 200, started.text
+        assert started.json()["run"] == "resolve"
+        await h.settle()
+        [proposal] = [
+            p for p in (await maria.get("/api/proposals")).json() if p["repo"] == CODE
+        ]
+    assert proposal["action"]["action"]["kind"] == "code.update"
+    assert proposal["action"]["action"]["payload"]["resolved"] == {
+        "docs/design.md": "our section\nmain's section\n"
+    }
+
+
+async def test_self_pr_reports_non_conflict_update_branch_failure(
+    h: Harness, tmp_path: Path
+) -> None:
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=11,
+            head_ref="am/self/docs-11",
+            mergeable=Mergeable.UNKNOWN,
+        )
+    )
+    h.forge.fail_next["update_branch"] = RuntimeError(
+        f"GitHub API error 422: PUT /repos/{CODE}/pulls/11/update-branch: "
+        "expected head sha didn't match current head ref."
+    )
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        res = await maria.post("/api/service/prs/11/merge-base")
+        assert res.status_code == 200, res.text
+        out = res.json()
+        await h.settle()
+    assert out["run"] == "update" and out["status"] == "failed"
+    assert "expected head sha" in out["error"]
+    assert not [
+        j
+        for j in await h.service.store.list_jobs(limit=20)
+        if j.playbook == "merge_base"
+    ]
 
 
 async def test_conflicting_self_pr_resolves_docs_conflict_and_pushes_after_approval(

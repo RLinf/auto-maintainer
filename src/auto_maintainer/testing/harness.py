@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+import copy
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -98,8 +100,10 @@ class FakeSandbox:
         return self.results.pop(0) if self.results else CommandResult(exit_code=0)
 
 
-def load_defaults() -> tuple[dict[str, Any], dict[str, Route], dict[str, str]]:
-    root = defaults_dir()
+@lru_cache(maxsize=4)
+def _parse_defaults(
+    root: Path,
+) -> tuple[dict[str, Any], dict[str, Route], dict[str, str], dict[str, Any]]:
     profile = yaml.safe_load((root / "profile.yaml").read_text(encoding="utf-8"))
     routing = {
         k: Route.model_validate(v)
@@ -108,7 +112,17 @@ def load_defaults() -> tuple[dict[str, Any], dict[str, Route], dict[str, str]]:
         ).items()
     }
     schedules = yaml.safe_load((root / "schedules.yaml").read_text(encoding="utf-8"))
-    return profile, routing, schedules
+    governance = yaml.safe_load((root / "governance.yaml").read_text(encoding="utf-8"))
+    return profile, routing, schedules, governance
+
+
+def load_defaults() -> tuple[dict[str, Any], dict[str, Route], dict[str, str]]:
+    profile, routing, schedules, _ = _parse_defaults(defaults_dir())
+    return (
+        copy.deepcopy(profile),
+        {k: v.model_copy(deep=True) for k, v in routing.items()},
+        copy.deepcopy(schedules),
+    )
 
 
 class Harness:
@@ -189,9 +203,7 @@ class Harness:
             identities=set(),
             routing=routing,
             defaults_profile=defaults,
-            defaults_governance=yaml.safe_load(
-                (defaults_dir() / "governance.yaml").read_text(encoding="utf-8")
-            ),
+            defaults_governance=copy.deepcopy(_parse_defaults(defaults_dir())[3]),
             skills_dir=data_dir("skills"),
             scratch_dir=tmp / "scratch",
             lab_socket=tmp / "sandbox" / "lab.sock",
@@ -202,6 +214,7 @@ class Harness:
             code_repo=code_repo,
             owner=maintainer if code_repo else None,
             confirm_deploy_after=0.0,
+            settle_seconds=(),
         )
         service = Service(adapters, settings, playbooks)
         h = cls(service, forge, memory, runner, clock, sandbox, notifier)

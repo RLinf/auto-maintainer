@@ -437,9 +437,9 @@ class FixPrPayload(_Payload):
     the PR's branch itself, which the approver must be allowed to push to; the
     approver chooses."""
     schedule_fix: bool = False
-    """The merge schedule's own fix of a static check's finding
-    (``merge.schedule.fix``), pushed onto the branch as the PR's scheduler, whose
-    scheduling approves it (``actuator/pipeline.py:SCHEDULED``)."""
+    """The merge schedule's own fix of failing CI (``merge.schedule.fix`` or
+    ``merge.schedule.resolve_all``), pushed onto the branch as the PR's scheduler,
+    whose scheduling approves it (``actuator/pipeline.py:SCHEDULED``)."""
     merge_ref: str | None = None
     """When set, the commit merges this branch of the base repository, at
     ``merge_sha``, into the PR: a merge commit, with ``resolved`` for the files that

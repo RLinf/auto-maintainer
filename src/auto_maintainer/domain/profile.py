@@ -520,6 +520,12 @@ class MergeSchedule(_Section):
     """Conflicts with the base that the schedule resolves by itself."""
     fix: ScheduleFix = Field(default_factory=ScheduleFix)
     """CI failures the schedule fixes by itself: static checks' findings."""
+    resolve_all: bool = False
+    """Automatically resolve every conflict with the base (except files that steer
+    coding agents) and fix every non-infrastructure CI failure on a scheduled PR's
+    turn, pushing each resolution or fix onto the PR's branch as the maintainer who
+    scheduled it without the file-kind, union-only, static-check, file-list, or
+    line-count limits of ``resolve`` and ``fix``."""
 
 
 class Merge(_Section):

@@ -415,6 +415,17 @@ async def _outcome(
     return record
 
 
+def _is_merge_conflict(record: ActionRecord) -> bool:
+    """Whether a branch update failed because the forge reported a merge
+    conflict (for example GitHub 422 while ``mergeable`` was still ``UNKNOWN``),
+    rather than permissions, a moved head, or an outage."""
+    return (
+        record.status == ActionStatus.FAILED
+        and record.error is not None
+        and "merge conflict" in record.error.lower()
+    )
+
+
 USAGE_RUNS = 20_000
 """The most runs a usage summary reads; the answer says when it hit this."""
 
@@ -2925,8 +2936,9 @@ def build_router() -> APIRouter:
         """Bring the PR's base branch into it, as the person who pressed the button.
         Without conflicts GitHub updates the branch at once (the press is the
         approval), and the answer says how that went, waiting for it up to
-        ``OUTCOME_WAIT_SECONDS``; with conflicts an agent resolves them and the merge
-        comes back as a draft for them to read and push."""
+        ``OUTCOME_WAIT_SECONDS``; with conflicts — reported up front, or when the
+        forge refuses the update for a merge conflict — an agent resolves them and
+        the merge comes back as a draft for them to read and push."""
         service = service_of(request)
         repo = _repo(repo)
         await require_view(service, user, repo)
@@ -2956,12 +2968,13 @@ def build_router() -> APIRouter:
                 as_them=True,
             )
             record = await _outcome(service, record)
-            return {
-                "run": "update",
-                "status": record.status,
-                "error": record.error,
-                "action": record.action.id,
-            }
+            if not _is_merge_conflict(record):
+                return {
+                    "run": "update",
+                    "status": record.status,
+                    "error": record.error,
+                    "action": record.action.id,
+                }
         event = Event(
             kind=EventKind.DASHBOARD_COMMAND,
             repo=repo,
@@ -4353,8 +4366,10 @@ def build_router() -> APIRouter:
         user: User = Depends(current_user),
     ) -> dict[str, Any]:
         """Bring the base branch into a self-improvement PR on ``code_repo``, approved
-        by its owner: without conflicts the forge updates the branch at once; with
-        conflicts an agent resolves them and drafts a ``code.update`` proposal."""
+        by its owner: without conflicts the forge updates the branch at once (waiting
+        for it up to ``OUTCOME_WAIT_SECONDS``); with conflicts — reported up front,
+        or when the forge refuses the update for a merge conflict — an agent resolves
+        them and drafts a ``code.update`` proposal."""
         service = service_of(request)
         allowed, reason = await code_maintainer(service, user)
         if not allowed:
@@ -4382,12 +4397,14 @@ def build_router() -> APIRouter:
                 provenance=Provenance(requested_by=user.login),
             )
             record = await _run_now(service, user, action)
-            return {
-                "run": "update",
-                "status": record.status,
-                "error": record.error,
-                "action": record.action.id,
-            }
+            record = await _outcome(service, record)
+            if not _is_merge_conflict(record):
+                return {
+                    "run": "update",
+                    "status": record.status,
+                    "error": record.error,
+                    "action": record.action.id,
+                }
         event = Event(
             kind=EventKind.DASHBOARD_COMMAND,
             repo=repo,

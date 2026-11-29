@@ -18,7 +18,7 @@ Python 3.11 or newer through uv; Node 20 or newer for the dashboard.
 ```bash
 uv sync                                   # create .venv with dev dependencies
 uv run ruff check . && uv run ruff format --check .
-uv run pytest                             # unit and flow tests: no network, no agent CLIs
+uv run pytest                             # unit and flow tests in parallel (pytest-xdist): no network, no agent CLIs
 uv run pytest -m live_agent               # adapter contract tests against installed CLIs (costs money)
 uv run am serve                           # first start: prints a link to the setup page, which writes the config
 uv run am setup                           # print that link again (on a set-up host: to take ownership); AM_CONFIG_DIR/AM_DATA_DIR point a trial at empty folders
@@ -110,6 +110,7 @@ These hold everywhere. Reviewers reject changes that break them; `tests/test_lay
 ## Tests
 
 - Unit and flow tests use `testing.fakes` (`FakeForge`, `FakeMemory`, `ScriptedRunner`, `FakeWorkspace`, `FakeLabHost`) and `testing.harness.Harness`, which builds the whole service. They make no network calls and start no agent CLIs.
+- The test suite runs in parallel under `pytest-xdist` (`-n auto`, pass `-n 0` for serial runs). Keep tests isolated per `tmp_path` with no shared ports, fixed filesystem paths, or cross-test global state.
 - Test through the contract a caller uses: a playbook through events and the fake forge's recorded writes, policy through decision tables, the gate through every source of change.
 - A flow that writes to the forge must first raise the action kind above shadow in the test profile; the default profile writes nothing.
 - Fixtures recorded from real repositories are scrubbed of tokens and email addresses.

@@ -48,6 +48,8 @@ TESTS = [
     "--frozen",
     "pytest",
     "-q",
+    "-n",
+    "auto",
     "-x",
     "-m",
     "not live_agent and not live",
