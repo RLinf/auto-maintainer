@@ -13,6 +13,7 @@ import { useT } from "../i18n";
 import { Icon } from "../icons";
 import { DataTable, useList, type Column } from "../list";
 import { openJob } from "../openJob";
+import { describeServicePrMerge } from "../prActions";
 import { ProposalCard, ServiceMergeBaseButton } from "../proposal";
 import { Skeleton, useToast } from "../ui";
 
@@ -175,7 +176,13 @@ export default function ServicePage() {
             <div className="list">
               {prs.map((p) => {
                 const base = p.base ?? v.branch ?? "main";
-                const conflicting = !!p.conflicting;
+                const state = describeServicePrMerge(p);
+                const ciReason = state.reasonKey
+                  ? state.checkNames.length
+                    ? `${t(state.reasonKey)}: ${state.checkNames.slice(0, 3).join(", ")}`
+                    : t(state.reasonKey)
+                  : null;
+                const blockedTitle = [state.conflicting ? `${t("conflicts with")} ${base}` : null, ciReason].filter(Boolean).join(" · ") || undefined;
                 return (
                   <div key={p.number} className="list-row" style={{ flexWrap: "wrap" }}>
                     <Icon name="merge" />
@@ -185,17 +192,19 @@ export default function ServicePage() {
                       </a>
                       <span className="meta">
                         {p.branch}
-                        {conflicting ? ` · ${t("conflicts with")} ${base}` : ""}
+                        {state.conflicting ? ` · ${t("conflicts with")} ${base}` : ""}
+                        {ciReason ? ` · ${ciReason}` : ""}
                       </span>
                     </span>
-                    {conflicting && <Status value="conflict" />}
+                    {state.conflicting && <Status value="conflict" />}
+                    <Status value={state.ciPill} label={t(state.ciLabel)} />
                     {v.can_approve && (
                       <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                        <ServiceMergeBaseButton number={p.number} base={base} conflicting={conflicting} size="sm" />
+                        <ServiceMergeBaseButton number={p.number} base={base} conflicting={state.conflicting} size="sm" />
                         <button
-                          className={conflicting ? "sm" : "sm primary"}
-                          disabled={merge.isPending || conflicting}
-                          title={conflicting ? `${t("conflicts with")} ${base}` : undefined}
+                          className={state.ready ? "sm primary" : "sm"}
+                          disabled={merge.isPending || !state.ready}
+                          title={blockedTitle}
                           onClick={() => merge.mutate(p.number, { onSuccess: () => toast({ title: `#${p.number} ${t("merged")}`, icon: "merge" }) })}
                         >
                           {t("Approve and merge")}

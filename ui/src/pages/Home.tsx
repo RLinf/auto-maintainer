@@ -13,6 +13,7 @@ import { useT } from "../i18n";
 import { RepoTabs, useRepoScope } from "../repoScope";
 import { Icon } from "../icons";
 import { Markdown } from "../markdown";
+import { describeServicePrMerge } from "../prActions";
 import { ProposalCard, ServiceMergeBaseButton } from "../proposal";
 import { Skeleton, useRememberedView, useTab } from "../ui";
 import { ACTIVE, useWork } from "../jobs";
@@ -334,7 +335,13 @@ function DeployCard({ view }: { view: ServiceView }) {
 function MergeCard({ pr, repo, branch }: { pr: NonNullable<ServiceView["prs"]>[number]; repo: string; branch?: string }) {
   const t = useT();
   const base = pr.base ?? branch ?? "main";
-  const conflicting = !!pr.conflicting;
+  const state = describeServicePrMerge(pr);
+  const ciReason = state.reasonKey
+    ? state.checkNames.length
+      ? `${t(state.reasonKey)}: ${state.checkNames.slice(0, 3).join(", ")}`
+      : t(state.reasonKey)
+    : null;
+  const blockedTitle = [state.conflicting ? `${t("conflicts with")} ${base}` : null, ciReason].filter(Boolean).join(" · ") || undefined;
   const merge = useAct((n: number) => api.post(`/api/service/prs/${n}/merge`), [["service"], ["audit"]]);
   return (
     <div className="stack">
@@ -343,17 +350,19 @@ function MergeCard({ pr, repo, branch }: { pr: NonNullable<ServiceView["prs"]>[n
         <a href={pr.url} target="_blank" rel="noreferrer" className="small">
           {repo}#{pr.number} <Icon name="external" size={12} />
         </a>
-        {conflicting && <Status value="conflict" />}
+        {state.conflicting && <Status value="conflict" />}
+        <Status value={state.ciPill} label={t(state.ciLabel)} />
       </div>
       <span className="small muted">
-        {t("A self-improvement PR on")} <code>{pr.branch}</code>. {t("Review it on GitHub; merging needs your approval here.")}
+        {t("A self-improvement PR on")} <code>{pr.branch}</code>.{" "}
+        {state.ready ? t("Review it on GitHub; merging needs your approval here.") : blockedTitle}
       </span>
       <div className="row" style={{ flexWrap: "wrap" }}>
-        <ServiceMergeBaseButton number={pr.number} base={base} conflicting={conflicting} />
+        <ServiceMergeBaseButton number={pr.number} base={base} conflicting={state.conflicting} />
         <button
-          className={conflicting ? "" : "primary"}
-          disabled={merge.isPending || merge.isSuccess || conflicting}
-          title={conflicting ? `${t("conflicts with")} ${base}` : undefined}
+          className={state.ready ? "primary" : ""}
+          disabled={merge.isPending || merge.isSuccess || !state.ready}
+          title={blockedTitle}
           onClick={() => merge.mutate(pr.number)}
         >
           <Icon name="merge" size={14} />
