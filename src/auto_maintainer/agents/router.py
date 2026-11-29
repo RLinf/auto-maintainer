@@ -192,6 +192,10 @@ class AgentRouter:
         self.runtimes = dict(runtimes)
         self._probes: dict[str, tuple[Any, float, RuntimeHealth]] = {}
         """Each runtime's last answering probe, with the runtime and when."""
+        self._probes_dropped: dict[str, int] = {}
+        """How many times each runtime's kept probe was dropped (``invalidate_probe``):
+        a probe that started before a drop keeps nothing, so it cannot put back an old
+        version."""
         self.service_code = service_code
         """The service's own code at the commit it runs, which every run may read
         (mounted read-only, and named in the prompt), so an agent can see how the
@@ -453,11 +457,27 @@ class AgentRouter:
             None,
         )
 
+    def invalidate_probe(self, name: str | None = None) -> None:
+        """Drop the kept health probe for ``name`` (or every runtime when ``None``),
+        so the next ``health()`` probes the CLI again."""
+        if name is None:
+            for runtime_name in (
+                set(self.runtimes) | set(self._probes) | set(self._probes_dropped)
+            ):
+                self._probes_dropped[runtime_name] = (
+                    self._probes_dropped.get(runtime_name, 0) + 1
+                )
+            self._probes.clear()
+        else:
+            self._probes_dropped[name] = self._probes_dropped.get(name, 0) + 1
+            self._probes.pop(name, None)
+
     async def health(self, fresh: bool = False) -> list[RuntimeHealth]:
         """Probe every runtime and report its breaker state. A runtime that answered
-        is not probed again for ``PROBE_SECONDS`` unless ``fresh``: each probe starts
-        its CLI in a container, seconds per page load. A new runtime (new settings)
-        is probed at once, and one that did not answer on every call."""
+        is not probed again for ``PROBE_SECONDS`` unless ``fresh`` or dropped by
+        ``invalidate_probe``: each probe starts its CLI in a container, seconds per
+        page load. A new runtime (new settings) is probed at once, and one that did
+        not answer on every call."""
         names = list(self.runtimes)
 
         async def probe(name: str) -> RuntimeHealth:
@@ -470,11 +490,13 @@ class AgentRouter:
                 and time.monotonic() - kept[1] < PROBE_SECONDS
             ):
                 return kept[2]
+            dropped = self._probes_dropped.get(name, 0)
             found = await runtime.probe()
-            if found.available:
-                self._probes[name] = (runtime, time.monotonic(), found)
-            else:
-                self._probes.pop(name, None)
+            if self._probes_dropped.get(name, 0) == dropped:
+                if found.available:
+                    self._probes[name] = (runtime, time.monotonic(), found)
+                else:
+                    self._probes.pop(name, None)
             return found
 
         probes = await asyncio.gather(

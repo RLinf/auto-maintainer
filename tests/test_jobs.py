@@ -445,3 +445,73 @@ def test_a_reviews_final_output_is_the_reviewers_not_its_verifiers() -> None:
     assert final_output(steps, "review") == '{"findings": [1], "summary": "again"}'
     assert final_output(steps[2:], "review") == '{"verdicts": []}', "nothing else"
     assert final_output([done("fix", "")], "fix") is None
+
+
+async def test_self_improve_jobs_show_in_work_for_requester_owner_and_operators(
+    tmp_path: Path,
+) -> None:
+    from auto_maintainer.domain.records import Job
+    from auto_maintainer.testing.harness import Harness
+
+    h = await Harness.create(tmp_path, code_repo="acme/am")
+    try:
+        h.forge.set_permission(REPO, "walt", Permission.WRITE)
+        h.forge.set_permission(REPO, "bob", Permission.WRITE)
+        h.forge.set_permission(REPO, "op", Permission.WRITE)
+        h.service.settings.operators = ["op"]
+        assert "maria" not in h.service.settings.operators
+
+        now = h.clock.now()
+        job = Job(
+            id="job_self_1",
+            playbook="self_improve",
+            key="self_improve:thr_1:1",
+            repo=None,
+            pool="agent",
+            status=JobStatus.QUEUED,
+            events=[
+                {
+                    "id": "evt_self_1",
+                    "kind": "dashboard.command",
+                    "payload": {
+                        "command": "improve",
+                        "by": "walt",
+                        "request": "Make it visible.",
+                    },
+                }
+            ],
+            created_at=now,
+            updated_at=now,
+        )
+        await h.store.upsert_job(job)
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        async with _as(app, "walt") as walt:
+            mine = (await walt.get("/api/work")).json()
+            assert [j["id"] for j in mine] == ["job_self_1"]
+            assert mine[0]["mine"] is True
+            assert (await walt.get(f"/api/work?repo={REPO}")).json() == []
+            assert (await walt.get("/api/jobs/evt_self_1")).status_code == 200
+
+        async with _as(app, "bob") as bob:
+            assert (await bob.get("/api/work")).json() == []
+            assert (await bob.get("/api/work?everyone=true")).json() == []
+            assert (await bob.get("/api/jobs/evt_self_1")).status_code == 403
+            assert (await bob.post("/api/jobs/evt_self_1/stop")).status_code == 403
+
+        async with _as(app, "op") as op:
+            assert (await op.get("/api/work")).json() == []
+            everyone = (await op.get("/api/work?everyone=true")).json()
+            assert [j["id"] for j in everyone] == ["job_self_1"]
+            assert (await op.get("/api/jobs/evt_self_1")).status_code == 200
+
+        async with _as(app, "maria") as maria:
+            assert (await maria.get("/api/work")).json() == []
+            everyone = (await maria.get("/api/work?everyone=true")).json()
+            assert [j["id"] for j in everyone] == ["job_self_1"]
+            assert (await maria.get("/api/jobs/evt_self_1")).status_code == 200
+            stopped = await maria.post("/api/jobs/evt_self_1/stop")
+            assert stopped.status_code == 200
+            assert stopped.json()["status"] == "cancelled"
+    finally:
+        await h.close()
