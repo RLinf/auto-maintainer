@@ -283,6 +283,11 @@ export function describeServicePrMerge(pr: ServicePrMergeInput): ServicePrMergeS
   };
 }
 
+/** Whether a self-improvement PR on ``code_repo`` can trigger one-click CI fixing. */
+export function canFixServicePrCi(state: Pick<ServicePrMergeState, "ciStatus" | "checkNames">): boolean {
+  return state.ciStatus === "failed" && state.checkNames.length > 0;
+}
+
 export interface ServicePrPollInput {
   self_improvement?: boolean;
   ci_status?: ServicePrCiStatus;

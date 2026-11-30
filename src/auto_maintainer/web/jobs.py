@@ -99,7 +99,11 @@ def _payload(job: Job) -> dict[str, Any]:
 async def _default_agent(service: Service, job: Job, by: str | None) -> str | None:
     """The agent ``job`` runs on before it says: its requester's own, else its
     route's."""
-    kind = AGENT_PLAYBOOKS.get(job.playbook)
+    kind = (
+        "self_improve"
+        if job.playbook == "fix_ci" and _payload(job).get("service_pr")
+        else AGENT_PLAYBOOKS.get(job.playbook)
+    )
     if kind is None:
         return None
     profile = await service.profiles.active(job.repo) if job.repo else None

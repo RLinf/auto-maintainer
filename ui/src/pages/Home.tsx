@@ -13,8 +13,8 @@ import { useT } from "../i18n";
 import { RepoTabs, useRepoScope } from "../repoScope";
 import { Icon } from "../icons";
 import { Markdown } from "../markdown";
-import { describeServicePrMerge } from "../prActions";
-import { ProposalCard, ServiceMergeBaseButton } from "../proposal";
+import { canFixServicePrCi, describeServicePrMerge } from "../prActions";
+import { ProposalCard, ServiceFixCiButton, ServiceMergeBaseButton } from "../proposal";
 import { Skeleton, useRememberedView, useTab } from "../ui";
 import { ACTIVE, useWork } from "../jobs";
 import { AgentWork, GettingStarted, ReviewCard } from "./homeParts";
@@ -358,6 +358,9 @@ function MergeCard({ pr, repo, branch }: { pr: NonNullable<ServiceView["prs"]>[n
         {state.ready ? t("Review it on GitHub; merging needs your approval here.") : blockedTitle}
       </span>
       <div className="row" style={{ flexWrap: "wrap" }}>
+        {canFixServicePrCi(state) && (
+          <ServiceFixCiButton number={pr.number} failed={state.checkNames} prominent={!state.conflicting} />
+        )}
         <ServiceMergeBaseButton number={pr.number} base={base} conflicting={state.conflicting} />
         <button
           className={state.ready ? "primary" : ""}
