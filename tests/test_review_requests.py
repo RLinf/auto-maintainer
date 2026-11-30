@@ -693,11 +693,16 @@ async def test_an_agent_resolves_conflicts_and_the_merge_is_pushed_as_the_approv
 
     def resolve(task: Any) -> Any:
         assert "resolving merge conflicts for maria" in task.prompt
+        assert task.use_uv_cache is False
         assert (
             "src/loader.py" in task.prompt
             and "Do not run the PR's tests" in task.prompt
+            and "Change nothing outside the conflicted files" in task.prompt
         )
         (Path(task.workdir) / "src" / "loader.py").write_text("mine and theirs\n")
+        other = Path(task.workdir) / "tests" / "other.py"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("unrelated edit\n")
         return AgentResult(runtime="scripted", ok=True, text="Kept both changes.")
 
     h.runner.on("fix", resolve)
@@ -706,6 +711,7 @@ async def test_an_agent_resolves_conflicts_and_the_merge_is_pushed_as_the_approv
         out = (await maria.post(f"/api/prs/{REPO}/42/merge-base", json={})).json()
         assert out["run"] == "resolve"
         await h.settle()
+        assert h.sandbox.runs == [], "watched-repo merge_base runs no checks"
         [draft] = [
             p
             for p in (await maria.get("/api/proposals")).json()
@@ -714,6 +720,7 @@ async def test_an_agent_resolves_conflicts_and_the_merge_is_pushed_as_the_approv
         payload = draft["action"]["action"]["payload"]
         assert payload["merge_ref"] == "main" and payload["target"] == "branch"
         assert payload["resolved"] == {"src/loader.py": "mine and theirs\n"}
+        assert "tests/other.py" not in payload["patch"]
         ok = await maria.post(
             f"/api/proposals/{draft['id']}/approve", json={"as_me": True}
         )

@@ -477,7 +477,8 @@ async def test_only_self_improve_containers_share_uv_cache_and_mirror_env(
     assert improve.env["UV_CACHE_DIR"] == str(cache)
     assert improve.env["UV_DEFAULT_INDEX"] == mirror
 
-    # ExecRuntime asks for uv-cache only for TaskKind.SELF_IMPROVE.
+    # ExecRuntime asks for uv-cache only for TaskKind.SELF_IMPROVE or explicit
+    # use_uv_cache=True (e.g. self-PR merge_base on code_repo).
     cli = talking_cli(
         [
             {
@@ -499,14 +500,22 @@ async def test_only_self_improve_containers_share_uv_cache_and_mirror_env(
     fake_box = FakeBox()
     runtime = AntigravityRuntime(binary=str(cli.path), runs_dir=tmp_path / "runs")
     runtime.container_sandbox = fake_box
-    for kind in (TaskKind.REVIEW, TaskKind.SELF_IMPROVE):
-        [
-            e
-            async for e in runtime.run(
-                AgentTask(kind=kind, prompt="x", workdir=work, permissions="bypass")
-            )
-        ]
-    assert [p["use_uv_cache"] for p in fake_box.prepared] == [False, True]
+    for task in (
+        AgentTask(kind=TaskKind.REVIEW, prompt="x", workdir=work, permissions="bypass"),
+        AgentTask(kind=TaskKind.FIX, prompt="x", workdir=work, permissions="bypass"),
+        AgentTask(
+            kind=TaskKind.FIX,
+            prompt="x",
+            workdir=work,
+            permissions="bypass",
+            use_uv_cache=True,
+        ),
+        AgentTask(
+            kind=TaskKind.SELF_IMPROVE, prompt="x", workdir=work, permissions="bypass"
+        ),
+    ):
+        [e async for e in runtime.run(task)]
+    assert [p["use_uv_cache"] for p in fake_box.prepared] == [False, False, True, True]
 
 
 async def test_contained_and_local_sandbox_forward_proxy_and_pypi_mirror(

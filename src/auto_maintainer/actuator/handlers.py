@@ -1124,6 +1124,7 @@ async def _code_update(
             f"{title}{body}{trailers}\n",
             merge_sha=p.merge_sha,
             resolved=p.resolved,
+            deleted=p.deleted,
         )
         return {"pushed": f"{x.code_repo}:{pr.head_ref}", "sha": sha, "approved_by": by}
     await x.writer.update_branch(x.code_repo, pr.number, pr.head_sha)

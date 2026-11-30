@@ -17,15 +17,18 @@
 A maintainer asks from the PR page or, for a self-improvement PR on ``code_repo``, from
 the Service page (``dashboard.command`` with ``command: merge_base``). The playbook
 starts the merge in a checkout of the PR's head; an agent resolves each conflict,
-keeping what both sides meant, and may ask the maintainer; it never commits, pushes, or
-runs the code. On a watched repository, the playbook proposes a ``pr.fix`` action with
-``merge_ref`` drafted for that maintainer, who pushes the merge commit as themselves; on
-``code_repo`` (``service_pr: true``), it proposes a ``code.update`` action for the owner
-to approve and push onto the ``am/self/*`` branch, and passes ``allow_steering=True`` so
-conflicts in agent instruction files (such as ``AGENTS.md``) are resolved too; on
-watched repositories, conflicts in steering files remain blocked for a person. A merge
-without conflicts does not come here: the dashboard updates the branch through the forge
-at once.
+keeping what both sides meant, and may ask the maintainer; it never commits or pushes.
+On a watched repository, the agent changes only the conflicted files and never runs the
+code, and the playbook proposes a ``pr.fix`` action with ``merge_ref`` drafted for that
+maintainer, who pushes the merge commit as themselves; conflicts in steering files
+remain blocked for a person. On ``code_repo`` (``service_pr: true``), the merge passes
+``allow_steering=True`` so conflicts in agent instruction files (such as ``AGENTS.md``)
+are resolved too, the agent may also update affected non-conflicted files (such as tests
+or callers) for semantic mismatches, and the playbook runs the service's test, lint, and
+format checks with a repair loop (as in ``self_improve``) before proposing a
+``code.update`` action with all conflicted and agent-edited files for the owner to
+approve and push onto the ``am/self/*`` branch. A merge without conflicts does not come
+here: the dashboard updates the branch through the forge at once.
 
 The merge schedule asks too (``command: resolve_conflicts``), on a scheduled PR's
 turn, for the maintainer who scheduled it, when the repository lets the schedule
@@ -56,10 +59,21 @@ from ..domain.conflicts import kind_of, union_problem, unresolved
 from ..domain.events import Event, EventKind
 from ..domain.ids import same_commit, short_sha
 from ..domain.merge_schedule import resolve_key
+from ..domain.ports import CommandResult
+from ..domain.settings import effective_pypi_mirror, pypi_env
 from ..domain.snapshot import PrSnapshot, PrState
 from .answers import checkout_paths, clip
 from .base import Playbook, PlaybookContext, PlaybookResult, may_succeed_later
 from .prompts import no_code_rule, pr_block, untrusted, work_lessons_block
+from .self_improve import (
+    MAX_REPAIRS,
+    check_failures,
+    failed_checks,
+    failure_blocks,
+    format_check,
+    run_checks,
+    sync_with_mirror,
+)
 
 RESOLVE_COMMAND = "resolve_conflicts"
 """The merge schedule's request to resolve a scheduled PR's minor conflicts."""
@@ -70,6 +84,15 @@ RESOLVE = """You are resolving merge conflicts for {reviewer}, a maintainer, ins
 {no_code}
 - When a conflict cannot be resolved without a decision only {reviewer} can make, ask them with your tool for asking the user.
 - End with a short message in {public_language}: how you resolved each file, and what a test run on a test machine should check."""
+
+RESOLVE_SELF = """You are resolving merge conflicts for {reviewer} on self-improvement PR #{number} of auto-maintainer's own code. The working directory is a checkout of PR #{number}'s head with `{base}` merged into it; the files listed below still have conflict markers.
+- Read AGENTS.md first and follow it.
+- Resolve every conflict in those files, keeping what both sides meant: the PR's change and what landed on `{base}` since it branched. When they cannot both stand, keep `{base}`'s behavior and adapt the PR's change to it.
+- Remove every conflict marker. You may also update affected non-conflicted files (such as tests, callers, or docs) when merging `{base}` causes semantic mismatches or failing checks; keep changes to what the merge needs.
+- Run `uv run --frozen ruff format .`, `uv run --frozen ruff check .`, and the tests of what you changed (`uv run --frozen pytest -q tests/<file>`), and fix what fails. After you finish, the service runs the whole suite, Ruff, and the format check, and sends you anything that fails.
+- Do not commit, push, or post. Wait for every command you start to finish and read its result; do not end while one still runs.
+- When a conflict cannot be resolved without a decision only {reviewer} can make, ask them with your tool for asking the user.
+- End with a short message in {public_language}: how you resolved each conflicted file, any non-conflicted files you updated and why, and the commands you ran with their results."""
 
 RESOLVE_MINOR = """You are resolving conflicts between pull request #{number} and `{base}` for the merge schedule of {repo}, inside an automated maintainer service, which resolves by itself only conflicts that change no code's meaning. The working directory is a checkout of the PR's head with `{base}` merged into it; the files listed below still have conflict markers, each with the kind of conflict the repository lets the schedule resolve.
 - Resolve a file's conflicts only when they are of the kind given for it: combine both sides, keeping everything each side added, in the file's own order and format. Write nothing that neither side has: no new wording, entries, or code.
@@ -190,22 +213,19 @@ class MergeBasePlaybook(Playbook):
                 failed=f"{pr.repo}#{pr.number} is not a self-improvement PR"
             )
         if service_pr:
-            ctx.trusted_input = True
-            public_language = "en"
             default_branch = ctx.service.code_branch
-        else:
-            assert profile is not None
-            ctx.trusted_input = await ctx.author_is_team(pr)
-            public_language = profile.languages.public
-            default_branch = (await ctx.forge.get_repo(pr.repo)).default_branch
+            base = pr.base_ref or default_branch
+            return await self._for_service_pr(ctx, event, pr, by, base, default_branch)
+        assert profile is not None
+        ctx.trusted_input = await ctx.author_is_team(pr)
+        public_language = profile.languages.public
+        default_branch = (await ctx.forge.get_repo(pr.repo)).default_branch
         base = pr.base_ref or default_branch
         workdir = await ctx.workspace.prepare(
             pr.repo, pr.number, pr.head_sha, default_branch
         )
         try:
-            attempt = await ctx.workspace.merge(
-                workdir, base, allow_steering=service_pr
-            )
+            attempt = await ctx.workspace.merge(workdir, base)
             if not attempt.conflicts:
                 return PlaybookResult(
                     result={
@@ -213,7 +233,7 @@ class MergeBasePlaybook(Playbook):
                         "update the branch instead"
                     }
                 )
-            if attempt.steering and not service_pr:
+            if attempt.steering:
                 return PlaybookResult(
                     failed=f"{base} conflicts with the PR in files that steer coding "
                     "agents, which no agent resolves from a PR's side: "
@@ -280,56 +300,214 @@ class MergeBasePlaybook(Playbook):
             f"merge {base} at {short_sha(attempt.merge_sha)} into "
             f"{short_sha(pr.head_sha)}, resolving {len(resolved)} conflicted files"
         )
-        if service_pr:
-            action = make_action(
-                ActionKind.CODE_UPDATE,
-                pr.repo,
-                CodeUpdatePayload(
-                    base_ref=base,
-                    title=f"chore(self): merge {base} into #{pr.number}",
-                    body=account,
-                    patch=shown,
-                    base_sha=pr.head_sha,
-                    merge_ref=base,
-                    merge_sha=attempt.merge_sha,
-                    resolved=resolved,
-                    files=sorted(resolved),
-                    runtime=answer.runtime,
-                    requested_by=by,
-                ),
-                number=pr.number,
-                head_sha=pr.head_sha,
-                discriminator=f"merge:{event.id}",
-                rationale=rationale,
-                draft_for=by,
-                provenance=Provenance(requested_by=by),
-            )
-        else:
-            action = make_action(
-                ActionKind.PR_FIX,
-                pr.repo,
-                FixPrPayload(
-                    title=f"Merge {base} into #{pr.number}",
-                    body=account,
-                    patch=shown,
-                    base_sha=pr.head_sha,
-                    files=sorted(resolved),
-                    target="branch",
-                    merge_ref=base,
-                    merge_sha=attempt.merge_sha,
-                    resolved=resolved,
-                    runtime=answer.runtime,
-                    requested_by=by,
-                ),
-                number=pr.number,
-                head_sha=pr.head_sha,
-                discriminator=f"merge:{event.id}",
-                rationale=rationale,
-                draft_for=by,
-            )
+        action = make_action(
+            ActionKind.PR_FIX,
+            pr.repo,
+            FixPrPayload(
+                title=f"Merge {base} into #{pr.number}",
+                body=account,
+                patch=shown,
+                base_sha=pr.head_sha,
+                files=sorted(resolved),
+                target="branch",
+                merge_ref=base,
+                merge_sha=attempt.merge_sha,
+                resolved=resolved,
+                runtime=answer.runtime,
+                requested_by=by,
+            ),
+            number=pr.number,
+            head_sha=pr.head_sha,
+            discriminator=f"merge:{event.id}",
+            rationale=rationale,
+            draft_for=by,
+        )
         return PlaybookResult(
             actions=[action],
             result={"resolved": sorted(resolved), "merge_sha": attempt.merge_sha},
+        )
+
+    async def _for_service_pr(
+        self,
+        ctx: PlaybookContext,
+        event: Event,
+        pr: PrSnapshot,
+        by: str,
+        base: str,
+        default_branch: str,
+    ) -> PlaybookResult:
+        """Resolve merge conflicts on a trusted self-improvement PR of ``code_repo``,
+        allowing edits to affected non-conflicted files and running the service's
+        checks with a repair loop before proposing ``code.update``."""
+        ctx.trusted_input = True
+        workdir = await ctx.workspace.prepare(
+            pr.repo, pr.number, pr.head_sha, default_branch
+        )
+        mirror = effective_pypi_mirror(ctx.service.pypi_mirror)
+        task_env = pypi_env(mirror) if mirror else {}
+        try:
+            attempt = await ctx.workspace.merge(workdir, base, allow_steering=True)
+            if not attempt.conflicts:
+                return PlaybookResult(
+                    result={
+                        "skipped": f"{base} merges into the PR without conflicts; "
+                        "update the branch instead"
+                    }
+                )
+            if mirror:
+                await sync_with_mirror(ctx, workdir, mirror)
+            listing = "\n".join(f"- {name}" for name in attempt.conflicts)
+            answer = await ctx.ask(
+                AgentTask(
+                    kind=TaskKind.FIX,
+                    prompt="\n\n".join(
+                        [
+                            RESOLVE_SELF.format(
+                                reviewer=by,
+                                number=pr.number,
+                                base=base,
+                                public_language="en",
+                            ),
+                            "Files with conflicts:\n"
+                            + untrusted("merge.conflicts", listing, 8_000),
+                            work_lessons_block(
+                                await ctx.knowledge.agent_lessons(pr.repo)
+                            ),
+                            pr_block(pr),
+                        ]
+                    ),
+                    workdir=workdir,
+                    mode="workspace_write",
+                    skill_dirs=ctx.skill_dirs(),
+                    repo=pr.repo,
+                    env=task_env,
+                    use_uv_cache=True,
+                    timeout_seconds=2400,
+                )
+            )
+            if not answer.ok:
+                if may_succeed_later(answer):
+                    raise RuntimeError(f"the merge agent failed: {answer.error}")
+                return PlaybookResult(failed=f"the merge agent failed: {answer.error}")
+            account_text = answer.text.strip()
+            left = _remaining_conflicts(Path(workdir), attempt.conflicts)
+            if left:
+                await ctx.keep_work_session(answer, workdir)
+                return PlaybookResult(
+                    failed="the agent left conflicts in " + ", ".join(left),
+                    result={"left": left, "summary": clip(account_text, 1000)},
+                )
+            checks = await run_checks(ctx, workdir, mirror=mirror)
+            repairs = 0
+            tried: set[str] = set()
+            while failed_checks(checks) and repairs < MAX_REPAIRS:
+                if repairs and check_failures(checks) == tried:
+                    break
+                tried = check_failures(checks)
+                repairs += 1
+                fixed = await ctx.ask(
+                    AgentTask(
+                        kind=TaskKind.FIX,
+                        prompt=_self_repair_prompt(pr.number, base, listing, checks),
+                        workdir=workdir,
+                        mode="workspace_write",
+                        skill_dirs=ctx.skill_dirs(),
+                        repo=pr.repo,
+                        env=task_env,
+                        use_uv_cache=True,
+                        timeout_seconds=2400,
+                    ),
+                    after=answer,
+                )
+                if not fixed.ok:
+                    break
+                answer = fixed
+                account_text = fixed.text.strip() or account_text
+                if _remaining_conflicts(Path(workdir), attempt.conflicts):
+                    break
+                checks = await run_checks(ctx, workdir, mirror=mirror)
+            await ctx.keep_work_session(answer, workdir)
+            left = _remaining_conflicts(Path(workdir), attempt.conflicts)
+            if left:
+                return PlaybookResult(
+                    failed="the agent left conflicts in " + ", ".join(left),
+                    result={"left": left, "summary": clip(account_text, 1000)},
+                )
+            edits = await ctx.workspace.merge_edits(workdir)
+            if failed_checks(checks):
+                failing = ", ".join(failed_checks(checks))
+                tries = f"{repairs + 1} {'tries' if repairs else 'try'}"
+                touched = sorted(
+                    set(attempt.conflicts) | set(edits.changed) | set(edits.deleted)
+                )
+                return PlaybookResult(
+                    failed=f"checks still fail after {tries}: {failing}",
+                    result={
+                        "files": touched,
+                        "failed": failed_checks(checks),
+                        "repairs": repairs,
+                    },
+                )
+            resolved: dict[str, str] = {}
+            deleted_set = set(edits.deleted)
+            for name in sorted(set(attempt.conflicts) | set(edits.changed)):
+                path = Path(workdir) / name
+                if not path.is_file():
+                    deleted_set.add(name)
+                    continue
+                resolved[name] = path.read_text(encoding="utf-8", errors="replace")
+            deleted = sorted(deleted_set)
+            touched = sorted(set(resolved) | deleted_set)
+            shown = only_files(edits.patch, set(touched))
+        finally:
+            await ctx.workspace.release(workdir)
+        account = (
+            clip(checkout_paths(account_text, workdir), 20_000)
+            or f"Resolves the conflicts with {base}."
+        )
+        checks_section = "## Checks\n" + "\n".join(
+            format_check(name, " ".join(argv), result) for name, argv, result in checks
+        )
+        body = f"{account}\n\n{checks_section}"
+        extra = sorted(set(touched) - set(attempt.conflicts))
+        rationale = (
+            f"merge {base} at {short_sha(attempt.merge_sha)} into "
+            f"{short_sha(pr.head_sha)}, resolving {len(attempt.conflicts)} conflicted files"
+            + (f" and updating {len(extra)} additional files" if extra else "")
+        )
+        action = make_action(
+            ActionKind.CODE_UPDATE,
+            pr.repo,
+            CodeUpdatePayload(
+                base_ref=base,
+                title=f"chore(self): merge {base} into #{pr.number}",
+                body=body,
+                patch=shown,
+                base_sha=pr.head_sha,
+                merge_ref=base,
+                merge_sha=attempt.merge_sha,
+                resolved=resolved,
+                deleted=deleted,
+                files=touched,
+                runtime=answer.runtime,
+                requested_by=by,
+            ),
+            number=pr.number,
+            head_sha=pr.head_sha,
+            discriminator=f"merge:{event.id}",
+            rationale=rationale,
+            draft_for=by,
+            provenance=Provenance(requested_by=by),
+        )
+        return PlaybookResult(
+            actions=[action],
+            result={
+                "resolved": sorted(resolved),
+                **({"deleted": deleted} if deleted else {}),
+                "files": touched,
+                "repairs": repairs,
+                "merge_sha": attempt.merge_sha,
+            },
         )
 
     async def _for_schedule(self, ctx: PlaybookContext, event: Event) -> PlaybookResult:
@@ -525,6 +703,44 @@ class MergeBasePlaybook(Playbook):
             events=[wake],
             result={"resolved": sorted(resolved), "merge_sha": attempt.merge_sha},
         )
+
+
+def _remaining_conflicts(workdir: Path, conflicts: list[str]) -> list[str]:
+    """Conflicted files that still exist on disk with conflict markers."""
+    left: list[str] = []
+    for name in conflicts:
+        path = workdir / name
+        if path.is_file() and unresolved(
+            path.read_text(encoding="utf-8", errors="replace")
+        ):
+            left.append(name)
+    return left
+
+
+def _self_repair_prompt(
+    number: int,
+    base: str,
+    listing: str,
+    checks: list[tuple[str, list[str], CommandResult]],
+) -> str:
+    """Next turn for a ``service_pr`` merge resolution when checks fail."""
+    return "\n\n".join(
+        [
+            f"The service ran its checks on your merge of `{base}` into "
+            f"self-improvement PR #{number}, and some failed. The worktree still "
+            "holds the merged files and your edits. Fix what the checks report — "
+            "including updating affected non-conflicted files (such as tests or "
+            "callers) when needed — without leaving any conflict markers.",
+            "Originally conflicted files:\n"
+            + untrusted("merge.conflicts", listing, 8_000),
+            *failure_blocks(checks),
+            "Run what failed again (the failing tests, Ruff, or the format check) "
+            "before you end. Do not commit, push, or post. Wait for every command "
+            "you start to finish and read its result; do not end while one still "
+            "runs. When you are done, end with a short message: what you changed, "
+            "and the commands you ran with their results.",
+        ]
+    )
 
 
 def _resolution(

@@ -208,6 +208,105 @@ async def test_a_merge_allowing_steering_keeps_conflicts_changes_and_publishes(
     assert git(upstream, "show", f"{sha}:AGENTS.md") == "the PR's rules\nmain's rules"
 
 
+async def test_a_self_pr_merge_tracks_non_conflicted_edits_and_publishes_all(
+    tmp_path: Path,
+) -> None:
+    """``merge_edits`` returns conflicted files plus non-conflicted edits, additions,
+    and deletions made after ``merge``, while excluding files cleanly merged from the
+    base untouched; ``publish`` applies all of them into the merge commit."""
+    from auto_maintainer.playbooks.merge_base import only_files
+
+    forge = tmp_path / "forge"
+    upstream = forge / "acme" / "widget.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(upstream))
+    work = tmp_path / "work"
+    git(tmp_path, "clone", "-q", str(upstream), str(work))
+    (work / "README.md").write_text("seed readme\n")
+    (work / "tests").mkdir()
+    (work / "tests" / "test_loader.py").write_text("assert loader() == 'seed'\n")
+    (work / "tests" / "obsolete.py").write_text("obsolete\n")
+    _commit(work, "seed\n", "seed")
+    git(work, "push", "-q", "origin", "HEAD:main")
+
+    git(work, "checkout", "-q", "-b", "am/self/test-46")
+    head = _commit(work, "from PR\n", "pr change")
+    git(work, "push", "-q", "origin", "am/self/test-46")
+    git(work, "push", "-q", "origin", "am/self/test-46:refs/pull/46/head")
+
+    git(work, "checkout", "-q", "main")
+    (work / "README.md").write_text("updated on main\n")
+    (work / "tests" / "test_loader.py").write_text("assert loader() == 'main'\n")
+    main = _commit(work, "from main\n", "main change")
+    git(work, "push", "-q", "origin", "main")
+
+    ws = GitWorkspace(tmp_path / "data", forge_url=f"file://{forge}")
+    path = await ws.prepare("acme/widget", 46, head, "main")
+    attempt = await ws.merge(path, "main", allow_steering=True)
+    assert attempt.conflicts == ["loader.py"]
+    assert (path / "README.md").read_text() == "updated on main\n"
+    assert (path / "tests" / "test_loader.py").read_text() == (
+        "assert loader() == 'main'\n"
+    )
+
+    # Agent resolves the conflict, adapts a cleanly-merged non-conflicted test file,
+    # adds a new test file, deletes an obsolete test file, and leaves README.md alone.
+    (path / "loader.py").write_text("from PR and main\n")
+    (path / "tests" / "test_loader.py").write_text(
+        "assert loader() == 'from PR and main'\n"
+    )
+    (path / "tests" / "test_extra.py").write_text("assert True\n")
+    (path / "tests" / "obsolete.py").unlink()
+
+    edits = await ws.merge_edits(path)
+    assert edits.changed == [
+        "loader.py",
+        "tests/test_extra.py",
+        "tests/test_loader.py",
+    ]
+    assert edits.deleted == ["tests/obsolete.py"]
+    touched = set(edits.changed) | set(edits.deleted)
+    shown = only_files(edits.patch, touched)
+    assert "loader.py" in shown and "tests/test_loader.py" in shown
+    assert "tests/test_extra.py" in shown and "tests/obsolete.py" in shown
+    assert "README.md" not in shown
+
+    resolved = {name: (path / name).read_text() for name in edits.changed}
+    await ws.release(path)
+
+    with pytest.raises(ValueError, match="outside worktree"):
+        await ws.publish(
+            "acme/widget",
+            head,
+            "",
+            "am/self/test-46",
+            "bad\n",
+            merge_sha=main,
+            resolved={**resolved, "../escape.txt": "nope\n"},
+        )
+
+    sha = await ws.publish(
+        "acme/widget",
+        head,
+        "",
+        "am/self/test-46",
+        "chore(self): merge main into #46\n",
+        merge_sha=main,
+        resolved=resolved,
+        deleted=edits.deleted,
+    )
+    assert git(upstream, "rev-parse", "refs/heads/am/self/test-46") == sha
+    assert git(upstream, "log", "-1", "--format=%P", sha).split() == [head, main]
+    assert git(upstream, "show", f"{sha}:loader.py") == "from PR and main"
+    assert (
+        git(upstream, "show", f"{sha}:tests/test_loader.py")
+        == "assert loader() == 'from PR and main'"
+    )
+    assert git(upstream, "show", f"{sha}:tests/test_extra.py") == "assert True"
+    assert git(upstream, "show", f"{sha}:README.md") == "updated on main"
+    tree = git(upstream, "ls-tree", "-r", "--name-only", sha).splitlines()
+    assert "tests/obsolete.py" not in tree
+
+
 async def test_a_merge_git_refuses_is_not_read_as_a_clean_one(tmp_path: Path) -> None:
     forge, work, _ = _repo_with_pr(tmp_path)
     head = _commit(work, "one, from the PR\n", "pr change")

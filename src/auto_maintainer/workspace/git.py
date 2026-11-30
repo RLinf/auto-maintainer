@@ -31,7 +31,13 @@ from pathlib import Path
 from typing import Any
 
 from ..domain.forges import fs_parts, slug
-from ..domain.ports import CommandResult, ConflictSides, MergeAttempt, WorkChanges
+from ..domain.ports import (
+    CommandResult,
+    ConflictSides,
+    MergeAttempt,
+    MergeEdits,
+    WorkChanges,
+)
 from ..domain.settings import pypi_env
 from ..subproc import ProcError, run
 
@@ -124,6 +130,9 @@ class GitWorkspace:
         holds (``_restore_instructions``); cleared by ``merge(..., allow_steering=True)``."""
         self._admins: dict[Path, tuple[Path, Path]] = {}
         """Each checkout's git metadata folder and repository (``_admin``)."""
+        self._merge_baseline: dict[Path, dict[str, str]] = {}
+        """Stage-0 index entries recorded right after ``merge`` so ``merge_edits`` can
+        tell what changed afterward from what the base branch merged cleanly."""
 
     def _admin(self, path: Path) -> tuple[Path, Path]:
         """Checkout ``path``'s git metadata folder in its mirror, and the mirror.
@@ -453,6 +462,7 @@ class GitWorkspace:
         p = Path(path)
         self._held.discard(p)
         self._steering.pop(p, None)
+        self._merge_baseline.pop(p, None)
         try:
             _, mirror = self._admin(p)
         except RuntimeError:
@@ -610,9 +620,37 @@ class GitWorkspace:
             # instructions, as every agent does; a conflicted instruction file is
             # not its to resolve (``MergeAttempt.steering``).
             await self._restore_instructions(repo, path, "HEAD", steering_ref)
+        self._merge_baseline[path] = await self._stage0_blobs(path)
         return MergeAttempt(
             merge_sha=merge_sha, conflicts=conflicts, sides=sides, steering=steering
         )
+
+    async def _stage0_blobs(self, path: Path) -> dict[str, str]:
+        """Stage-0 index entries (``path -> "<mode> <sha>"``) in ``path``."""
+        listed = await self._in(path, "ls-files", "-s", "-z", check=True)
+        entries: dict[str, str] = {}
+        for record in listed.stdout.split("\0"):
+            if not record or "\t" not in record:
+                continue
+            meta, name = record.split("\t", 1)
+            parts = meta.split()
+            if len(parts) == 3 and parts[2] == "0":
+                entries[name] = f"{parts[0]} {parts[1]}"
+        return entries
+
+    async def merge_edits(self, path: Any) -> MergeEdits:
+        """Files modified, created, or deleted in ``path`` since ``merge`` ran."""
+        p = Path(path)
+        changes = await self.changes(p)
+        before = self._merge_baseline.get(p)
+        if before is None:
+            return MergeEdits(changed=changes.files, patch=changes.patch)
+        after = await self._stage0_blobs(p)
+        changed = sorted(
+            name for name, blob in after.items() if before.get(name) != blob
+        )
+        deleted = sorted(name for name in before if name not in after)
+        return MergeEdits(changed=changed, deleted=deleted, patch=changes.patch)
 
     async def _sides(self, path: Path, name: str) -> ConflictSides:
         """``name`` as git's index holds it during a conflicted merge: stage 1 the
@@ -686,6 +724,16 @@ class GitWorkspace:
             data = await asyncio.to_thread(out.read_bytes)
         return base64.b64encode(data).decode("ascii")
 
+    @staticmethod
+    def _safe_worktree_path(root: Path, name: str) -> Path:
+        rel = Path(name)
+        if not name or rel.is_absolute() or ".." in rel.parts or ".git" in rel.parts:
+            raise ValueError(f"refusing to touch path outside worktree: {name!r}")
+        target = (root / rel).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError(f"refusing to touch path outside worktree: {name!r}")
+        return root / rel
+
     async def publish(
         self,
         repo: str,
@@ -697,10 +745,11 @@ class GitWorkspace:
         *,
         merge_sha: str | None = None,
         resolved: dict[str, str] | None = None,
+        deleted: list[str] | None = None,
         push_to: str | None = None,
     ) -> str:
         """Apply ``patch`` on ``base_sha`` in a fresh worktree (or merge ``merge_sha``
-        into it, taking ``resolved`` for the files that conflict), commit (as
+        into it, writing ``resolved`` and removing ``deleted``), commit (as
         ``author``, else the service), and push ``branch`` of ``push_to`` (else
         ``repo``) without forcing, so a branch that moved meanwhile refuses it."""
         lock = self._locks.setdefault(repo, asyncio.Lock())
@@ -738,18 +787,25 @@ class GitWorkspace:
                         check=True,
                     )
                 conflicts = await self._merge(path, merge_sha)
-                missing = [c for c in conflicts if c not in (resolved or {})]
+                covered = set(resolved or {}) | set(deleted or ())
+                missing = [c for c in conflicts if c not in covered]
                 if missing:
                     raise RuntimeError(
                         "the merge now conflicts in "
                         + ", ".join(missing)
                         + ", which the resolution does not cover; ask for it again"
                     )
-                for conflict in conflicts:
-                    (path / conflict).write_text(
-                        (resolved or {})[conflict], encoding="utf-8"
+                root = path.resolve()
+                for name, text in (resolved or {}).items():
+                    target = self._safe_worktree_path(root, name)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(text, encoding="utf-8")
+                    await self._in(path, "add", "--", name, check=True)
+                for name in deleted or ():
+                    self._safe_worktree_path(root, name)
+                    await self._in(
+                        path, "rm", "-f", "--ignore-unmatch", "--", name, check=True
                     )
-                    await self._in(path, "add", "--", conflict, check=True)
             elif patch:
                 await self._in(
                     path,
