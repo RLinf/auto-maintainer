@@ -814,12 +814,13 @@ class FakeWorkspace:
         sha: str,
         default_branch: str,
         at: Path | None = None,
+        *,
+        reuse: bool = False,
     ) -> Path:
-        path = (
-            Path(at)
-            if at is not None and not Path(at).exists()
-            else self.root / f"{repo.replace('/', '__')}-{number}-{sha[:7]}"
-        )
+        if at is not None and ((reuse and Path(at).is_dir()) or not Path(at).exists()):
+            path = Path(at)
+        else:
+            path = self.root / f"{repo.replace('/', '__')}-{number}-{sha[:7]}"
         path.mkdir(parents=True, exist_ok=True)
         self.prepared.append((repo, number, sha))
         return path

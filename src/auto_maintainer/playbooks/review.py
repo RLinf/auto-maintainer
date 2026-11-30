@@ -237,7 +237,7 @@ class ReviewPlaybook(Playbook):
         )
         if machine.wait is not None:
             return machine.wait
-        workdir = await ctx.workspace.prepare(
+        workdir = await ctx.prepare_workdir(
             pr.repo, pr.number, pr.head_sha, info.default_branch
         )
         try:
@@ -298,10 +298,12 @@ class ReviewPlaybook(Playbook):
             if profile.review.verify and result.findings:
                 result = await self._verify(ctx, result, pr_block(pr, diff), workdir)
         finally:
-            await ctx.workspace.release(workdir)
-            # A run the job's next try (or the next start) picks up keeps its session
-            # folder, but stops any processes left running on the test machine.
-            if keeps_session(ctx, answer):
+            # A run the job's next try (or the next start) picks up keeps its
+            # worktree and session folder, while stopping any processes left running
+            # on the test machine.
+            keep = keeps_session(ctx, answer)
+            await ctx.release_workdir(workdir, keep=keep)
+            if keep:
                 await stop_processes(ctx, machine)
             else:
                 await close(ctx, machine)

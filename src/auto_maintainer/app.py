@@ -248,7 +248,9 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
         store,
         clock,
     )
-    lab_sessions = LabSessionServer(data / "sandbox" / "lab.sock", lab_runner)
+    lab_sessions = LabSessionServer(
+        data / "sandbox" / "lab.sock", lab_runner, recover_on_start=False
+    )
     background.append(lab_sessions)
 
     channels = {

@@ -371,6 +371,8 @@ class GitWorkspace:
         sha: str,
         default_branch: str,
         at: Path | None = None,
+        *,
+        reuse: bool = False,
     ) -> Path:
         lock = self._locks.setdefault(repo, asyncio.Lock())
         async with lock:
@@ -392,6 +394,23 @@ class GitWorkspace:
                 )
             if not await self._has(mirror, sha):
                 await self._fetch(repo, mirror, sha)
+            if (
+                reuse
+                and at is not None
+                and Path(at).parent == self.repo_dir(repo)
+                and Path(at).is_dir()
+                and not Path(at).is_symlink()
+            ):
+                candidate = Path(at)
+                try:
+                    self._admin(candidate)
+                    head = await self._in(candidate, "rev-parse", "HEAD")
+                except RuntimeError:
+                    head = None
+                if head is not None and head.ok and head.stdout.strip() == sha:
+                    self._held.add(candidate)
+                    self._steering[candidate] = f"origin/{default_branch}"
+                    return candidate
             what = f"pr-{number}" if number is not None else default_branch
             path = self.repo_dir(repo) / f"{what}-{sha[:12]}-{uuid.uuid4().hex[:6]}"
             # Only a free path among the repository's checkouts, where a released

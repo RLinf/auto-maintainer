@@ -61,9 +61,16 @@ class LabSessionServer:
     """Serves ``POST /run``, ``POST /sync``, ``POST /reset``, ``POST /gpus``,
     ``POST /reproduce``, and ``GET /session`` on ``socket_path``."""
 
-    def __init__(self, socket_path: Path, labs: LabExecutor) -> None:
+    def __init__(
+        self,
+        socket_path: Path,
+        labs: LabExecutor,
+        *,
+        recover_on_start: bool = True,
+    ) -> None:
         self.socket_path = socket_path
         self.labs = labs
+        self._recover_on_start = recover_on_start
         self.on_reproduce: ReproduceHook | None = None
         self._server: uvicorn.Server | None = None
         self._task: asyncio.Task[None] | None = None
@@ -81,10 +88,11 @@ class LabSessionServer:
         )
 
     async def start(self) -> None:
-        with contextlib.suppress(Exception):
-            cleaned = await self.labs.recover_sessions()
-            if cleaned:
-                log.info("cleaned up %d reproduction sessions left open", cleaned)
+        if self._recover_on_start:
+            with contextlib.suppress(Exception):
+                cleaned = await self.labs.recover_sessions()
+                if cleaned:
+                    log.info("cleaned up %d reproduction sessions left open", cleaned)
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(FileNotFoundError):
             self.socket_path.unlink()

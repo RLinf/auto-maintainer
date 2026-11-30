@@ -577,3 +577,128 @@ async def test_stopping_queued_job_and_exhausting_retries_close_session(
         assert sid in h.service.a.lab_runner.closed
     finally:
         await h.close()
+
+
+async def test_active_session_at_restart_survives_idle_deadline_up_to_hard_ceiling(
+    tmp_path: Path,
+) -> None:
+    """When a restart interrupts an active lab command after the idle deadline has
+    passed (but before ``hard_deadline``), ``recover_sessions`` adopts the session
+    and slides its deadline instead of removing its run folder; once past
+    ``hard_deadline`` it is cleaned up."""
+    from auto_maintainer.store.sqlite import SqliteStore
+
+    clock = FixedClock()
+    store = await SqliteStore.open(tmp_path / "am.db")
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    class _BlockingHost(FakeLabHost):
+        async def run(
+            self,
+            command: str,
+            *,
+            cwd: str | None = None,
+            env=None,
+            timeout: float = 1800,
+            stdin: str | None = None,
+            on_output=None,
+        ) -> CommandResult:
+            if "long_train" in command:
+                started.set()
+                await gate.wait()
+            return await super().run(
+                command,
+                cwd=cwd,
+                env=env,
+                timeout=timeout,
+                stdin=stdin,
+                on_output=on_output,
+            )
+
+    host = _BlockingHost("gpu-01")
+    labs = LabExecutor({}, {}, store, clock)
+    labs.configure({"gpu-01": LabMachine(workdir="/data/am", timeout_seconds=600)})
+    labs.hosts["gpu-01"] = host
+    try:
+        opened = await labs.open_session(
+            LabReproducePayload(
+                lab="gpu-01",
+                summary="long run",
+                sides=["base", "head"],
+                timeout_seconds=600,
+                hard_timeout_seconds=3600,
+            ),
+            "acme/widget",
+            19,
+            {"base": "", "head": ""},
+            "act_actv0001",
+            binding=LabBinding(),
+        )
+        sid = opened["session"]
+        tok = labs.session_token(sid)
+        assert tok
+
+        cmd_task = asyncio.create_task(labs.run_in_session(tok, "long_train"))
+        await asyncio.wait_for(started.wait(), 5)
+        # Advance past the 600s idle limit while the quiet command is still running
+        # (well below the 3600s hard deadline), then simulate an abrupt restart.
+        clock.advance(seconds=1200)
+
+        restarted = LabExecutor({}, {}, store, clock)
+        restarted.configure(
+            {"gpu-01": LabMachine(workdir="/data/am", timeout_seconds=600)}
+        )
+        restarted.hosts["gpu-01"] = host
+        assert await restarted.recover_sessions() == 0
+        new_tok = restarted.session_token(sid)
+        assert new_tok and new_tok != tok
+        info = restarted.session_info(new_tok)
+        assert info is not None and info["seconds_left"] == 600
+        res = await restarted.run_in_session(new_tok, "echo base-ok", side="base")
+        assert res["exit_code"] == 0
+
+        # Once past the hard ceiling, restart cleans it up.
+        clock.advance(seconds=3000)
+        expired = LabExecutor({}, {}, store, clock)
+        expired.configure(
+            {"gpu-01": LabMachine(workdir="/data/am", timeout_seconds=600)}
+        )
+        expired.hosts["gpu-01"] = host
+        assert await expired.recover_sessions() == 1
+        assert expired.session_token(sid) is None
+
+        gate.set()
+        await cmd_task
+    finally:
+        await store.close()
+
+
+async def test_service_start_recovers_lab_sessions_after_loading_machines(
+    tmp_path: Path,
+) -> None:
+    """``Service.start`` configures machines from settings before calling
+    ``lab_runner.recover_sessions`` so recovery sees configured hosts."""
+    from auto_maintainer.testing.harness import Harness
+
+    h = await Harness.create(tmp_path)
+    events: list[str] = []
+    orig_configure = h.service.a.lab_runner.configure
+
+    def spy_configure(machines):
+        events.append("configure")
+        orig_configure(machines)
+
+    async def spy_recover() -> int:
+        events.append("recover")
+        return 0
+
+    h.service.a.lab_runner.configure = spy_configure  # type: ignore[method-assign]
+    h.service.a.lab_runner.recover_sessions = spy_recover  # type: ignore[attr-defined]
+    try:
+        await h.service.start()
+        assert "configure" in events and "recover" in events
+        assert events.index("configure") < events.index("recover")
+    finally:
+        await h.service.stop()
+        await h.close()

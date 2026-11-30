@@ -319,7 +319,7 @@ class FixCiPlaybook(Playbook):
         observations = await ctx.store.list_ci_observations(pr.repo, sha=pr.head_sha)
         found = diagnoses(observations, names)
         info = await ctx.forge.get_repo(pr.repo)
-        workdir = await ctx.workspace.prepare(
+        workdir = await ctx.prepare_workdir(
             pr.repo, pr.number, pr.head_sha, info.default_branch
         )
         answer = described = None
@@ -435,8 +435,8 @@ class FixCiPlaybook(Playbook):
                     FixResult,
                 )
         finally:
-            await ctx.workspace.release(workdir)
             keep = keeps_session(ctx, answer)
+            await ctx.release_workdir(workdir, keep=keep)
             if session_id and ctx.lab_sessions is not None:
                 if keep:
                     await ctx.lab_sessions.stop_processes(session_id)
@@ -623,9 +623,10 @@ class FixCiPlaybook(Playbook):
         mirror = effective_pypi_mirror(ctx.service.pypi_mirror)
         task_env = pypi_env(mirror) if mirror else {}
         note = str(request.payload.get("note") or "").strip()
-        workdir = await ctx.workspace.prepare(
+        workdir = await ctx.prepare_workdir(
             pr.repo, pr.number, pr.head_sha, default_branch
         )
+        work = None
         try:
             if mirror:
                 await sync_with_mirror(ctx, workdir, mirror)
@@ -754,7 +755,7 @@ class FixCiPlaybook(Playbook):
                 FixResult,
             )
         finally:
-            await ctx.workspace.release(workdir)
+            await ctx.release_workdir(workdir, keep=keeps_session(ctx, work))
 
         if described.ok and described.structured is not None:
             fix = FixResult.model_validate(described.structured)

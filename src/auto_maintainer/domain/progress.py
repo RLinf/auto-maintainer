@@ -101,11 +101,23 @@ def steps_key(job_id: str) -> str:
     return f"job-steps:{job_id}"
 
 
+JOB_WORKDIR_PREFIX = "job-workdir:"
+"""Prefix for active jobs' kept checkout worktree records in the store."""
+
+
 def agent_session_key(job_id: str, kind: str) -> str:
     """Where the agent session of a job's unfinished run of ``kind`` is kept: its
-    runtime and the CLI's session id, from the moment it has one until the run ends.
-    One that is still there when the job runs again was cut off (a restart)."""
+    runtime, the CLI's session id, and the checkout it worked in, from the moment it
+    has one until the run ends. One that is still there when the job runs again was
+    cut off (a restart)."""
     return f"agent-session:{job_id}:{kind}"
+
+
+def job_workdir_key(job_id: str) -> str:
+    """Where an active job records the checkout worktree it holds, so a restart or
+    retry reuses the same directory and disk cleanup does not remove it before the
+    job ends."""
+    return f"{JOB_WORKDIR_PREFIX}{job_id}"
 
 
 def work_session_key(job_id: str) -> str:

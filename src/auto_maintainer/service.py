@@ -86,6 +86,7 @@ from .domain.ports import (
     Workspace,
 )
 from .domain.profile import Route
+from .domain.progress import JOB_WORKDIR_PREFIX, job_workdir_key
 from .domain.records import (
     AuditEntry,
     ChatMessage,
@@ -518,9 +519,7 @@ class Service:
             adapters.clock,
             settings.pools,
             serves=self.serves,
-            on_job_ended=adapters.lab_runner.close_job_sessions
-            if adapters.lab_runner is not None
-            else None,
+            on_job_ended=self._on_job_ended,
         )
         self.engine.on_change = lambda job: self.progress.changed(
             job.id, job.repo, job.number
@@ -549,6 +548,17 @@ class Service:
             poll=lambda: self.poller.poll_all(),
             poll_seconds=settings.poll_seconds,
         )
+
+    async def _on_job_ended(self, job_id: str) -> None:
+        """Close any lab sessions and release any kept checkout worktree belonging to
+        ``job_id`` once the job reaches a terminal state."""
+        if self.a.lab_runner is not None:
+            await self.a.lab_runner.close_job_sessions(job_id)
+        key = job_workdir_key(job_id)
+        saved = await self.store.get_state(key)
+        if isinstance(saved, dict) and saved.get("path"):
+            await self.a.workspace.release(saved["path"])
+            await self.store.set_state(key, None)
 
     def serves(self, repo: str) -> bool:
         """Whether this instance works on ``repo``: a development instance with a
@@ -690,6 +700,12 @@ class Service:
         await self.questions.cancel_orphans()
         await self.end_cut_off_turns()
         await self.engine.recover()
+        recover_labs = getattr(self.a.lab_runner, "recover_sessions", None)
+        if recover_labs is not None:
+            with contextlib.suppress(Exception):
+                cleaned = await recover_labs()
+                if cleaned:
+                    log.info("cleaned up %d reproduction sessions left open", cleaned)
         self._confirming = asyncio.create_task(
             self._confirm_deploy(), name="confirm-deploy"
         )
@@ -840,6 +856,23 @@ class Service:
             thread.workdir = None
             thread.session = None
             await self.store.save_thread(thread)
+        for key, saved in (
+            await self.store.get_states(prefix=JOB_WORKDIR_PREFIX)
+        ).items():
+            if not isinstance(saved, dict) or not saved.get("path"):
+                await self.store.set_state(key, None)
+                continue
+            job_id = key.removeprefix(JOB_WORKDIR_PREFIX)
+            job = await self.store.get_job(job_id)
+            if job is not None and job.status in (
+                JobStatus.QUEUED,
+                JobStatus.RUNNING,
+                JobStatus.WAITING,
+            ):
+                keep.add(Path(str(saved["path"])))
+                continue
+            await self.a.workspace.release(saved["path"])
+            await self.store.set_state(key, None)
         if self.a.cleanup is not None:
             await self.a.cleanup(frozenset(keep))
         bookkeeping = [
