@@ -256,5 +256,7 @@ class LabSessionServer:
             finally:
                 if not job.done():
                     job.cancel()
+                    with contextlib.suppress(BaseException):
+                        await job
 
         return StreamingResponse(stream(), media_type="text/plain")

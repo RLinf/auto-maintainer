@@ -51,5 +51,9 @@ class LabSessions:
             return 0
         return int(info.get("hard_seconds_left") or info.get("seconds_left") or 0)
 
+    async def stop_processes(self, session_id: str) -> None:
+        if self._labs is not None:
+            await self._labs.stop_session_processes(session_id)
+
     async def close(self, session_id: str) -> dict[str, Any] | None:
         return await self._labs.close_session(session_id) if self._labs else None

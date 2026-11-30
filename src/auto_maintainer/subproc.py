@@ -92,7 +92,7 @@ async def _streamed(
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
         with contextlib.suppress(BaseException):
-            await proc.wait()
+            await asyncio.wait_for(proc.wait(), 5)
         raise
     return b"".join(out), b"".join(err), timed_out
 
@@ -152,7 +152,7 @@ async def run(
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             with contextlib.suppress(BaseException):
-                await proc.wait()
+                await asyncio.wait_for(proc.wait(), 5)
             raise
     result = ProcResult(
         exit_code=proc.returncode if proc.returncode is not None else -1,

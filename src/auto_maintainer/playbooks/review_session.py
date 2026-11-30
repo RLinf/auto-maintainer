@@ -425,6 +425,13 @@ def testing_block(record: str | None) -> str:
     )
 
 
+async def stop_processes(ctx: PlaybookContext, machine: ReviewMachine) -> None:
+    """Stop processes running in the session while keeping its folder for a retry or
+    restart."""
+    if machine.session_id and ctx.lab_sessions is not None:
+        await ctx.lab_sessions.stop_processes(machine.session_id)
+
+
 async def close(ctx: PlaybookContext, machine: ReviewMachine) -> None:
     """Close the session, once, and keep the commands that ran in it."""
     if machine.session_id and ctx.lab_sessions is not None:

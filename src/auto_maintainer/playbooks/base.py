@@ -87,12 +87,18 @@ def keeps_session(ctx: PlaybookContext, answer: AgentResult | None) -> bool:
     When the service stops (a deploy, a restart) it cancels the job, which runs again
     on the next start and resumes in the session the new process adopts
     (``LabExecutor.recover_sessions``), so the session stays. So it does after a
-    failure the job's next try may get past (``may_succeed_later``). A person
-    stopping the job, a finished run, or any other failure ends it."""
+    failure the job's next try may get past (``may_succeed_later``), as long as the
+    job has another attempt left. A person stopping the job, a finished run, a final
+    failed attempt, or any other failure ends it."""
     task = asyncio.current_task()
     if task is not None and task.cancelling():
         return ctx.stopping()
-    return answer is not None and not answer.ok and may_succeed_later(answer)
+    return (
+        ctx.job.attempts < ctx.job.max_attempts
+        and answer is not None
+        and not answer.ok
+        and may_succeed_later(answer)
+    )
 
 
 class PlaybookResult(BaseModel):
@@ -204,6 +210,10 @@ class LabSessionControl(Protocol):
     def allow_sync(self, session_id: str, workdir: Path) -> None:
         """Let the session's agent copy ``workdir``, the checkout it edits, to the
         machine (``lab --sync``)."""
+        ...
+
+    async def stop_processes(self, session_id: str) -> None:
+        """Stop any processes running in ``session_id`` while keeping its folder."""
         ...
 
     async def close(self, session_id: str) -> dict[str, Any] | None: ...

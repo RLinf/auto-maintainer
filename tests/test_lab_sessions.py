@@ -265,7 +265,7 @@ async def test_lab_timeout_automatically_resets_connection_and_stops_processes(
     door,
 ) -> None:
     """When a remote command times out, the executor resets the host transport and
-    stops leftover processes tagged with the session id so subsequent commands work."""
+    stops leftover processes tagged with the command id so subsequent commands work."""
     host, server, token = door
     host.results = [
         CommandResult(exit_code=-9, timed_out=True),
@@ -278,7 +278,7 @@ async def test_lab_timeout_automatically_resets_connection_and_stops_processes(
     assert host.resets == 1
     assert (
         "kill -TERM" in host.commands[-1][0]
-        and "AM_LAB_RUN=lab_" in host.commands[-1][0]
+        and "AM_LAB_CMD=cmd_" in host.commands[-1][0]
     )
 
     code, out, _ = await _lab(server, token, "--timeout", "1", "--", "echo PING")
@@ -369,7 +369,7 @@ async def test_lab_client_disconnect_cancels_hung_command_and_releases_session(
         )
         assert (code, out) == (0, "PING\n"), err
         assert host.resets >= 1
-        assert any("AM_LAB_RUN=lab_" in cmd for cmd, _, _ in host.commands)
+        assert any("AM_LAB_CMD=cmd_" in cmd for cmd, _, _ in host.commands)
     finally:
         await server.stop()
         await store.close()

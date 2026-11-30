@@ -1103,6 +1103,8 @@ class FakeLabRunner:
         self.cannot_open: str | None = None
         """When set, sessions do not open, for this reason (as with no idle GPU)."""
         self.closed: list[str] = []
+        self.stopped_processes: list[str] = []
+        self._session_jobs: dict[str, str] = {}
         self.commands: list[dict[str, Any]] = [
             {
                 "command": "python check.py",
@@ -1169,6 +1171,8 @@ class FakeLabRunner:
         )
         token = f"token-{session_id}"
         self.sessions[session_id] = token
+        if job:
+            self._session_jobs[session_id] = job
         requested_hard = getattr(payload, "hard_timeout_seconds", None) or 0
         self.session_hard_limits[token] = max(
             self.seconds_left, 6 * 3600, min(requested_hard, 12 * 3600)
@@ -1191,11 +1195,22 @@ class FakeLabRunner:
         )
         return {"seconds_left": self.seconds_left, "hard_seconds_left": hard}
 
+    async def stop_session_processes(self, session_id: str) -> None:
+        if session_id in self.sessions:
+            self.stopped_processes.append(session_id)
+
     async def close_session(self, session_id: str) -> dict[str, Any] | None:
         if self.sessions.pop(session_id, None) is None:
             return None
+        self._session_jobs.pop(session_id, None)
         self.closed.append(session_id)
         return {"commands": list(self.commands)}
+
+    async def close_job_sessions(self, job_id: str) -> int:
+        ids = [sid for sid, jid in list(self._session_jobs.items()) if jid == job_id]
+        for sid in ids:
+            await self.close_session(sid)
+        return len(ids)
 
     async def check(self, lab: str) -> dict[str, Any]:
         if lab not in self.machines:
