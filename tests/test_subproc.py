@@ -70,3 +70,25 @@ async def test_cancelling_a_run_kills_its_process_group() -> None:
         await task
     await asyncio.sleep(0.1)
     assert not os.path.exists(f"/proc/{child_pid[0]}")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="checks /proc")
+async def test_cancelling_run_kills_the_subprocess_group() -> None:
+    started = asyncio.Event()
+    pid_box: list[int] = []
+
+    async def hear(line: str) -> None:
+        if line.isdigit():
+            pid_box.append(int(line))
+            started.set()
+
+    task = asyncio.create_task(
+        run(["bash", "-c", "echo $$; sleep 60"], timeout=60, on_line=hear)
+    )
+    await asyncio.wait_for(started.wait(), 5)
+    pid = pid_box[0]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # The process group is killed and reaped before CancelledError propagates.
+    assert not os.path.exists(f"/proc/{pid}")

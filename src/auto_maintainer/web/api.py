@@ -122,7 +122,13 @@ from ..domain.review import (
     review_quality,
 )
 from ..domain.review_progress import checks_key, load_checks, review_progress
-from ..domain.run_ci import ci_view, latest_checks, plan_run_ci
+from ..domain.run_ci import (
+    ci_view,
+    latest_checks,
+    plan_run_ci,
+    service_pr_ci,
+    service_pr_merge_blocker,
+)
 from ..domain.scoring import Evaluation, priority_key, recompute
 from ..domain.secrets import redact_secrets
 from ..domain.snapshot import (
@@ -407,6 +413,17 @@ async def _outcome(
         await asyncio.sleep(0.2)
         record = await service.store.get_action(record.action.id) or record
     return record
+
+
+def _is_merge_conflict(record: ActionRecord) -> bool:
+    """Whether a branch update failed because the forge reported a merge
+    conflict (for example GitHub 422 while ``mergeable`` was still ``UNKNOWN``),
+    rather than permissions, a moved head, or an outage."""
+    return (
+        record.status == ActionStatus.FAILED
+        and record.error is not None
+        and "merge conflict" in record.error.lower()
+    )
 
 
 USAGE_RUNS = 20_000
@@ -2919,8 +2936,9 @@ def build_router() -> APIRouter:
         """Bring the PR's base branch into it, as the person who pressed the button.
         Without conflicts GitHub updates the branch at once (the press is the
         approval), and the answer says how that went, waiting for it up to
-        ``OUTCOME_WAIT_SECONDS``; with conflicts an agent resolves them and the merge
-        comes back as a draft for them to read and push."""
+        ``OUTCOME_WAIT_SECONDS``; with conflicts — reported up front, or when the
+        forge refuses the update for a merge conflict — an agent resolves them and
+        the merge comes back as a draft for them to read and push."""
         service = service_of(request)
         repo = _repo(repo)
         await require_view(service, user, repo)
@@ -2950,12 +2968,13 @@ def build_router() -> APIRouter:
                 as_them=True,
             )
             record = await _outcome(service, record)
-            return {
-                "run": "update",
-                "status": record.status,
-                "error": record.error,
-                "action": record.action.id,
-            }
+            if not _is_merge_conflict(record):
+                return {
+                    "run": "update",
+                    "status": record.status,
+                    "error": record.error,
+                    "action": record.action.id,
+                }
         event = Event(
             kind=EventKind.DASHBOARD_COMMAND,
             repo=repo,
@@ -4277,8 +4296,11 @@ def build_router() -> APIRouter:
         owner = await shows_owner(service, user.login)
         allowed, reason = owner.allowed, "" if owner.allowed else owner.reason
         status = await service.a.updater.status() if service.a.updater else None
-        prs = [
-            {
+
+        def _service_pr(pr: PrSnapshot) -> dict[str, Any]:
+            ci = service_pr_ci(pr)
+            blocker = service_pr_merge_blocker(pr)
+            return {
                 "number": pr.number,
                 "title": pr.title,
                 "author": pr.author,
@@ -4288,9 +4310,17 @@ def build_router() -> APIRouter:
                 "head_sha": pr.head_sha,
                 "mergeable": pr.mergeable,
                 "conflicting": pr.mergeable == Mergeable.CONFLICTING,
+                "ci_status": ci.status,
+                "ci_failed": ci.failed,
+                "ci_running": ci.running,
+                "ready_to_merge": blocker is None,
+                "merge_blocker": blocker,
                 "self_improvement": pr.head_ref.startswith("am/self/")
                 and pr.head_repo in (None, "", repo),
             }
+
+        prs = [
+            _service_pr(pr)
             # Kept half a minute: the page reloads after each action it runs.
             for pr in await service.view_cached(
                 ("service_prs", repo),
@@ -4336,8 +4366,10 @@ def build_router() -> APIRouter:
         user: User = Depends(current_user),
     ) -> dict[str, Any]:
         """Bring the base branch into a self-improvement PR on ``code_repo``, approved
-        by its owner: without conflicts the forge updates the branch at once; with
-        conflicts an agent resolves them and drafts a ``code.update`` proposal."""
+        by its owner: without conflicts the forge updates the branch at once (waiting
+        for it up to ``OUTCOME_WAIT_SECONDS``); with conflicts — reported up front,
+        or when the forge refuses the update for a merge conflict — an agent resolves
+        them and drafts a ``code.update`` proposal."""
         service = service_of(request)
         allowed, reason = await code_maintainer(service, user)
         if not allowed:
@@ -4365,12 +4397,14 @@ def build_router() -> APIRouter:
                 provenance=Provenance(requested_by=user.login),
             )
             record = await _run_now(service, user, action)
-            return {
-                "run": "update",
-                "status": record.status,
-                "error": record.error,
-                "action": record.action.id,
-            }
+            record = await _outcome(service, record)
+            if not _is_merge_conflict(record):
+                return {
+                    "run": "update",
+                    "status": record.status,
+                    "error": record.error,
+                    "action": record.action.id,
+                }
         event = Event(
             kind=EventKind.DASHBOARD_COMMAND,
             repo=repo,
@@ -4399,12 +4433,9 @@ def build_router() -> APIRouter:
         pr = await service.a.forge.get_pr(repo, number)
         if pr is None or pr.state != PrState.OPEN:
             raise HTTPException(404, f"{repo}#{number} is not an open PR")
-        if pr.mergeable == Mergeable.CONFLICTING:
-            raise HTTPException(
-                409,
-                f"{repo}#{number} conflicts with {pr.base_ref}; "
-                f"resolve conflicts with {pr.base_ref} first",
-            )
+        blocker = service_pr_merge_blocker(pr)
+        if blocker is not None:
+            raise HTTPException(409, blocker)
         action = make_action(
             ActionKind.CODE_MERGE,
             repo,

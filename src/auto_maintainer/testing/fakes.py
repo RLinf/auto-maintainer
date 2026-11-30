@@ -796,6 +796,10 @@ class FakeWorkspace:
         self.applied: list[tuple[Path, str]] = []
         self.merge_sides: dict[str, ConflictSides] = {}
         """Each conflicted file on each side of the merge, as git would record it."""
+        self.merge_steering: list[str] = []
+        """Conflicted files that steer coding agents (``MergeAttempt.steering``)."""
+        self.merge_allow_steering: list[bool] = []
+        """``allow_steering`` argument passed to each ``merge`` call."""
 
     async def prepare(
         self,
@@ -825,8 +829,11 @@ class FakeWorkspace:
     async def merge_base(self, path: Any, a: str, b: str) -> str | None:
         return "b" * 40
 
-    async def merge(self, path: Any, branch: str) -> MergeAttempt:
+    async def merge(
+        self, path: Any, branch: str, *, allow_steering: bool = False
+    ) -> MergeAttempt:
         self.merged.append(branch)
+        self.merge_allow_steering.append(allow_steering)
         for name, text in self.merge_conflicts.items():
             target = Path(path) / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -838,6 +845,7 @@ class FakeWorkspace:
                 n: self.merge_sides.get(n, ConflictSides())
                 for n in self.merge_conflicts
             },
+            steering=list(self.merge_steering),
         )
 
     async def archive(self, path: Any, ref: str, max_bytes: int = 200_000_000) -> str:
@@ -1037,6 +1045,7 @@ class FakeLabHost:
         self.commands: list[tuple[str, str | None, dict[str, str]]] = []
         self.results: list[CommandResult] = []
         self.stdin: list[str] = []
+        self.resets: int = 0
 
     async def run(
         self,
@@ -1065,6 +1074,9 @@ class FakeLabHost:
     async def gpu_status(self) -> list[GpuStatus]:
         return self.gpus
 
+    async def reset(self) -> None:
+        self.resets += 1
+
 
 class FakeLabRunner:
     """Implements the actuator's ``LabRunner``: records reproductions and answers
@@ -1077,6 +1089,10 @@ class FakeLabRunner:
         self.sessions: dict[str, str] = {}
         self.seconds_left = 3600
         """What ``session_info`` says a session has left."""
+        self.hard_seconds_left: int | None = None
+        """Optional override for ``session_info['hard_seconds_left']``."""
+        self.session_hard_limits: dict[str, int] = {}
+        """Per-session hard ceiling recorded on ``open_session``, keyed by token."""
         self.synced: dict[str, str] = {}
         """The checkout each session's agent may copy to the machine."""
         self.cannot_open: str | None = None
@@ -1148,9 +1164,14 @@ class FakeLabRunner:
                 "session": session_id,
             }
         )
-        self.sessions[session_id] = f"token-{session_id}"
+        token = f"token-{session_id}"
+        self.sessions[session_id] = token
         if job:
             self._session_jobs[session_id] = job
+        requested_hard = getattr(payload, "hard_timeout_seconds", None) or 0
+        self.session_hard_limits[token] = max(
+            self.seconds_left, 6 * 3600, min(requested_hard, 12 * 3600)
+        )
         return {"lab": payload.lab, "session": session_id, "sides": payload.sides}
 
     def session_token(self, session_id: str) -> str | None:
@@ -1162,7 +1183,12 @@ class FakeLabRunner:
     def session_info(self, token: str) -> dict[str, Any] | None:
         if token not in self.sessions.values():
             return None
-        return {"seconds_left": self.seconds_left}
+        hard = (
+            self.hard_seconds_left
+            if self.hard_seconds_left is not None
+            else self.session_hard_limits.get(token, max(self.seconds_left, 6 * 3600))
+        )
+        return {"seconds_left": self.seconds_left, "hard_seconds_left": hard}
 
     async def stop_session_processes(self, session_id: str) -> None:
         if session_id in self.sessions:

@@ -32,6 +32,7 @@ from typing import Any
 
 from ..domain.forges import fs_parts, slug
 from ..domain.ports import CommandResult, ConflictSides, MergeAttempt, WorkChanges
+from ..domain.settings import pypi_env
 from ..subproc import ProcError, run
 
 log = logging.getLogger(__name__)
@@ -116,9 +117,11 @@ class GitWorkspace:
         self._forge_url = forge_url.rstrip("/")
         self._remote = remote
         self._locks: dict[str, asyncio.Lock] = {}
+        self._held: set[Path] = set()
+        """Checkouts prepared here and not yet released (kept by ``sweep``)."""
         self._steering: dict[Path, str] = {}
         """Each prepared checkout's default branch ref, whose instruction files it
-        holds (``_restore_instructions``)."""
+        holds (``_restore_instructions``); cleared by ``merge(..., allow_steering=True)``."""
         self._admins: dict[Path, tuple[Path, Path]] = {}
         """Each checkout's git metadata folder and repository (``_admin``)."""
 
@@ -395,6 +398,7 @@ class GitWorkspace:
                 repo, "worktree", "add", "-q", "--detach", str(path), sha, cwd=mirror
             )
         await self._restore_instructions(repo, path, sha, f"origin/{default_branch}")
+        self._held.add(path)
         self._steering[path] = f"origin/{default_branch}"
         return path
 
@@ -447,6 +451,7 @@ class GitWorkspace:
 
     async def release(self, path: Any) -> None:
         p = Path(path)
+        self._held.discard(p)
         self._steering.pop(p, None)
         try:
             _, mirror = self._admin(p)
@@ -492,7 +497,7 @@ class GitWorkspace:
         and still held (``release`` not called yet), not in ``keep`` (the checkouts
         conversations keep), and made more than ``older_than`` ago, such as those a
         run left when the service stopped under it. Returns how many it removed."""
-        held = set(self._steering) | {Path(p) for p in keep}
+        held = self._held | {Path(p) for p in keep}
         cutoff = time.time() - older_than.total_seconds()
         removed = 0
         for path in await asyncio.to_thread(self._checkouts):
@@ -571,7 +576,9 @@ class GitWorkspace:
         )
         return f"{owner}/{name}"
 
-    async def merge(self, path: Any, branch: str) -> MergeAttempt:
+    async def merge(
+        self, path: Any, branch: str, *, allow_steering: bool = False
+    ) -> MergeAttempt:
         path = Path(path)
         repo = self._repo_of(path)
         ref = f"refs/remotes/origin/{branch}"
@@ -593,7 +600,12 @@ class GitWorkspace:
         conflicts = await self._merge(path, merge_sha)
         sides = {c: await self._sides(path, c) for c in conflicts[:SIDES_MAX_FILES]}
         steering = [c for c in conflicts if is_instruction_path(c)]
-        if steering_ref is not None:
+        if allow_steering:
+            # Trusted self-improvement PRs keep merged and conflicted instruction
+            # files intact so the agent can resolve them and ``changes()`` keeps
+            # their resolution in the shown patch.
+            self._steering.pop(path, None)
+        elif steering_ref is not None:
             # The agent that resolves the rest works from the default branch's
             # instructions, as every agent does; a conflicted instruction file is
             # not its to resolve (``MergeAttempt.steering``).
@@ -790,6 +802,9 @@ class LocalSandbox:
     which its maintainers reviewed, run here.
     """
 
+    def __init__(self, *, pypi_mirror: str | None = None) -> None:
+        self.pypi_mirror = pypi_mirror
+
     async def run(
         self,
         argv: list[str],
@@ -810,6 +825,11 @@ class LocalSandbox:
                 "UV_CACHE_DIR": os.environ.get(
                     "UV_CACHE_DIR", str(Path.home() / ".cache" / "uv")
                 ),
+                "UV_PYTHON_INSTALL_DIR": os.environ.get(
+                    "UV_PYTHON_INSTALL_DIR",
+                    str(Path.home() / ".local" / "share" / "uv" / "python"),
+                ),
+                **pypi_env(self.pypi_mirror, os.environ),
             }
             base.update(env or {})
             result = await run(argv, cwd=cwd, env=base, timeout=timeout)

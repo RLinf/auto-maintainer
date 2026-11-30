@@ -15,10 +15,12 @@
 """``ForgeReader`` for GitHub.
 
 ``list_open_prs`` works in two passes to stay inside GraphQL rate limits. A light
-query lists every open PR with its ``updatedAt``, head SHA, and the ``updatedAt`` of
-the head commit's check suites (check results do not change a PR's ``updatedAt``).
-Full snapshots are fetched, ten PRs per query, only for PRs whose light fingerprint
-changed or whose cached snapshot is older than ``snapshot_cache_seconds``.
+query lists every open PR with its ``updatedAt``, head SHA, mergeability and merge
+state, and the ``updatedAt`` of the head commit's check suites (check results and
+base-branch merges do not change a PR's ``updatedAt``). Full snapshots are fetched,
+ten PRs per query, only for PRs whose light fingerprint changed, whose cached
+``mergeable`` is ``UNKNOWN`` (or differs from the light query), or whose cached
+snapshot is older than ``snapshot_cache_seconds``.
 
 Nested connections are fetched to these limits and truncated beyond them:
 
@@ -156,7 +158,7 @@ query($owner: String!, $name: String!, $cursor: String) {
     pullRequests(states: OPEN, first: PAGE_SIZE, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number updatedAt headRefOid reviewDecision
+        number updatedAt headRefOid reviewDecision mergeable mergeStateStatus
         reviewThreads(last: 100) { totalCount nodes { isResolved } }
         commits(last: 1) { nodes { commit { status { state contexts { context state } } checkSuites(first: 20) { totalCount nodes { updatedAt status } } } } }
       }
@@ -473,8 +475,9 @@ def _light_fingerprint(node: dict[str, Any]) -> str:
     head = _nodes(node.get("commits"))
     suites = (head[0]["commit"].get("checkSuites") or {}) if head else {}
     stamps = sorted(f"{s.get('updatedAt')}:{s.get('status')}" for s in _nodes(suites))
-    # Resolving a conversation, and GitHub working out its review verdict anew, leave
-    # the PR's update time as it was: they count here on their own.
+    # Resolving a conversation, GitHub working out its review verdict anew, and
+    # another PR merging into the base branch (which changes mergeability and merge
+    # state) leave the PR's update time as it was: they count here on their own.
     threads = node.get("reviewThreads") or {}
     resolved = sum(1 for t in _nodes(threads) if t.get("isResolved"))
     # A commit status (Read the Docs) changes neither the time nor a suite, and an
@@ -493,6 +496,8 @@ def _light_fingerprint(node: dict[str, Any]) -> str:
             str(suites.get("totalCount", 0)),
             *stamps,
             str(node.get("reviewDecision") or ""),
+            str(node.get("mergeable") or ""),
+            str(node.get("mergeStateStatus") or ""),
             f"{resolved}/{threads.get('totalCount', 0)}",
             str(status.get("state") or ""),
             *ctx_stamps,
@@ -771,9 +776,15 @@ class GitHubReader:
             fp = _light_fingerprint(node)
             fingerprints[number] = fp
             cached = cache.get(number)
+            light_mergeable = node.get("mergeable")
             if (
                 cached is None
                 or cached[0] != fp
+                or cached[2].mergeable == Mergeable.UNKNOWN
+                or (
+                    light_mergeable is not None
+                    and light_mergeable != cached[2].mergeable.value
+                )
                 or now - cached[1] >= self._cache_seconds
             ):
                 stale.append(number)

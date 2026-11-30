@@ -117,6 +117,11 @@ export interface ServiceView {
     head_sha?: string;
     mergeable?: string;
     conflicting?: boolean;
+    ci_status?: "passed" | "failed" | "pending" | "unknown";
+    ci_failed?: string[];
+    ci_running?: string[];
+    ready_to_merge?: boolean;
+    merge_blocker?: string | null;
     self_improvement: boolean;
   }[];
   history?: { kind: string; status: string; summary: string; error: string | null; at: string | null }[];
@@ -1248,6 +1253,8 @@ export interface SettingsView {
     agent_slots_in_use: { people: number; service: number };
     /** How a deploy of the service's code checks the commit first. */
     deploy_checks?: "ci" | "local" | "none";
+    /** PyPI simple index URL for Python dependencies, or null for the host default. */
+    pypi_mirror?: string | null;
     from_settings: string[];
   };
   host: {

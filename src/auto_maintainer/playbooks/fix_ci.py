@@ -97,7 +97,7 @@ FIX_CI = """You are fixing the failing CI of a pull request for {who}, inside an
 - Write any text in {public_language}: plain and specific.
 - End with a short message: the cause of each failed job, what you changed for it, what you ran to check it and what came out, which causes lie outside the PR, and what you could not fix and why."""
 
-ON_MACHINE = """- Test your fix on test machine {lab}, never here: `lab --sync` copies this checkout, as you changed it, to the machine, and `lab -- 'COMMAND'` (one quoted string) runs a command there in a fresh shell in that copy, after the machine's own setup; `lab --timeout MINUTES -- 'COMMAND'` gives a long step more time, and `lab --info` says how long the session has left. Run the failing jobs' steps the way their workflow does (install what they install, then the failing tests or commands), and sync again after each change.
+ON_MACHINE = """- Test your fix on test machine {lab}, never here: `lab --sync` copies this checkout, as you changed it, to the machine, and `lab -- 'COMMAND'` (one quoted string) runs a command there in a fresh shell in that copy, after the machine's own setup; `lab --timeout MINUTES -- 'COMMAND'` gives a long step more time, `lab --info` says how long the session has left, and `lab --reset` cancels stuck commands, stops leftover session processes, and reconnects without losing your files or `$AM_LAB_KEEP`. Run the failing jobs' steps the way their workflow does (install what they install, then the failing tests or commands), and sync again after each change.
 - Keep environments, downloaded checkpoints and datasets, and caches in `$AM_LAB_KEEP`, this PR's folder on the machine: later sessions of the PR get it too, while the copy of the code is fresh each session and removed with it. Look there first; an earlier session may have left what you need.
 - Run each `lab` command in the foreground and wait until it exits, even when it takes many minutes: give your tool for running commands enough time, and if the tool moves it to the background anyway, wait on that task with the tool until it ends. Never end your turn while a command still runs or to continue later: the end of your turn ends the session and stops everything it started.
 - When a step fails because of the machine (a missing package, a mirror, a path), fix it inside the copy and say what you changed; never use sudo or touch anything outside the session's folder and `$AM_LAB_KEEP`: the machine refuses commands that would."""
@@ -105,6 +105,8 @@ ON_MACHINE = """- Test your fix on test machine {lab}, never here: `lab --sync` 
 NO_MACHINE = """- Never run the repository's tests, builds, scripts, or the PR's code here: the repository's code runs only on its test machines, and none was chosen. Check what you changed by reading it and with the repository's static linters when it has them, and say which jobs and tests a run should cover."""
 
 SCHEDULED_FIX = """- This fix is for the merge schedule, which pushes it onto the PR's branch as {who} without showing it to anyone first, so the rules above narrow: fix only what the static checks below report (linters, formatters, type checkers), with the smallest edit to the lines they name, keeping what the code does. Change no other line and no other file, never ask anything, and never run the repository's code or tests. A fix that changes another file, or more than {max_lines} lines, is not pushed."""
+
+SCHEDULED_FIX_ALL = """- This fix is for the merge schedule, which pushes it onto the PR's branch as {who} without showing it to anyone first. Fix every failed job below with the smallest sound change that makes CI pass and keeps the PR author's approach. Never ask anything: nobody waits on this."""
 
 SESSION_GRACE_SECONDS = 600
 """How much longer than its session the agent's run may take, to finish its account."""
@@ -194,6 +196,7 @@ class FixCiPlaybook(Playbook):
             return PlaybookResult(result={"skipped": "the PR is not open"})
         scheduled = bool(request.payload.get("schedule"))
         plan = profile.merge.schedule.fix
+        resolve_all = profile.merge.schedule.resolve_all
         armed = 0
         if scheduled:
             arm = await ctx.store.get_arm(pr.repo, pr.number)
@@ -209,7 +212,7 @@ class FixCiPlaybook(Playbook):
                     result={"skipped": f"{by} does not schedule it at this head"}
                 )
             armed = int(arm.armed_at.timestamp())
-            if not plan.enabled:
+            if not plan.enabled and not resolve_all:
                 return await self._refused(
                     ctx, pr, "the repository does not let the schedule fix CI"
                 )
@@ -279,7 +282,11 @@ class FixCiPlaybook(Playbook):
                         test=ON_MACHINE.format(lab=lab) if token else NO_MACHINE,
                         public_language=profile.languages.public,
                     ),
-                    SCHEDULED_FIX.format(who=by, max_lines=plan.max_lines)
+                    (
+                        SCHEDULED_FIX_ALL.format(who=by)
+                        if resolve_all
+                        else SCHEDULED_FIX.format(who=by, max_lines=plan.max_lines)
+                    )
                     if scheduled
                     else "",
                     machine_note,
@@ -314,7 +321,7 @@ class FixCiPlaybook(Playbook):
             seconds = 2400
             if token and ctx.lab_sessions is not None and session_id:
                 seconds = (
-                    max(seconds, ctx.lab_sessions.seconds_left(session_id))
+                    max(seconds, ctx.lab_sessions.hard_seconds_left(session_id))
                     + SESSION_GRACE_SECONDS
                 )
             answer = await ctx.ask(
@@ -427,18 +434,27 @@ class FixCiPlaybook(Playbook):
             **({"tested_on": lab, "commit": pr.head_sha} if ran else {}),
         }
         if scheduled:
-            beyond = sorted(set(changes.files) - static_files(observations, names))
+            beyond = (
+                []
+                if resolve_all
+                else sorted(set(changes.files) - static_files(observations, names))
+            )
             size = changed_lines(changes.patch)
-            if not beyond and size <= plan.max_lines:
+            if resolve_all or (not beyond and size <= plan.max_lines):
                 lines += [
                     "",
                     f"Pushed by the merge schedule for {by}, who scheduled the PR.",
                 ]
+                fallback_title = (
+                    f"Fix failing CI on #{pr.number}"
+                    if resolve_all
+                    else f"Fix lint on #{pr.number}"
+                )
                 action = make_action(
                     ActionKind.PR_FIX,
                     pr.repo,
                     FixPrPayload(
-                        title=fix.title.strip()[:120] or f"Fix lint on #{pr.number}",
+                        title=fix.title.strip()[:120] or fallback_title,
                         body="\n".join(lines).strip(),
                         patch=changes.patch,
                         base_sha=pr.head_sha,
@@ -453,8 +469,13 @@ class FixCiPlaybook(Playbook):
                     head_sha=pr.head_sha,
                     # One per schedule of the PR and head.
                     discriminator=f"schedule:{armed}:fix:{pr.head_sha[:12]}",
-                    rationale=f"fixes what {', '.join(sorted(names))} reports, in "
-                    f"{size} lines; scheduled by {by}",
+                    rationale=(
+                        f"fixes {', '.join(sorted(names))} in {size} lines; "
+                        f"scheduled by {by}"
+                        if resolve_all
+                        else f"fixes what {', '.join(sorted(names))} reports, in "
+                        f"{size} lines; scheduled by {by}"
+                    ),
                     draft_for=by,
                     provenance=Provenance(requested_by=by, scheduled_by=by),
                 )

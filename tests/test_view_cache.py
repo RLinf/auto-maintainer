@@ -49,11 +49,13 @@ async def test_many_views_at_once_read_the_forge_once(tmp_path: Path) -> None:
         assert reads == ["repo", "file:.github/CODEOWNERS"]
         h.clock.advance(minutes=6)
         await h.service.view_repo("acme/widget")
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*h.service._view_reads.values())
+        await asyncio.sleep(0)
         assert reads.count("repo") == 2, "read again once it is old"
         h.clock.advance(minutes=11)
         await h.service.view_repo("acme/widget")
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*h.service._view_reads.values())
+        await asyncio.sleep(0)
         assert reads.count("repo") == 3, "shown at once while it is read again"
         h.clock.advance(minutes=31)
         await h.service.view_repo("acme/widget")
@@ -83,7 +85,8 @@ async def test_a_page_does_not_wait_for_what_it_showed_a_moment_ago(
         assert shown is first, "shown at once while it is read again"
         h.service.forget_views("repo")
         release.set()
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*h.service._view_reads.values())
+        await asyncio.sleep(0)
         assert ("repo", "acme/widget") not in h.service._views, (
             "a read that began before the drop keeps nothing"
         )
@@ -312,6 +315,7 @@ async def test_an_agents_sign_in_shows_at_once_while_its_cli_is_asked_again(
     h = await build_demo(tmp_path)
     try:
         answers = iter([True, False, True])
+        started = asyncio.Event()
         release = asyncio.Event()
         asked: list[Any] = []
 
@@ -321,6 +325,7 @@ async def test_an_agents_sign_in_shows_at_once_while_its_cli_is_asked_again(
             async def signed_in(self, home: Any) -> bool:
                 asked.append(home)
                 if len(asked) == 2:
+                    started.set()
                     await release.wait()
                 return next(answers)
 
@@ -330,13 +335,14 @@ async def test_an_agents_sign_in_shows_at_once_while_its_cli_is_asked_again(
         assert await h.service.signed_in("codex") is True, "never asked: waited for"
         h.clock.advance(minutes=2)
         shown = await asyncio.wait_for(h.service.signed_in("codex"), 1)
-        await asyncio.sleep(0.01)
+        await asyncio.wait_for(started.wait(), 1)
         assert shown is True and len(asked) == 2, "the kept answer, at once"
         assert await h.service.signed_in("codex") is True and len(asked) == 2, (
             "one CLI at a time"
         )
         release.set()
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*h.service._signed_in_reads.values())
+        await asyncio.sleep(0)
         assert await h.service.signed_in("codex") is False, "the new answer next"
         h.clock.advance(minutes=31)
         assert await h.service.signed_in("codex") is True, "too old to show"

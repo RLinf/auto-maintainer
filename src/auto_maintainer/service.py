@@ -293,6 +293,8 @@ class ServiceSettings:
     ``ConfigGate.check_service``."""
     confirm_deploy_after: float = 60.0
     """Seconds of running before a fresh deploy counts as healthy (no rollback)."""
+    settle_seconds: tuple[float, ...] = SETTLE_SECONDS
+    """Seconds after an action that wrote to a PR at which the service reads it again."""
     sandbox_repo: str | None = None
     """In dev mode, the only repository the service serves and may act on."""
     standby: bool = False
@@ -300,6 +302,9 @@ class ServiceSettings:
     recorded, not made (``local.yaml``)."""
     lab_socket: Path | None = None
     """Where reproductions' agents reach their sessions on test machines."""
+    pypi_mirror: str | None = None
+    """PyPI simple index URL for Python dependencies; host env default, overridden by
+    ``system.pypi_mirror`` in ``config/service.yaml``."""
 
 
 class Service:
@@ -334,7 +339,8 @@ class Service:
         not be read) and when that was read (``latest_versions``)."""
         """The latest install of each agent CLI asked for since the service started."""
         self._install_tasks: set[asyncio.Task[None]] = set()
-        self.settle_seconds: tuple[float, ...] = SETTLE_SECONDS
+        self._background_tasks: set[asyncio.Task[None]] = set()
+        self.settle_seconds: tuple[float, ...] = settings.settle_seconds
         """When to read a PR again after an action wrote to it (an approval, a
         label, a rerun): the forge shows the effect a little after the call returns,
         so the read at once can miss it."""
@@ -378,6 +384,7 @@ class Service:
             "write_caps": settings.write_caps,
             "default_agent": settings.default_agent,
             "agent_slots": settings.pools.get("agent", 3),
+            "pypi_mirror": settings.pypi_mirror,
         }
         self.service_config = ServiceConfig()
         """The settings in force, from ``config/service.yaml``."""
@@ -493,6 +500,7 @@ class Service:
             machines=self.machines,
             lab_socket=settings.lab_socket,
             can_post_as=self.can_post_as,
+            pypi_mirror=settings.pypi_mirror,
         )
         self.engine = Engine(
             adapters.store,
@@ -765,6 +773,7 @@ class Service:
                 *self._polls.values(),
                 *self._checks.values(),
                 *self._install_tasks,
+                *self._background_tasks,
             ]
             if t is not None
         ]
@@ -1236,14 +1245,27 @@ class Service:
         )
         self.settings.write_caps = caps
         self.pipeline.write_caps = caps
+        mirror = system.pypi_mirror or self.host_values["pypi_mirror"]
+        self.settings.pypi_mirror = mirror
+        self.info.pypi_mirror = mirror
+        agent_box = getattr(self.a.agent_sandbox, "sandbox", None)
+        if agent_box is not None and hasattr(agent_box, "pypi_mirror"):
+            agent_box.pypi_mirror = mirror
+        set_mirror = getattr(self.a.sandbox, "set_pypi_mirror", None)
+        if callable(set_mirror):
+            set_mirror(mirror)
+        elif hasattr(self.a.sandbox, "pypi_mirror"):
+            self.a.sandbox.pypi_mirror = mirror
+        if self.a.updater is not None and hasattr(self.a.updater, "pypi_mirror"):
+            self.a.updater.pypi_mirror = mirror
         await self.refresh_machines(config.labs)
         if self.a.reconfigure is not None:
             await self.a.reconfigure(
                 effective_agents(config, legacy), await self.provider_bindings(config)
             )
         sweep = asyncio.create_task(self.check_sign_ins(), name="check-sign-ins")
-        self._install_tasks.add(sweep)
-        sweep.add_done_callback(self._install_tasks.discard)
+        self._background_tasks.add(sweep)
+        sweep.add_done_callback(self._background_tasks.discard)
 
     async def refresh_machines(
         self, shared: dict[str, LabMachine] | None = None
@@ -1392,8 +1414,8 @@ class Service:
             self.tell_dashboards(EventKind.SERVICE_CHANGED)
 
         task = asyncio.create_task(granted(), name="scope-grant")
-        self._install_tasks.add(task)
-        task.add_done_callback(self._install_tasks.discard)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
         return self._scope_record
 
     async def _wake_blocked(self, repo: str | None) -> None:
@@ -1448,8 +1470,8 @@ class Service:
                     self._refresh_after(event.repo, event.number),
                     name=f"settle-{event.repo}#{event.number}",
                 )
-                self._install_tasks.add(task)
-                task.add_done_callback(self._install_tasks.discard)
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
             return
         if event.kind != EventKind.MEMORY_CHANGED:
             return
@@ -1568,6 +1590,9 @@ class Service:
             log.warning("installing %s failed: %s", state.name, exc)
         else:
             state.state, state.version = "done", done.version
+            invalidate = getattr(self.a.agents, "invalidate_probe", None)
+            if callable(invalidate):
+                invalidate(state.name)
         state.finished_at = self.clock.now()
         await self.store.add_audit(
             AuditEntry(
@@ -1629,8 +1654,8 @@ class Service:
             st = process.state
             if (st.agent, st.account) == (name, account) and st.state == "waiting":
                 task = asyncio.create_task(process.cancel())
-                self._install_tasks.add(task)
-                task.add_done_callback(self._install_tasks.discard)
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
                 del self.logins[key]
         state = AgentLogin(
             agent=name, account=account, by=by, started_at=self.clock.now()
@@ -1646,8 +1671,8 @@ class Service:
         task = asyncio.create_task(
             self._after_login(process, name, account), name=f"after-{state.id}"
         )
-        self._install_tasks.add(task)
-        task.add_done_callback(self._install_tasks.discard)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
         return state
 
     async def _after_login(self, process: Any, name: str, account: str | None) -> None:

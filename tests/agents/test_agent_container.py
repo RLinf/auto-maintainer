@@ -433,3 +433,151 @@ async def test_the_host_runs_an_agents_cli_only_in_a_container_too(
     assert (person / ".claude").is_dir() and (person / ".claude.json").read_text()
     assert len(box.stopped) == 3, "each container goes when it is done"
     assert not list((tmp_path / "runs").glob("run_cli_*")), "and its folder"
+
+
+async def test_only_self_improve_containers_share_uv_cache_and_mirror_env(
+    tmp_path: Path, talking_cli
+) -> None:
+    work, run_dir, cache = tmp_path / "work", tmp_path / "run", tmp_path / "uv-cache"
+    work.mkdir()
+    run_dir.mkdir()
+    binary = tmp_path / "agy"
+    binary.write_text("")
+    mirror = "https://mirror.example/simple"
+    box = ContainerSandbox(
+        "agent:1",
+        home=tmp_path / "home",
+        uv_cache=cache,
+        pypi_mirror=mirror,
+    )
+    plain = box.prepare(
+        "run_review",
+        work,
+        run_dir,
+        str(binary),
+        [str(binary)],
+        {"UV_INDEX_URL": "https://old.example/simple"},
+    )
+    assert str(cache) not in _mounts(plain.argv), "untrusted runs never share uv-cache"
+    assert "UV_CACHE_DIR" not in plain.env
+    assert plain.env["UV_DEFAULT_INDEX"] == mirror
+    assert plain.env["PIP_INDEX_URL"] == mirror
+    assert "UV_INDEX_URL" not in plain.env
+
+    improve = box.prepare(
+        "run_improve",
+        work,
+        run_dir,
+        str(binary),
+        [str(binary)],
+        {},
+        use_uv_cache=True,
+    )
+    assert _mounts(improve.argv)[str(cache)] == (str(cache), False)
+    assert improve.env["UV_CACHE_DIR"] == str(cache)
+    assert improve.env["UV_DEFAULT_INDEX"] == mirror
+
+    # ExecRuntime asks for uv-cache only for TaskKind.SELF_IMPROVE.
+    cli = talking_cli(
+        [
+            {
+                "wait": '"initialize"',
+                "emit": [{"jsonrpc": "2.0", "id": 1, "result": {}}],
+            },
+            {
+                "wait": '"session/new"',
+                "emit": [{"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s1"}}],
+            },
+            {
+                "wait": '"session/prompt"',
+                "emit": [
+                    {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}}
+                ],
+            },
+        ]
+    )
+    fake_box = FakeBox()
+    runtime = AntigravityRuntime(binary=str(cli.path), runs_dir=tmp_path / "runs")
+    runtime.container_sandbox = fake_box
+    for kind in (TaskKind.REVIEW, TaskKind.SELF_IMPROVE):
+        [
+            e
+            async for e in runtime.run(
+                AgentTask(kind=kind, prompt="x", workdir=work, permissions="bypass")
+            )
+        ]
+    assert [p["use_uv_cache"] for p in fake_box.prepared] == [False, True]
+
+
+async def test_contained_and_local_sandbox_forward_proxy_and_pypi_mirror(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sys
+
+    from auto_maintainer.agents.container import ContainedSandbox
+    from auto_maintainer.workspace.git import LocalSandbox
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("UV_INDEX_URL", "https://host-old.example/simple")
+    monkeypatch.setenv("PIP_INDEX_URL", "https://host-old.example/simple")
+    monkeypatch.setenv("UV_PYTHON_INSTALL_DIR", str(tmp_path / "pythons"))
+
+    class Box:
+        pypi_mirror: str | None = None
+
+        def __init__(self) -> None:
+            self.prepared: list[dict[str, Any]] = []
+
+        def prepare(self, name, workdir, run_dir, binary, argv, env, **kw):  # noqa: ANN001, ANN003
+            self.prepared.append({"env": dict(env), "rw": kw.get("rw")})
+            return Prepared(argv=["sh", "-c", "true"], env={}, name=f"am-{name}")
+
+        async def stop(self, name: str) -> None:
+            return None
+
+    class Starter:
+        ready = enabled = True
+        sandbox = Box()
+
+    host = LocalSandbox()
+    sandbox = ContainedSandbox(Starter(), host, tmp_path / "sandbox")  # type: ignore[arg-type]
+    await sandbox.run(["uv", "run", "pytest"], cwd=tmp_path, untrusted=True)
+    first = Starter.sandbox.prepared[-1]["env"]
+    assert first["HTTPS_PROXY"] == "http://proxy.example:8080"
+    assert first["NO_PROXY"] == "127.0.0.1"
+    assert first["UV_INDEX_URL"] == "https://host-old.example/simple"
+    assert first["PIP_INDEX_URL"] == "https://host-old.example/simple"
+
+    mirror = "https://mirror.example/simple"
+    sandbox.set_pypi_mirror(mirror)
+    await sandbox.run(["uv", "run", "pytest"], cwd=tmp_path, untrusted=True)
+    second = Starter.sandbox.prepared[-1]["env"]
+    assert second["UV_DEFAULT_INDEX"] == mirror
+    assert second["PIP_INDEX_URL"] == mirror
+    assert "UV_INDEX_URL" not in second
+    assert host.pypi_mirror == mirror
+
+    # Host fallback (LocalSandbox) gets proxy, mirror, cache, and python install dir.
+    Starter.ready = False
+    probe = await sandbox.run(
+        [
+            sys.executable,
+            "-c",
+            "import json, os; print(json.dumps({k: os.environ.get(k) for k in "
+            "('HTTPS_PROXY', 'UV_DEFAULT_INDEX', 'UV_INDEX_URL', 'PIP_INDEX_URL', 'UV_PYTHON_INSTALL_DIR')}))",
+        ],
+        cwd=tmp_path,
+        untrusted=True,
+    )
+    assert probe.exit_code == 0, probe.stderr
+    import json
+
+    seen = json.loads(probe.stdout)
+    assert seen == {
+        "HTTPS_PROXY": "http://proxy.example:8080",
+        "UV_DEFAULT_INDEX": mirror,
+        "UV_INDEX_URL": None,
+        "PIP_INDEX_URL": mirror,
+        "UV_PYTHON_INSTALL_DIR": str(tmp_path / "pythons"),
+    }

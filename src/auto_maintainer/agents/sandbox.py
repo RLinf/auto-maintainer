@@ -27,6 +27,7 @@ import re
 from collections.abc import Iterable, Mapping
 
 from ..domain.agents import AgentTask
+from ..domain.settings import PYPI_ENV_NAMES
 
 BASE_ALLOWLIST: tuple[str, ...] = (
     "PATH",
@@ -55,6 +56,7 @@ BASE_ALLOWLIST: tuple[str, ...] = (
     "XDG_DATA_HOME",
     "XDG_CACHE_HOME",
     "XDG_STATE_HOME",
+    *PYPI_ENV_NAMES,
 )
 """Names (``fnmatch`` patterns) every agent process may inherit."""
 

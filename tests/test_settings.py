@@ -491,14 +491,14 @@ async def test_the_agent_drafts_a_change_the_maintainer_applies(demo) -> None:
 # -- providers in each CLI ------------------------------------------------------------------
 
 
-def _binding(protocol: str, *specs: ModelSpec) -> ProviderBinding:
+def _binding(protocol: str, *specs: ModelSpec, api_key: str = KEY) -> ProviderBinding:
     return ProviderBinding(
         id="gw",
         name="Gateway",
         protocol=protocol,
         base_url="https://gw.example/v1",
         models=tuple(m.id for m in specs) or ("m-large",),
-        api_key=KEY,
+        api_key=api_key,
         specs=specs,
     )
 
@@ -659,9 +659,31 @@ def test_opencode_gets_an_inline_provider_that_reads_the_key_from_env(
     assert params["value"] == "am-gw/m-large"
 
 
-def test_a_provider_key_is_scrubbed_from_transcripts(tmp_path: Path) -> None:
-    build_runtime("codex", RuntimeConfig(adapter="codex"), tmp_path, _binding("openai"))
-    assert KEY not in scrub(f"the key is {KEY}.")
+def test_a_provider_key_is_scrubbed_from_transcripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from auto_maintainer.agents import sandbox
+
+    monkeypatch.setattr(sandbox, "_KNOWN_SECRETS", set(sandbox._KNOWN_SECRETS))
+    bound_key = "dsk-bound-provider-key-0123456789"
+    assert bound_key in scrub(f"the key is {bound_key}.")
+    build_runtime(
+        "codex",
+        RuntimeConfig(adapter="codex"),
+        tmp_path,
+        _binding("openai-responses", api_key=bound_key),
+    )
+    assert bound_key not in scrub(f"the key is {bound_key}.")
+
+    incompatible_key = "dsk-incompatible-provider-key-9876543210"
+    assert incompatible_key in scrub(f"the key is {incompatible_key}.")
+    build_runtime(
+        "codex",
+        RuntimeConfig(adapter="codex"),
+        tmp_path,
+        _binding("openai", api_key=incompatible_key),
+    )
+    assert incompatible_key not in scrub(f"the key is {incompatible_key}.")
 
 
 async def test_the_settings_say_which_agents_are_confined(demo) -> None:
@@ -786,6 +808,81 @@ async def test_only_maintainers_of_the_service_install_agents(demo) -> None:
     audit = await h.store.list_audit(limit=5)
     assert any("installed codex 9.9.9" in a.summary for a in audit)
     assert "service.changed" in told, "open Settings pages show it installed"
+
+
+async def test_installing_an_agent_invalidates_its_cached_health_probe(demo) -> None:
+    """After an agent CLI finishes installing or updating, GET /api/agents immediately
+    probes the new binary and shows the updated version instead of serving the cached
+    probe for PROBE_SECONDS."""
+    from auto_maintainer.agents.router import AgentRouter
+    from auto_maintainer.domain.agents import InstalledAgent, RuntimeHealth
+
+    class _Probed:
+        def __init__(self, name: str, version: str) -> None:
+            self.name, self.version, self.probes = name, version, 0
+
+        async def probe(self) -> RuntimeHealth:
+            self.probes += 1
+            return RuntimeHealth(name=self.name, available=True, version=self.version)
+
+    codex = _Probed("codex", "1.0.0")
+    other = _Probed("claude-code", "2.0.0")
+
+    class _Upgrader:
+        fail = False
+
+        def sources(self) -> dict[str, str]:
+            return {"codex": "npm @openai/codex"}
+
+        async def install(self, name, on_line=None):
+            if self.fail:
+                raise RuntimeError("network error")
+            codex.version = "9.9.9"
+            return InstalledAgent(
+                name=name, version="9.9.9", path="/x", source="npm @openai/codex"
+            )
+
+        async def latest(self, name):
+            return "9.9.9"
+
+    h, app = demo
+    h.service.a.agents = AgentRouter({"codex": codex, "claude-code": other})  # type: ignore[dict-item]
+    upgrader = _Upgrader()
+    h.service.a.installer = upgrader
+
+    async with _client(app, "maria") as maria:
+        before = {
+            row["name"]: row["version"]
+            for row in (await maria.get("/api/agents")).json()["health"]
+        }
+        assert before == {"codex": "1.0.0", "claude-code": "2.0.0"}
+        assert (codex.probes, other.probes) == (1, 1)
+
+        # A failed install leaves the existing binary and its cached probe in place.
+        upgrader.fail = True
+        assert (
+            await maria.post("/api/settings/agents/codex/install")
+        ).status_code == 200
+        await asyncio.gather(*h.service._install_tasks)
+        after_fail = {
+            row["name"]: row["version"]
+            for row in (await maria.get("/api/agents")).json()["health"]
+        }
+        assert after_fail == {"codex": "1.0.0", "claude-code": "2.0.0"}
+        assert (codex.probes, other.probes) == (1, 1)
+
+        # A completed update invalidates only that agent's cached probe.
+        upgrader.fail = False
+        assert (
+            await maria.post("/api/settings/agents/codex/install")
+        ).status_code == 200
+        await asyncio.gather(*h.service._install_tasks)
+        after_ok = {
+            row["name"]: row["version"]
+            for row in (await maria.get("/api/agents")).json()["health"]
+        }
+        assert after_ok == {"codex": "9.9.9", "claude-code": "2.0.0"}
+        assert (codex.probes, other.probes) == (2, 1)
 
 
 class _Box:
@@ -1237,3 +1334,42 @@ async def test_settings_and_personal_agents_expose_choices_and_save_model_and_ef
             "effort": "medium",
             "options": {},
         }
+
+
+async def test_pypi_mirror_setting_validates_and_applies_live(demo) -> None:
+    h, app = demo
+
+    class _Box:
+        pypi_mirror: str | None = None
+
+    class _Starter:
+        sandbox = _Box()
+
+    h.service.a.agent_sandbox = _Starter()
+    h.service.a.sandbox.pypi_mirror = None  # type: ignore[attr-defined]
+    h.service.a.updater.pypi_mirror = None  # type: ignore[union-attr]
+    mirror = "https://pypi.tuna.tsinghua.edu.cn/simple"
+
+    async with _client(app, "maria") as maria:
+        bad = await maria.put(
+            "/api/settings/pypi-mirror", json={"url": "https://user:pass@mirror/simple"}
+        )
+        assert bad.status_code == 422, bad.text
+        not_url = await maria.put(
+            "/api/settings/pypi-mirror", json={"url": "not-a-url"}
+        )
+        assert not_url.status_code == 422, not_url.text
+        ok = await maria.put("/api/settings/pypi-mirror", json={"url": f" {mirror} "})
+        assert ok.status_code == 200 and ok.json()["approved"] is True
+        view = (await maria.get("/api/settings")).json()
+        assert view["system"]["pypi_mirror"] == mirror
+        assert "pypi_mirror" in view["system"]["from_settings"]
+        assert h.service.settings.pypi_mirror == mirror
+        assert h.service.a.agent_sandbox.sandbox.pypi_mirror == mirror
+        assert h.service.a.sandbox.pypi_mirror == mirror  # type: ignore[attr-defined]
+        assert h.service.a.updater.pypi_mirror == mirror  # type: ignore[union-attr]
+
+        cleared = await maria.put("/api/settings/pypi-mirror", json={"url": ""})
+        assert cleared.status_code == 200 and cleared.json()["approved"] is True
+        assert h.service.settings.pypi_mirror is None
+        assert h.service.a.updater.pypi_mirror is None  # type: ignore[union-attr]

@@ -281,13 +281,56 @@ async def test_breaking_failures_open_immediately(kind: str) -> None:
 
 async def test_a_timeout_pauses_only_its_kind_of_task() -> None:
     a = ScriptedAgentRuntime("a", [_fail("timeout")], default={"ok": True})
-    router, _ = _router(a)
+    b = ScriptedAgentRuntime("b", default={"ok": True})
+    router, _ = _router(a, b)
     long = _task(kind=TaskKind.REPRODUCE)
-    await router.run(long, Route(primary="a"), Verdict)
+    first = await router.run(long, Route(primary="a", fallback=["b"]), Verdict)
+    assert first.ok and first.runtime == "b"
     again = await router.run(long, Route(primary="a"), Verdict)
     assert not again.ok and "circuit open (timeout)" in (again.error or "")
     review = await router.run(_task(), Route(primary="a"), Verdict)
     assert review.ok, "a reproduction that ran out of time leaves reviews running"
+
+
+async def test_timeout_without_usable_fallback_does_not_open_breaker() -> None:
+    """When the primary runtime times out and no fallback is usable, do not open a
+    timeout breaker that would lock out the sole usable runtime."""
+    a = ScriptedAgentRuntime("a", [_fail("timeout")], default={"ok": True})
+    b = ScriptedAgentRuntime("b", default={"ok": True})
+    c = ScriptedAgentRuntime("c", default={"ok": True})
+    router, records = _router(a, b, c, disabled=["c"])
+
+    async def check(name: str) -> bool | None:
+        return name == "a"
+
+    router.signed_in_check = check
+    route = Route(primary="a", fallback=["b", "c"])
+    long = _task(kind=TaskKind.REPRODUCE)
+    first = await router.run(long, route, Verdict)
+    assert not first.ok and first.error_kind == "timeout"
+    assert [r.runtime for r in records] == ["a"] and not b.tasks and not c.tasks
+    assert ("a", "reproduce") not in router.output_breakers
+    second = await router.run(long, route, Verdict)
+    assert second.ok and second.runtime == "a"
+
+
+async def test_timeout_with_lab_session_skips_in_place_fallback() -> None:
+    """A timed-out task holding a test-machine session opens the primary's per-kind
+    breaker when another runtime is usable, but does not run a fallback on the
+    expired session."""
+    a = ScriptedAgentRuntime("a", [_fail("timeout")], default={"ok": True})
+    b = ScriptedAgentRuntime("b", default={"ok": True})
+    router, records = _router(a, b)
+    route = Route(primary="a", fallback=["b"])
+    timed = await router.run(
+        _task(kind=TaskKind.REPRODUCE, lab_session="tok-1"), route, Verdict
+    )
+    assert not timed.ok and timed.error_kind == "timeout"
+    assert [r.runtime for r in records] == ["a"] and not b.tasks
+    next_run = await router.run(
+        _task(kind=TaskKind.REPRODUCE, lab_session="tok-2"), route, Verdict
+    )
+    assert next_run.ok and next_run.runtime == "b"
 
 
 async def test_a_turn_that_ends_early_is_asked_to_finish_the_work() -> None:
@@ -593,6 +636,70 @@ async def test_a_runtime_that_answered_is_not_probed_on_every_page() -> None:
     router.runtimes["codex"] = again
     await router.health()
     assert again.probes == 1, "new settings, a new runtime: probed at once"
+
+
+async def test_invalidate_probe_drops_the_cached_probe_and_ignores_in_flight_stale_ones() -> (
+    None
+):
+    """``invalidate_probe`` forces the next ``health()`` to re-probe that runtime
+    without disturbing others, and a probe already running when invalidated does not
+    re-cache the old result."""
+    import asyncio
+
+    from auto_maintainer.domain.agents import RuntimeHealth
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Probed:
+        def __init__(self, name: str, version: str) -> None:
+            self.name, self.version, self.probes = name, version, 0
+            self.wait = False
+
+        async def probe(self) -> RuntimeHealth:
+            self.probes += 1
+            seen = self.version
+            if self.wait:
+                started.set()
+                await release.wait()
+            return RuntimeHealth(name=self.name, available=True, version=seen)
+
+    agy = Probed("antigravity", "1.0.0")
+    codex = Probed("codex", "2.0.0")
+    router = AgentRouter({"antigravity": agy, "codex": codex})  # type: ignore[dict-item]
+
+    first = {h.name: h.version for h in await router.health()}
+    assert first == {"antigravity": "1.0.0", "codex": "2.0.0"}
+    assert (agy.probes, codex.probes) == (1, 1)
+
+    agy.version = "1.1.0"
+    router.invalidate_probe("antigravity")
+    after_one = {h.name: h.version for h in await router.health()}
+    assert after_one == {"antigravity": "1.1.0", "codex": "2.0.0"}
+    assert (agy.probes, codex.probes) == (2, 1), (
+        "only the invalidated runtime re-probed"
+    )
+
+    router.invalidate_probe()
+    await router.health()
+    assert (agy.probes, codex.probes) == (3, 2), (
+        "invalidate_probe() drops every runtime"
+    )
+
+    # An in-flight probe started before invalidation must not cache the old version.
+    agy.wait = True
+    in_flight = asyncio.create_task(router.health(fresh=True))
+    await started.wait()
+    agy.version = "1.2.0"
+    agy.wait = False
+    router.invalidate_probe("antigravity")
+    release.set()
+    stale = {h.name: h.version for h in await in_flight}
+    assert stale["antigravity"] == "1.1.0"
+
+    fresh = {h.name: h.version for h in await router.health()}
+    assert fresh["antigravity"] == "1.2.0"
+    assert agy.probes == 5
 
 
 async def test_a_persons_default_picks_the_agent_and_its_account() -> None:

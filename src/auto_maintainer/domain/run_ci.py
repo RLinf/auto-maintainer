@@ -35,7 +35,16 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from .profile import CiStart
-from .snapshot import CheckConclusion, CheckRun, CheckStatus, PrSnapshot
+from .snapshot import (
+    FAILED_CONCLUSIONS,
+    CheckConclusion,
+    CheckRun,
+    CheckStatus,
+    CiVerdict,
+    Mergeable,
+    PrSnapshot,
+    ci_verdict,
+)
 
 FAILED = {
     CheckConclusion.FAILURE,
@@ -267,3 +276,83 @@ def plan_run_ci(
     if view.state == "passed":
         return RunCiPlan(state="passed")
     return RunCiPlan(state="none")
+
+
+class ServicePrCi(BaseModel):
+    """CI verdict on a self-improvement PR's head commit, from its newest runs."""
+
+    status: CiVerdict
+    """``passed`` when every check succeeded (or was neutral/skipped) and at least
+    one succeeded; ``failed`` when any failed; ``pending`` while any still runs;
+    ``unknown`` when no checks reported or a newest check was cancelled/stale."""
+    failed: list[str] = Field(default_factory=list)
+    running: list[str] = Field(default_factory=list)
+    passed: int = 0
+    total: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "passed"
+
+
+def service_pr_ci(pr: PrSnapshot) -> ServicePrCi:
+    """Evaluate ``pr``'s newest head-commit checks for merging a self-improvement PR."""
+    checks = latest_checks(pr.checks)
+    verdict = ci_verdict(checks)
+    failed = [c.name for c in checks if c.conclusion in FAILED_CONCLUSIONS]
+    running = [
+        c.name
+        for c in checks
+        if c.status != CheckStatus.COMPLETED and c.conclusion not in FAILED_CONCLUSIONS
+    ]
+    passed = sum(
+        1
+        for c in checks
+        if c.status == CheckStatus.COMPLETED
+        and c.conclusion
+        in (CheckConclusion.SUCCESS, CheckConclusion.NEUTRAL, CheckConclusion.SKIPPED)
+    )
+    return ServicePrCi(
+        status=verdict,
+        failed=failed,
+        running=running,
+        passed=passed,
+        total=len(checks),
+    )
+
+
+def service_pr_merge_blocker(pr: PrSnapshot) -> str | None:
+    """Why ``pr`` on ``code_repo`` cannot be merged yet, or ``None`` when it can:
+    refuses merge conflicts and any head commit whose latest CI checks have not
+    passed."""
+    if pr.mergeable == Mergeable.CONFLICTING:
+        return (
+            f"{pr.repo}#{pr.number} conflicts with {pr.base_ref}; "
+            f"resolve conflicts with {pr.base_ref} first"
+        )
+    ci = service_pr_ci(pr)
+    if ci.ok:
+        return None
+    if ci.status == "failed":
+        names = ", ".join(ci.failed[:5])
+        detail = f" ({names})" if names else ""
+        return (
+            f"{pr.repo}#{pr.number} has failing CI checks{detail}; "
+            "wait for CI to pass first"
+        )
+    if ci.status == "pending":
+        names = ", ".join(ci.running[:5])
+        detail = f" ({names})" if names else ""
+        return (
+            f"{pr.repo}#{pr.number} still has CI checks running{detail}; "
+            "wait for CI to pass first"
+        )
+    if ci.total == 0:
+        return (
+            f"{pr.repo}#{pr.number} has no CI checks reported at {pr.head_sha[:7]} yet; "
+            "wait for CI to pass first"
+        )
+    return (
+        f"{pr.repo}#{pr.number} does not have passing CI checks yet; "
+        "wait for CI to pass first"
+    )

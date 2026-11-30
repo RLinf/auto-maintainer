@@ -30,6 +30,7 @@ import re
 import secrets
 import shlex
 import tarfile
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -65,8 +66,12 @@ GPU_POLL_SECONDS = 30
 """How often a session waiting for more GPUs (``grow_gpus``) looks again."""
 
 MAX_SESSION_SECONDS = 6 * 3600
-"""Hard wall-clock ceiling for an active session whose deadline slides while commands
-run (e.g. large checkpoint/dataset downloads followed by GPU training)."""
+"""Default hard wall-clock ceiling for an active session whose deadline slides while
+commands run (e.g. large checkpoint/dataset downloads followed by GPU training)."""
+
+MAX_HARD_SESSION_SECONDS = 12 * 3600
+"""Upper bound on a session's hard wall-clock ceiling when its task route configures
+a longer timeout (kept well below ``STRAY_HOURS``)."""
 
 SLIDE_SAVE_INTERVAL = 30.0
 """Minimum seconds between persisting sliding deadline updates while output streams."""
@@ -322,13 +327,14 @@ class LabSession:
     """Absolute ceiling beyond which sliding activity extensions stop."""
     active_commands: int = 0
     """Number of commands currently running in this session."""
-    active_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
-    """Tasks currently executing commands in this session, cancelled on close/stop."""
-    stopping_processes: bool = False
-    """True while ``stop_session_processes`` is stopping the whole session's tree."""
     progress: Callable[[LabProgress], Awaitable[None]] | None = None
     log: list[dict[str, Any]] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    running_tasks: set[asyncio.Task[Any]] = field(default_factory=set, repr=False)
+    """Tasks currently running or waiting on ``lock`` for this session."""
+    resetting: bool = False
+    """True while ``reset_session``, ``stop_session_processes``, or ``close_session``
+    cancels stale tasks."""
     closed: bool = False
     source: str | None = None
     """The checkout on the service host that the agent edits, when it changes the
@@ -604,6 +610,12 @@ class LabExecutor:
             await tell(phase=f"Idle GPUs on {payload.lab}: {', '.join(map(str, gpus))}")
 
         now = self.clock.now()
+        requested_hard = (
+            min(payload.hard_timeout_seconds, MAX_HARD_SESSION_SECONDS)
+            if payload.hard_timeout_seconds
+            else 0
+        )
+        hard_limit = max(limit, MAX_SESSION_SECONDS, requested_hard)
         session = LabSession(
             id=session_id,
             token=secrets.token_urlsafe(32),
@@ -619,7 +631,7 @@ class LabExecutor:
             forbid=forbidden(machine, binding),
             deadline=now + timedelta(seconds=limit),
             idle_limit=limit,
-            hard_deadline=now + timedelta(seconds=max(limit, MAX_SESSION_SECONDS)),
+            hard_deadline=now + timedelta(seconds=hard_limit),
             progress=progress,
             job=job,
         )
@@ -727,13 +739,16 @@ class LabExecutor:
         session = self._by_token(token)
         if session is None:
             return None
-        left = (session.deadline - self.clock.now()).total_seconds()
+        now = self.clock.now()
+        left = (session.deadline - now).total_seconds()
+        hard_left = ((session.hard_deadline or session.deadline) - now).total_seconds()
         return {
             "lab": session.lab,
             "sides": session.sides,
             "gpu": session.gpu,
             "gpus": session.gpus,
             "seconds_left": max(0, int(left)),
+            "hard_seconds_left": max(0, int(hard_left)),
             "run_dir": session.run_dir,
             "keep_dir": session.env.get(KEEP_VAR),
         }
@@ -807,36 +822,65 @@ class LabExecutor:
 
         cmd_id = new_id("cmd")
         cmd_env = {**session.env, CMD_TAG: cmd_id}
-        current = asyncio.current_task()
-        if current is not None:
-            session.active_tasks.add(current)
+        task = asyncio.current_task()
+        if task is not None:
+            session.running_tasks.add(task)
         session.active_commands += 1
+        start_wait = time.monotonic()
+        locked = False
         try:
-            async with session.lock:
-                await session.tell(side, phase=f"$ {command[:300]}")
+            try:
+                await asyncio.wait_for(session.lock.acquire(), timeout=timeout)
+                locked = True
+            except TimeoutError:
+                return {
+                    "error": "another lab command is still running in this session; "
+                    "run `lab --reset` to reset the session",
+                    "timed_out": True,
+                }
+            remaining = max(
+                min(timeout, 1.0), timeout - (time.monotonic() - start_wait)
+            )
+            await session.tell(side, phase=f"$ {command[:300]}")
+            try:
                 result = await host.run(
                     "\n".join([*session.before, command]),
                     cwd=f"{session.run_dir}/{side}",
                     env=cmd_env,
-                    timeout=timeout,
+                    timeout=remaining,
                     on_output=output,
                 )
-        except asyncio.CancelledError:
-            if not session.closed and not session.stopping_processes:
-                with contextlib.suppress(BaseException):
-                    await asyncio.shield(
-                        self._stop_processes(session.lab, tag=f"{CMD_TAG}={cmd_id}")
-                    )
-            raise
+            except asyncio.CancelledError:
+                if not session.resetting and not session.closed:
+                    with contextlib.suppress(BaseException):
+                        await asyncio.shield(
+                            self._recover_after_hang(
+                                session,
+                                host,
+                                side=side,
+                                reason="disconnect",
+                                tag=f"{CMD_TAG}={cmd_id}",
+                            )
+                        )
+                raise
+            if result.timed_out and not session.closed:
+                # Killing the local ssh client on timeout leaves remote processes running;
+                # reset the host transport and stop this command's remote process tree
+                # before returning to the agent.
+                await self._recover_after_hang(
+                    session,
+                    host,
+                    side=side,
+                    reason="timeout",
+                    tag=f"{CMD_TAG}={cmd_id}",
+                )
         finally:
-            if current is not None:
-                session.active_tasks.discard(current)
+            if locked:
+                session.lock.release()
+            if task is not None:
+                session.running_tasks.discard(task)
             session.active_commands = max(0, session.active_commands - 1)
             session.slide(self.clock.now())
-        if result.timed_out and not session.closed:
-            # Killing the local ssh client on timeout leaves remote processes running;
-            # stop this command's remote process tree before returning to the agent.
-            await self._stop_processes(session.lab, tag=f"{CMD_TAG}={cmd_id}")
         outcome = {
             "exit_code": result.exit_code,
             "timed_out": result.timed_out,
@@ -924,8 +968,10 @@ class LabExecutor:
             return {"error": f"this session has no {side!r} side: {session.sides}"}
         if not session.source:
             return {"error": "this session has no checkout to copy; its code is fixed"}
-        left = (session.deadline - self.clock.now()).total_seconds()
-        if left <= 0:
+        now = self.clock.now()
+        hard_deadline = session.hard_deadline or session.deadline
+        hard_left = (hard_deadline - now).total_seconds()
+        if hard_left <= 0 or (session.active_commands == 0 and session.deadline <= now):
             return {"error": "the session's time is up"}
         host = self.hosts.get(session.lab)
         if host is None:
@@ -938,19 +984,62 @@ class LabExecutor:
             if gone
             else ""
         )
-        async with session.lock:
-            await session.tell(side, phase=f"Copying the agent's changes to {side}")
-            put = await host.run(
-                f"cd {shlex.quote(folder)} && {removal}base64 -d | tar -xzf -",
-                timeout=min(left, 900),
-                stdin=archive,
+        timeout = min(hard_left, 900)
+        task = asyncio.current_task()
+        if task is not None:
+            session.running_tasks.add(task)
+        session.active_commands += 1
+        start_wait = time.monotonic()
+        locked = False
+        try:
+            try:
+                await asyncio.wait_for(session.lock.acquire(), timeout=timeout)
+                locked = True
+            except TimeoutError:
+                return {
+                    "error": "another lab command is still running in this session; "
+                    "run `lab --reset` to reset the session",
+                    "timed_out": True,
+                }
+            remaining = max(
+                min(timeout, 1.0), timeout - (time.monotonic() - start_wait)
             )
+            await session.tell(side, phase=f"Copying the agent's changes to {side}")
+            try:
+                put = await host.run(
+                    f"cd {shlex.quote(folder)} && {removal}base64 -d | tar -xzf -",
+                    timeout=remaining,
+                    stdin=archive,
+                )
+            except asyncio.CancelledError:
+                if not session.resetting and not session.closed:
+                    await self._recover_after_hang(
+                        session, host, side=side, reason="disconnect"
+                    )
+                raise
+            if put.timed_out:
+                await self._recover_after_hang(
+                    session, host, side=side, reason="timeout"
+                )
+        finally:
+            if locked:
+                session.lock.release()
+            if task is not None:
+                session.running_tasks.discard(task)
+            session.active_commands = max(0, session.active_commands - 1)
+            session.slide(self.clock.now())
         outcome: dict[str, Any] = {
             "exit_code": put.exit_code,
             "files": len(files),
             "removed": len(gone),
         }
-        if put.exit_code != 0:
+        if put.timed_out:
+            outcome["timed_out"] = True
+            outcome["error"] = (
+                "copying the checkout timed out; session processes were stopped and "
+                "the connection was reset"
+            )
+        elif put.exit_code != 0:
             outcome["error"] = "could not copy the checkout to the machine: " + _tail(
                 put.stdout + "\n" + put.stderr
             )
@@ -970,15 +1059,142 @@ class LabExecutor:
         session = self._sessions.get(session_id) or self._opening.get(session_id)
         if session is None or session.closed:
             return
-        session.stopping_processes = True
+        me = asyncio.current_task()
+        session.resetting = True
         try:
-            for task in list(session.active_tasks):
-                task.cancel()
-            await self._stop_processes(
-                session.lab, session.run_dir, f"{RUN_TAG}={session.id}"
-            )
+            stale = [
+                t for t in list(session.running_tasks) if t is not me and not t.done()
+            ]
+            for stale_task in stale:
+                stale_task.cancel()
+            if stale:
+                await asyncio.wait(stale, timeout=5)
         finally:
-            session.stopping_processes = False
+            session.resetting = False
+        await self._stop_processes(
+            session.lab, session.run_dir, f"{RUN_TAG}={session.id}"
+        )
+
+    async def reset_session(self, token: str) -> dict[str, Any]:
+        """Recover a hung remote session without closing it: cancel stuck in-flight
+        commands, reset the host transport connection, stop leftover processes
+        belonging to this session, and verify the remote session folder responds.
+        Keeps ``run_dir`` and ``$AM_LAB_KEEP``."""
+        session = self._by_token(token)
+        if session is None:
+            return {"error": "there is no open session for this token"}
+        now = self.clock.now()
+        hard_deadline = session.hard_deadline or session.deadline
+        hard_left = (hard_deadline - now).total_seconds()
+        if hard_left <= 0 or (session.active_commands == 0 and session.deadline <= now):
+            return {"error": "the session's time is up"}
+        host = self.hosts.get(session.lab)
+        if host is None:
+            return {"error": f"there is no test machine named {session.lab!r}"}
+
+        me = asyncio.current_task()
+        session.resetting = True
+        cancelled = 0
+        try:
+            stale = [
+                t for t in list(session.running_tasks) if t is not me and not t.done()
+            ]
+            for stale_task in stale:
+                stale_task.cancel()
+                cancelled += 1
+            if stale:
+                await asyncio.wait(stale, timeout=10)
+        finally:
+            session.resetting = False
+
+        try:
+            await asyncio.wait_for(session.lock.acquire(), timeout=15)
+        except TimeoutError:
+            return {
+                "error": "could not acquire session lock to reset; "
+                "a command is still stopping"
+            }
+
+        session.active_commands += 1
+        try:
+            await session.tell(phase=f"Resetting session on {session.lab}")
+            await host.reset()
+            stopped = await self._stop_processes(
+                session.lab, session.run_dir, f"{RUN_TAG}={session.id}", host=host
+            )
+            checks = " && ".join(
+                f"[ -d {shlex.quote(f'{session.run_dir}/{s}')} ]" for s in session.sides
+            )
+            probe_cmd = f"{checks} && printf ok" if checks else "printf ok"
+            probe = await host.run(probe_cmd, timeout=30)
+        finally:
+            session.lock.release()
+            session.active_commands = max(0, session.active_commands - 1)
+            session.slide(self.clock.now())
+
+        ok = probe.exit_code == 0 and not probe.timed_out
+        outcome: dict[str, Any] = {
+            "ok": ok,
+            "lab": session.lab,
+            "cancelled": cancelled,
+            "stopped": stopped,
+            "gpus": session.gpus,
+            "seconds_left": max(
+                0, int((session.deadline - self.clock.now()).total_seconds())
+            ),
+        }
+        if not ok:
+            detail = _tail(probe.stdout + "\n" + probe.stderr)
+            why = (
+                "timed out"
+                if probe.timed_out
+                else (detail[-1] if detail else f"exit code {probe.exit_code}")
+            )
+            outcome["error"] = f"could not reconnect to {session.lab}: {why}"
+        session.log.append(
+            {
+                "command": "lab --reset",
+                "exit_code": 0 if ok else probe.exit_code,
+                "timed_out": probe.timed_out,
+                "cancelled": cancelled,
+                "stopped": stopped,
+            }
+        )
+        await session.tell(
+            phase=(
+                f"Session reset on {session.lab} "
+                f"(cancelled {cancelled}, stopped {stopped} processes)"
+                if ok
+                else f"Session reset failed on {session.lab}"
+            )
+        )
+        await self._save(session)
+        return outcome
+
+    async def _recover_after_hang(
+        self,
+        session: LabSession,
+        host: LabHost,
+        *,
+        side: str | None = None,
+        reason: str = "timeout",
+        tag: str | None = None,
+    ) -> None:
+        """Reset the host transport connection and stop leftover processes after a
+        command times out or its client disconnects. When ``tag`` is given (a
+        per-command ``AM_LAB_CMD``), only that command's process tree is stopped;
+        otherwise the whole session's processes are stopped."""
+        await session.tell(
+            side, phase=f"Cleaning up after {reason} and reconnecting to {session.lab}"
+        )
+        with contextlib.suppress(Exception):
+            await host.reset()
+        if tag is not None:
+            await self._stop_processes(session.lab, tag=tag, host=host)
+        else:
+            await self._stop_processes(
+                session.lab, session.run_dir, f"{RUN_TAG}={session.id}", host=host
+            )
 
     async def close_session(self, session_id: str) -> dict[str, Any] | None:
         """End a session: cancel active commands, stop its processes, remove its run
@@ -992,8 +1208,16 @@ class LabExecutor:
         self._opening.pop(session_id, None)
         if not session.closed:
             session.closed = True
-            for task in list(session.active_tasks):
-                task.cancel()
+            session.resetting = True
+            stale = [
+                t
+                for t in list(session.running_tasks)
+                if t is not asyncio.current_task() and not t.done()
+            ]
+            for stale_task in stale:
+                stale_task.cancel()
+            if stale:
+                await asyncio.wait(stale, timeout=5)
             await session.tell(phase=f"Removing the run folder on {session.lab}")
             cleaned = await self._clean(
                 session.lab,
@@ -1160,19 +1384,28 @@ class LabExecutor:
                 return session
         return None
 
-    async def _stop_processes(self, lab: str, run_dir: str = "", tag: str = "") -> bool:
-        """Stop processes matching ``tag`` and/or ``run_dir`` on ``lab``."""
-        host = self.hosts.get(lab)
-        if host is None:
-            return True
-        try:
-            res = await host.run(
+    async def _stop_processes(
+        self,
+        lab: str,
+        run_dir: str = "",
+        tag: str = "",
+        *,
+        host: LabHost | None = None,
+    ) -> int:
+        """Stop processes matching ``tag`` and/or ``run_dir`` on ``lab``.
+        Returns the number of processes reported stopped."""
+        target = host or self.hosts.get(lab)
+        if target is None:
+            return 0
+        with contextlib.suppress(Exception):
+            res = await target.run(
                 STOP % {"tag": shlex.quote(tag), "dir": shlex.quote(run_dir)},
                 timeout=60,
             )
-            return res.exit_code == 0 and not res.timed_out
-        except Exception:
-            return False
+            match = re.search(r"stopped\s+(\d+)", res.stdout)
+            if match:
+                return int(match.group(1))
+        return 0
 
     async def _clean(
         self,

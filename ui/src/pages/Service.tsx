@@ -13,6 +13,7 @@ import { useT } from "../i18n";
 import { Icon } from "../icons";
 import { DataTable, useList, type Column } from "../list";
 import { openJob } from "../openJob";
+import { describeServicePrMerge } from "../prActions";
 import { ProposalCard, ServiceMergeBaseButton } from "../proposal";
 import { Skeleton, useToast } from "../ui";
 
@@ -96,8 +97,8 @@ export default function ServicePage() {
             <Icon name="server" size={15} />
             {t("Running")}
           </span>
-          <span className="tile-value" style={{ fontSize: 22 }}>
-            <code style={{ fontSize: 20 }}>{s ? s.running_sha.slice(0, 10) : "—"}</code>
+          <span className="tile-value tile-sha">
+            <code>{s ? s.running_sha.slice(0, 10) : "—"}</code>
           </span>
           <span className="tile-foot">
             {s?.branch ?? "—"}
@@ -130,7 +131,7 @@ export default function ServicePage() {
           title={t("Updates")}
           aside={
             v.can_approve && s ? (
-              <span className="row" style={{ gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
+              <span className="row service-update-aside">
                 <DeployChecksSelect compact />
                 {s.upstream_sha && s.pending.length > 0 && (
                   <button
@@ -157,7 +158,7 @@ export default function ServicePage() {
           ) : (
             <div className="list">
               {s.pending.map((c) => (
-                <div key={c.sha} className="list-row">
+                <div key={c.sha} className="list-row service-commit-row">
                   <code>{c.sha.slice(0, 8)}</code>
                   <span className="main">
                     <span className="t">{c.subject}</span>
@@ -175,9 +176,15 @@ export default function ServicePage() {
             <div className="list">
               {prs.map((p) => {
                 const base = p.base ?? v.branch ?? "main";
-                const conflicting = !!p.conflicting;
+                const state = describeServicePrMerge(p);
+                const ciReason = state.reasonKey
+                  ? state.checkNames.length
+                    ? `${t(state.reasonKey)}: ${state.checkNames.slice(0, 3).join(", ")}`
+                    : t(state.reasonKey)
+                  : null;
+                const blockedTitle = [state.conflicting ? `${t("conflicts with")} ${base}` : null, ciReason].filter(Boolean).join(" · ") || undefined;
                 return (
-                  <div key={p.number} className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div key={p.number} className="list-row service-pr-row">
                     <Icon name="merge" />
                     <span className="main">
                       <a className="t" href={p.url} target="_blank" rel="noreferrer">
@@ -185,23 +192,27 @@ export default function ServicePage() {
                       </a>
                       <span className="meta">
                         {p.branch}
-                        {conflicting ? ` · ${t("conflicts with")} ${base}` : ""}
+                        {state.conflicting ? ` · ${t("conflicts with")} ${base}` : ""}
+                        {ciReason ? ` · ${ciReason}` : ""}
                       </span>
                     </span>
-                    {conflicting && <Status value="conflict" />}
-                    {v.can_approve && (
-                      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                        <ServiceMergeBaseButton number={p.number} base={base} conflicting={conflicting} size="sm" />
-                        <button
-                          className={conflicting ? "sm" : "sm primary"}
-                          disabled={merge.isPending || conflicting}
-                          title={conflicting ? `${t("conflicts with")} ${base}` : undefined}
-                          onClick={() => merge.mutate(p.number, { onSuccess: () => toast({ title: `#${p.number} ${t("merged")}`, icon: "merge" }) })}
-                        >
-                          {t("Approve and merge")}
-                        </button>
-                      </div>
-                    )}
+                    <div className="row service-pr-actions">
+                      {state.conflicting && <Status value="conflict" />}
+                      <Status value={state.ciPill} label={t(state.ciLabel)} />
+                      {v.can_approve && (
+                        <>
+                          <ServiceMergeBaseButton number={p.number} base={base} conflicting={state.conflicting} size="sm" />
+                          <button
+                            className={state.ready ? "sm primary" : "sm"}
+                            disabled={merge.isPending || !state.ready}
+                            title={blockedTitle}
+                            onClick={() => merge.mutate(p.number, { onSuccess: () => toast({ title: `#${p.number} ${t("merged")}`, icon: "merge" }) })}
+                          >
+                            {t("Approve and merge")}
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -251,25 +262,29 @@ function LogsSection() {
     if (el && live) el.scrollTop = el.scrollHeight;
   }, [lines.length, live]);
   return (
-    <section className="stack" style={{ gap: 10, marginTop: 18 }}>
-      <div className="row">
-        <h2>{t("Logs")}</h2>
-        {logs.data?.path && (
-          <code className="small muted ellipsis" title={logs.data.path} style={{ maxWidth: 260 }}>
-            {logs.data.path.split("/").pop()}
-          </code>
-        )}
+    <section className="stack logs-section" style={{ gap: 10 }}>
+      <div className="logs-head">
+        <div className="row logs-title" style={{ gap: 8 }}>
+          <h2>{t("Logs")}</h2>
+          {logs.data?.path && (
+            <code className="small muted ellipsis" title={logs.data.path} style={{ maxWidth: 260 }}>
+              {logs.data.path.split("/").pop()}
+            </code>
+          )}
+        </div>
         <span className="spacer" />
         <input placeholder={t("Filter")} value={filter} onChange={(e) => setFilter(e.target.value)} className="log-filter" />
-        <label className="row small" style={{ gap: 6 }}>
-          <input type="checkbox" checked={problems} onChange={(e) => setProblems(e.target.checked)} />
-          {t("Errors and warnings only")}
-        </label>
-        <label className="row small" style={{ gap: 6 }}>
-          <input type="checkbox" checked={requests} onChange={(e) => setRequests(e.target.checked)} />
-          {t("Show HTTP requests")}
-        </label>
-        <button className={`sm ${live ? "on" : ""}`} onClick={() => setLive(!live)}>
+        <div className="row logs-toggles">
+          <label className="row small" style={{ gap: 6 }}>
+            <input type="checkbox" checked={problems} onChange={(e) => setProblems(e.target.checked)} />
+            {t("Errors and warnings only")}
+          </label>
+          <label className="row small" style={{ gap: 6 }}>
+            <input type="checkbox" checked={requests} onChange={(e) => setRequests(e.target.checked)} />
+            {t("Show HTTP requests")}
+          </label>
+        </div>
+        <button className={`sm logs-live ${live ? "on" : ""}`} onClick={() => setLive(!live)}>
           <Icon name={live ? "pause" : "play"} size={13} />
           {live ? t("Pause") : t("Follow")}
         </button>
@@ -301,6 +316,7 @@ interface Suggestion {
   last_at: string;
   state: "open" | "approved" | "dismissed";
   decided_by: string | null;
+  improvement: string | null;
 }
 
 interface PendingLesson {
@@ -320,7 +336,10 @@ function LearningSection() {
   const q = useQuery({ queryKey: ["learning"], queryFn: () => api.get<{ owner: boolean; suggestions: Suggestion[]; lessons: PendingLesson[] }>("/api/learning") });
   const [editing, setEditing] = useState<string | null>(null);
   const [text, setText] = useState("");
-  const approve = useAct((x: { id: string; text: string }) => api.post<{ thread: string }>(`/api/learning/suggestions/${x.id}/approve`, { text: x.text }), [["learning"], ["service"]]);
+  const approve = useAct(
+    (x: { id: string; text: string }) => api.post<{ suggestion: Suggestion; thread: string }>(`/api/learning/suggestions/${x.id}/approve`, { text: x.text }),
+    [["learning"], ["service"], ["work"]],
+  );
   const dismiss = useAct((id: string) => api.post(`/api/learning/suggestions/${id}/dismiss`), [["learning"]]);
   const accept = useAct((id: string) => api.post(`/api/memory/changes/${id}/approve`), [["learning"]]);
   const reject = useAct((id: string) => api.post(`/api/memory/changes/${id}/reject`, { reason: "not a lesson to keep" }), [["learning"]]);
@@ -371,9 +390,15 @@ function LearningSection() {
                         approve.mutate(
                           { id: s.id, text },
                           {
-                            onSuccess: () => {
+                            onSuccess: (out) => {
                               setEditing(null);
-                              toast({ title: t("Self-improvement started"), body: t("It opens a PR once its tests pass; the conversation says how it goes."), icon: "sparkles" });
+                              const jobId = out.suggestion.improvement;
+                              toast({
+                                title: t("Self-improvement started"),
+                                body: t("It opens a PR once its tests pass; the conversation says how it goes."),
+                                icon: "sparkles",
+                                action: jobId ? { label: t("Watch"), onClick: () => openJob(jobId) } : undefined,
+                              });
                             },
                           },
                         )
@@ -408,8 +433,15 @@ function LearningSection() {
               </summary>
               <ul className="merge-rules" style={{ marginTop: 6 }}>
                 {decided.map((s) => (
-                  <li key={s.id} className="small muted">
-                    {s.title} · {s.state === "approved" ? t("change started by") : t("dismissed by")} {s.decided_by}
+                  <li key={s.id} className="row small muted" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <span>
+                      {s.title} · {s.state === "approved" ? t("change started by") : t("dismissed by")} {s.decided_by}
+                    </span>
+                    {s.improvement && (
+                      <button type="button" className="link-button" style={{ color: "var(--accent)" }} onClick={() => openJob(s.improvement!)}>
+                        {t("View the work")}
+                      </button>
+                    )}
                   </li>
                 ))}
               </ul>

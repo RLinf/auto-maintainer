@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import shlex
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -134,6 +135,9 @@ class _Host:
         apps = await self._shell(APPS_QUERY, 30)
         return parse_gpus(gpus.stdout, apps.stdout if apps.exit_code == 0 else "")
 
+    async def reset(self) -> None:
+        """Drop any cached transport state so the next command starts fresh."""
+
 
 class LocalLabHost(_Host):
     def __init__(self, name: str) -> None:
@@ -186,7 +190,10 @@ class SshLabHost(_Host):
     ) -> None:
         self.name = name
         self.host = host
-        self._control = str((control_dir or Path.home() / ".ssh") / "am-%r@%h:%p")
+        self._control_dir = control_dir or Path.home() / ".ssh"
+        self._generation = 0
+        self._control = str(self._control_dir / "am-%r@%h:%p")
+        self._connected = False
         self._options: list[str] = ["-F", config_file] if config_file else []
         for option, value in (
             ("User", user),
@@ -206,6 +213,8 @@ class SshLabHost(_Host):
             "-o",
             "BatchMode=yes",
             "-o",
+            "ConnectTimeout=30",
+            "-o",
             "ControlMaster=auto",
             "-o",
             f"ControlPath={self._control}",
@@ -213,6 +222,8 @@ class SshLabHost(_Host):
             "ControlPersist=10m",
             "-o",
             "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=3",
             *self._options,
         ]
         return " ".join(shlex.quote(p) for p in parts)
@@ -220,6 +231,56 @@ class SshLabHost(_Host):
     def mirror_url(self, path: str) -> str:
         """SSH URL of bare mirror ``path`` on this host for ``git push``."""
         return f"ssh://{self.host}/{path.lstrip('/')}"
+
+    async def reset(self) -> None:
+        """Stop accepting new channels on the current ControlMaster and rotate
+        ``ControlPath`` so subsequent commands open a fresh SSH connection without
+        killing other sessions already running on the old master."""
+        old = self._control
+        self._generation += 1
+        self._control = str(self._control_dir / f"am-{self._generation}-%r@%h:%p")
+        self._connected = False
+        with contextlib.suppress(OSError):
+            await run(
+                [
+                    "ssh",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    f"ControlPath={old}",
+                    "-O",
+                    "stop",
+                    *self._options,
+                    "--",
+                    self.host,
+                ],
+                timeout=5,
+            )
+
+    async def run(
+        self,
+        command: str,
+        *,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout: float = 600,
+        stdin: str | None = None,
+        on_output: Callable[[str], Awaitable[None]] | None = None,
+    ) -> CommandResult:
+        script = _script(command, cwd, env)
+        was_connected = self._connected
+        filtered = _AfterStart(on_output)
+        result = await self._shell(script, timeout, stdin, filtered.line)
+        if result.exit_code == 255 and not filtered.started and was_connected:
+            # The cached ControlMaster failed before the remote shell even started;
+            # rotate to a fresh connection and retry once.
+            await self.reset()
+            filtered = _AfterStart(on_output)
+            result = await self._shell(script, timeout, stdin, filtered.line)
+        await filtered.flush()
+        if filtered.started or (result.exit_code == 0 and not result.timed_out):
+            self._connected = True
+        return result.model_copy(update={"stdout": after_start(result.stdout)})
 
     async def _shell(
         self,
@@ -233,6 +294,8 @@ class SshLabHost(_Host):
             "-o",
             "BatchMode=yes",
             "-o",
+            "ConnectTimeout=30",
+            "-o",
             "ControlMaster=auto",
             "-o",
             f"ControlPath={self._control}",
@@ -240,6 +303,8 @@ class SshLabHost(_Host):
             "ControlPersist=10m",
             "-o",
             "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=3",
             *self._options,
             "--",
             self.host,

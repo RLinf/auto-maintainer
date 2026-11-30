@@ -58,8 +58,8 @@ ReproduceHook = Callable[[dict[str, Any], str], Awaitable[dict[str, Any]]]
 
 
 class LabSessionServer:
-    """Serves ``POST /run``, ``POST /sync``, ``POST /gpus``, ``POST /reproduce``, and
-    ``GET /session`` on ``socket_path``."""
+    """Serves ``POST /run``, ``POST /sync``, ``POST /reset``, ``POST /gpus``,
+    ``POST /reproduce``, and ``GET /session`` on ``socket_path``."""
 
     def __init__(self, socket_path: Path, labs: LabExecutor) -> None:
         self.socket_path = socket_path
@@ -68,11 +68,13 @@ class LabSessionServer:
         self._server: uvicorn.Server | None = None
         self._task: asyncio.Task[None] | None = None
         self._janitor: asyncio.Task[None] | None = None
+        self._active_jobs: set[asyncio.Task[Any]] = set()
         self.app = Starlette(
             routes=[
                 Route("/run", self._run, methods=["POST"]),
                 Route("/session", self._session, methods=["GET"]),
                 Route("/sync", self._sync, methods=["POST"]),
+                Route("/reset", self._reset, methods=["POST"]),
                 Route("/gpus", self._gpus, methods=["POST"]),
                 Route("/reproduce", self._reproduce, methods=["POST"]),
             ]
@@ -110,6 +112,10 @@ class LabSessionServer:
             self._janitor.cancel()
             with contextlib.suppress(BaseException):
                 await self._janitor
+        if self._active_jobs:
+            for job in list(self._active_jobs):
+                job.cancel()
+            await asyncio.wait(list(self._active_jobs), timeout=5)
         if self._server is not None:
             self._server.should_exit = True
         if self._task is not None:
@@ -154,6 +160,19 @@ class LabSessionServer:
         except Exception as e:  # reported to the agent, not raised into the server
             log.exception("copying a checkout to a test machine failed")
             out = {"error": f"the copy failed: {e}"}
+        return JSONResponse(out)
+
+    async def _reset(self, request: Request) -> Response:
+        """Cancel stuck commands, reconnect to the host, stop leftover session
+        processes, and verify the remote session responds."""
+        token = request.headers.get("x-lab-session", "")
+        if self.labs.session_info(token) is None:
+            return JSONResponse({"error": "no open session for this token"}, 403)
+        try:
+            out = await self.labs.reset_session(token)
+        except Exception as e:  # reported to the agent, not raised into the server
+            log.exception("resetting a lab session failed")
+            out = {"error": f"the reset failed: {e}"}
         return JSONResponse(out)
 
     async def _gpus(self, request: Request) -> Response:
@@ -223,6 +242,8 @@ class LabSessionServer:
                 await lines.put(None)
 
         job = asyncio.create_task(work())
+        self._active_jobs.add(job)
+        job.add_done_callback(self._active_jobs.discard)
 
         async def stream() -> AsyncIterator[bytes]:
             try:

@@ -188,6 +188,8 @@ class ServiceInfo:
     can_post_as: Callable[[str], Awaitable[bool]] | None = None
     """Whether a person signed in in a way that lets the service act as them
     (``Service.can_post_as``): a step only they may take waits for that."""
+    pypi_mirror: str | None = None
+    """PyPI simple index URL for Python dependencies, when configured."""
 
 
 class LabSessionControl(Protocol):
@@ -199,6 +201,10 @@ class LabSessionControl(Protocol):
 
     def seconds_left(self, session_id: str) -> int:
         """How long the session has before it closes on its own; 0 when it is gone."""
+        ...
+
+    def hard_seconds_left(self, session_id: str) -> int:
+        """How long the session has until its hard wall-clock ceiling; 0 when gone."""
         ...
 
     def allow_sync(self, session_id: str, workdir: Path) -> None:

@@ -57,6 +57,7 @@ import {{
   activePrActionPanel,
   agentName,
   describeRunCi,
+  describeServicePrMerge,
   docsCheckLink,
   docsCheckUrl,
   fixableFindings,
@@ -280,6 +281,60 @@ assert.deepEqual(
     name: "docs/readthedocs.org:widget",
   }},
 );
+
+// Self-improvement PRs are only ready to merge when clean and CI passed.
+assert.deepEqual(
+  describeServicePrMerge({{ conflicting: false, ci_status: "passed", ready_to_merge: true }}),
+  {{
+    ready: true,
+    conflicting: false,
+    ciStatus: "passed",
+    ciPill: "passing",
+    ciLabel: "CI passed",
+    reasonKey: null,
+    checkNames: [],
+  }},
+);
+assert.deepEqual(
+  describeServicePrMerge({{ conflicting: false, ci_status: "failed", ci_failed: ["Tests and Ruff"], ready_to_merge: false }}),
+  {{
+    ready: false,
+    conflicting: false,
+    ciStatus: "failed",
+    ciPill: "failed",
+    ciLabel: "CI failed",
+    reasonKey: "CI checks failed",
+    checkNames: ["Tests and Ruff"],
+  }},
+);
+assert.deepEqual(
+  describeServicePrMerge({{ conflicting: false, ci_status: "pending", ci_running: ["Tests and Ruff"], ready_to_merge: false }}),
+  {{
+    ready: false,
+    conflicting: false,
+    ciStatus: "pending",
+    ciPill: "running",
+    ciLabel: "CI running",
+    reasonKey: "CI checks are still running",
+    checkNames: ["Tests and Ruff"],
+  }},
+);
+assert.deepEqual(
+  describeServicePrMerge({{ conflicting: false, ci_status: "unknown", ready_to_merge: false }}),
+  {{
+    ready: false,
+    conflicting: false,
+    ciStatus: "unknown",
+    ciPill: "pending",
+    ciLabel: "CI not passed",
+    reasonKey: "Waiting for CI checks to pass",
+    checkNames: [],
+  }},
+);
+assert.equal(
+  describeServicePrMerge({{ conflicting: true, ci_status: "passed", ready_to_merge: false }}).ready,
+  false,
+);
 """
     proc = subprocess.run([*argv, "-e", script], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr or proc.stdout
@@ -302,6 +357,11 @@ def test_pr_page_translations_cover_every_literal_key() -> None:
         "People",
         "Open on GitHub",
         "Open on GitLab",
+        "CI failed",
+        "CI not passed",
+        "CI checks failed",
+        "CI checks are still running",
+        "Waiting for CI checks to pass",
     ):
         assert required in zh_keys
 

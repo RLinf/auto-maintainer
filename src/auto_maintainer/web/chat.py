@@ -1334,7 +1334,9 @@ async def _settings_block(service: Any, user: User) -> str:
             "agent_slots: <agent jobs that run at once for people's requests, 1-16>, "
             "deploy_checks: <how a deploy of the service's code checks the commit: "
             + "; ".join(f"{k}: {v}" for k, v in DEPLOY_CHECKS.items())
-            + ">}\n"
+            + ">, pypi_mirror: <PyPI simple index URL for Python dependencies, such as "
+            "https://pypi.tuna.tsinghua.edu.cn/simple; unset uses the host's "
+            "UV_DEFAULT_INDEX / PIP_INDEX_URL or official PyPI>}\n"
             "token_limits: {default: {daily_tokens, weekly_tokens, monthly_tokens}, "
             "people: {<login>: {...the same; {} is no limit}}}: tokens each person's "
             "requests may use on the service's agents and model APIs, rolling day, 7 "

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -136,6 +137,10 @@ def _trimmed(paths: Sequence[str]) -> Any:
     )
 
 
+_TEMPLATE_LOCK = threading.Lock()
+_TEMPLATE_DB: bytes | None = None
+
+
 def run_migrations(db_path: Path) -> None:
     """Bring the database schema up to date (synchronously, before serving)."""
     from alembic import command
@@ -145,6 +150,25 @@ def run_migrations(db_path: Path) -> None:
     cfg.set_main_option("script_location", str(Path(__file__).parent / "migrations"))
     cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
     command.upgrade(cfg, "head")
+
+
+def _prepare_db(db_path: Path) -> None:
+    """Bring ``db_path`` to the latest Alembic revision.
+
+    A fresh database copies an empty migrated database built once per process via
+    ``run_migrations``; an existing database always runs ``run_migrations`` directly.
+    """
+    global _TEMPLATE_DB
+    if db_path.exists() and db_path.stat().st_size > 0:
+        run_migrations(db_path)
+        return
+    with _TEMPLATE_LOCK:
+        template = _TEMPLATE_DB
+        if template is None:
+            run_migrations(db_path)
+            _TEMPLATE_DB = db_path.read_bytes()
+            return
+    db_path.write_bytes(template)
 
 
 class SqliteStore:
@@ -162,7 +186,7 @@ class SqliteStore:
     @classmethod
     async def open(cls, db_path: Path) -> SqliteStore:
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(run_migrations, db_path)
+        await asyncio.to_thread(_prepare_db, db_path)
         engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
 
         @event.listens_for(engine.sync_engine, "connect")

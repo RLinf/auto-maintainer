@@ -44,6 +44,13 @@ class LabSessions:
         info = self._labs.session_info(token) if self._labs and token else None
         return int((info or {}).get("seconds_left") or 0)
 
+    def hard_seconds_left(self, session_id: str) -> int:
+        token = self.token(session_id)
+        info = self._labs.session_info(token) if self._labs and token else None
+        if not info:
+            return 0
+        return int(info.get("hard_seconds_left") or info.get("seconds_left") or 0)
+
     async def stop_processes(self, session_id: str) -> None:
         if self._labs is not None:
             await self._labs.stop_session_processes(session_id)

@@ -273,6 +273,23 @@ async def test_only_the_owner_turns_a_suggestion_into_a_self_improvement(
     assert improve.payload["approved_by"] == "maria"
     [decided] = await h.store.get_state(SUGGESTIONS_KEY)
     assert decided["state"] == "approved"
+    assert decided["improvement"] == improve.id
+    assert out.json()["suggestion"]["improvement"] == improve.id
+    async with _client(app, "maria") as maria:
+        after = (await maria.get("/api/learning")).json()
+        assert after["suggestions"][0]["improvement"] == improve.id
+        job = await maria.get(f"/api/jobs/{improve.id}")
+        assert job.status_code == 200, job.text
+        assert job.json()["playbook"] == "self_improve"
+        work = (await maria.get("/api/work")).json()
+        assert any(
+            j["id"] == job.json()["id"] and j["playbook"] == "self_improve"
+            for j in work
+        )
+    async with _client(app, "walt") as walt:
+        walt_work = (await walt.get("/api/work?everyone=true")).json()
+        assert all(j["id"] != job.json()["id"] for j in walt_work)
+        assert (await walt.get(f"/api/jobs/{improve.id}")).status_code == 403
 
 
 async def test_a_repository_gets_a_bounded_number_of_looks_a_day(h: Harness) -> None:

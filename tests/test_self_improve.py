@@ -331,12 +331,33 @@ async def test_checks_that_keep_failing_open_no_pr(h: Harness, tmp_path: Path) -
 async def test_only_code_maintainers_merge_and_deploy(
     h: Harness, tmp_path: Path
 ) -> None:
-    h.forge.put_pr(make_pr(repo=CODE, number=7, head_ref="am/self/ping-1"))
+    from auto_maintainer.domain.snapshot import CheckConclusion, CheckRun, CheckStatus
+
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=7,
+            head_ref="am/self/ping-1",
+            checks=[
+                CheckRun(
+                    id=1,
+                    name="Tests and Ruff",
+                    workflow="CI",
+                    run_id=10,
+                    status=CheckStatus.COMPLETED,
+                    conclusion=CheckConclusion.SUCCESS,
+                )
+            ],
+        )
+    )
     app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
     async with _client(app, "walt") as walt:
         view = (await walt.get("/api/service")).json()
         assert view["can_approve"] is False and "owns this service" in view["reason"]
         assert view["prs"][0]["self_improvement"] is True
+        assert view["prs"][0]["ci_status"] == "passed"
+        assert view["prs"][0]["ready_to_merge"] is True
+        assert view["prs"][0]["merge_blocker"] is None
         assert (await walt.post("/api/service/prs/7/merge")).status_code == 403
         assert (
             await walt.post("/api/service/deploy", json={"sha": "f" * 40})
@@ -357,6 +378,160 @@ async def test_only_code_maintainers_merge_and_deploy(
     records = await h.store.list_actions(repo=CODE, kinds=[ActionKind.SERVICE_DEPLOY])
     assert records[0].status == ActionStatus.EXECUTED
     assert records[0].action.provenance.requested_by == "maria"
+
+
+async def test_service_pr_cannot_merge_until_latest_ci_checks_pass(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Self-improvement PRs with failing, running, missing, or cancelled CI checks
+    report as not ready to merge and are refused by both the API and the actuator."""
+    from auto_maintainer.domain.actions import CodeMergePayload, make_action
+    from auto_maintainer.domain.snapshot import CheckConclusion, CheckRun, CheckStatus
+
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=50,
+            head_ref="am/self/failing-50",
+            checks=[
+                CheckRun(
+                    id=1,
+                    name="Tests and Ruff",
+                    workflow="CI",
+                    run_id=10,
+                    status=CheckStatus.COMPLETED,
+                    conclusion=CheckConclusion.FAILURE,
+                ),
+                CheckRun(
+                    id=2,
+                    name="Dashboard build",
+                    workflow="CI",
+                    run_id=10,
+                    status=CheckStatus.COMPLETED,
+                    conclusion=CheckConclusion.SUCCESS,
+                ),
+            ],
+        )
+    )
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=51,
+            head_ref="am/self/running-51",
+            checks=[
+                CheckRun(
+                    id=3,
+                    name="Tests and Ruff",
+                    workflow="CI",
+                    run_id=11,
+                    status=CheckStatus.IN_PROGRESS,
+                    conclusion=None,
+                )
+            ],
+        )
+    )
+    h.forge.put_pr(
+        make_pr(repo=CODE, number=52, head_ref="am/self/no-ci-52", checks=[])
+    )
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=53,
+            head_ref="am/self/cancelled-53",
+            checks=[
+                CheckRun(
+                    id=4,
+                    name="Tests and Ruff",
+                    workflow="CI",
+                    run_id=12,
+                    status=CheckStatus.COMPLETED,
+                    conclusion=CheckConclusion.CANCELLED,
+                )
+            ],
+        )
+    )
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=54,
+            head_ref="am/self/rerun-passed-54",
+            checks=[
+                CheckRun(
+                    id=5,
+                    name="Tests and Ruff",
+                    workflow="CI",
+                    run_id=13,
+                    status=CheckStatus.COMPLETED,
+                    conclusion=CheckConclusion.FAILURE,
+                ),
+                CheckRun(
+                    id=6,
+                    name="Tests and Ruff",
+                    workflow="CI",
+                    run_id=14,
+                    status=CheckStatus.COMPLETED,
+                    conclusion=CheckConclusion.SUCCESS,
+                ),
+            ],
+        )
+    )
+
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        view = (await maria.get("/api/service")).json()
+        by_num = {p["number"]: p for p in view["prs"]}
+
+        assert by_num[50]["ci_status"] == "failed"
+        assert by_num[50]["ci_failed"] == ["Tests and Ruff"]
+        assert by_num[50]["ready_to_merge"] is False
+        assert "Tests and Ruff" in (by_num[50]["merge_blocker"] or "")
+
+        assert by_num[51]["ci_status"] == "pending"
+        assert by_num[51]["ci_running"] == ["Tests and Ruff"]
+        assert by_num[51]["ready_to_merge"] is False
+
+        assert by_num[52]["ci_status"] == "unknown"
+        assert by_num[52]["ready_to_merge"] is False
+
+        assert by_num[53]["ci_status"] == "unknown"
+        assert by_num[53]["ready_to_merge"] is False
+
+        assert by_num[54]["ci_status"] == "passed"
+        assert by_num[54]["ready_to_merge"] is True
+        assert by_num[54]["merge_blocker"] is None
+
+        for num, snippet in (
+            (50, "failing CI checks (Tests and Ruff)"),
+            (51, "still has CI checks running (Tests and Ruff)"),
+            (52, "no CI checks reported"),
+            (53, "does not have passing CI checks yet"),
+        ):
+            refused = await maria.post(f"/api/service/prs/{num}/merge")
+            assert refused.status_code == 409, (num, refused.text)
+            assert snippet in refused.text
+
+        assert h.forge.writes_of("merge_service_pr") == []
+
+        # Direct actuator execution refuses non-passing CI too (e.g. if CI changed after queueing).
+        direct = make_action(
+            ActionKind.CODE_MERGE,
+            CODE,
+            CodeMergePayload(number=50, approved_by="maria"),
+            number=50,
+            head_sha="a" * 40,
+        )
+        rec = await h.service.pipeline.submit(direct)
+        await h.settle()
+        saved = await h.store.get_action(rec.action.id)
+        assert saved is not None and saved.status == ActionStatus.FAILED
+        assert "failing CI checks (Tests and Ruff)" in (saved.error or "")
+        assert h.forge.writes_of("merge_service_pr") == []
+
+        # Once the newest workflow run passed, merging succeeds.
+        ok = await maria.post("/api/service/prs/54/merge")
+        assert ok.status_code == 200, ok.text
+        await h.settle()
+        assert [w["number"] for w in h.forge.writes_of("merge_service_pr")] == [54]
 
 
 async def test_a_failed_deploy_keeps_the_service_running(
@@ -508,13 +683,90 @@ async def test_clean_self_pr_updates_its_branch_through_the_forge(
         out = res.json()
         await h.settle()
         after = (await maria.get("/api/service")).json()
-    assert out["run"] == "update"
+    assert out["run"] == "update" and out["status"] == "executed"
     [update] = h.forge.writes_of("update_branch")
     assert update["repo"] == CODE and update["number"] == 7
     assert any(
         row["kind"] == "code.update" and row["status"] == "executed"
         for row in after["history"]
     )
+
+
+async def test_self_pr_falls_back_to_agent_when_unknown_mergeable_conflicts(
+    h: Harness, tmp_path: Path
+) -> None:
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=10,
+            head_ref="am/self/docs-10",
+            mergeable=Mergeable.UNKNOWN,
+        )
+    )
+    h.forge.fail_next["update_branch"] = RuntimeError(
+        f"GitHub API error 422: PUT /repos/{CODE}/pulls/10/update-branch: "
+        "merge conflict between base and head"
+    )
+    h.service.a.workspace.merge_conflicts = {  # type: ignore[attr-defined]
+        "docs/design.md": "<<<<<<< HEAD\nour section\n=======\nmain's section\n>>>>>>> main\n"
+    }
+
+    def resolve(task: AgentTask) -> AgentResult:
+        (Path(task.workdir) / "docs" / "design.md").write_text(
+            "our section\nmain's section\n"
+        )
+        return AgentResult(runtime="codex", ok=True, text="Kept both sections.")
+
+    h.runner.on("fix", resolve)
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        started = await maria.post(
+            "/api/service/prs/10/merge-base", json={"agent": "codex"}
+        )
+        assert started.status_code == 200, started.text
+        assert started.json()["run"] == "resolve"
+        await h.settle()
+        [proposal] = [
+            p for p in (await maria.get("/api/proposals")).json() if p["repo"] == CODE
+        ]
+    assert proposal["action"]["action"]["kind"] == "code.update"
+    assert proposal["action"]["action"]["payload"]["resolved"] == {
+        "docs/design.md": "our section\nmain's section\n"
+    }
+
+
+async def test_self_pr_reports_non_conflict_update_branch_failure(
+    h: Harness, tmp_path: Path
+) -> None:
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=11,
+            head_ref="am/self/docs-11",
+            mergeable=Mergeable.UNKNOWN,
+        )
+    )
+    h.forge.fail_next["update_branch"] = RuntimeError(
+        f"GitHub API error 422: PUT /repos/{CODE}/pulls/11/update-branch: "
+        "expected head sha didn't match current head ref."
+    )
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        res = await maria.post("/api/service/prs/11/merge-base")
+        assert res.status_code == 200, res.text
+        out = res.json()
+        await h.settle()
+    assert out["run"] == "update" and out["status"] == "failed"
+    assert "expected head sha" in out["error"]
+    assert not [
+        j
+        for j in await h.service.store.list_jobs(limit=20)
+        if j.playbook == "merge_base"
+    ]
 
 
 async def test_conflicting_self_pr_resolves_docs_conflict_and_pushes_after_approval(
@@ -599,6 +851,67 @@ async def test_conflicting_self_pr_resolves_docs_conflict_and_pushes_after_appro
         row["kind"] == "code.update" and row["status"] == "executed"
         for row in after["history"]
     )
+
+
+async def test_conflicting_self_pr_resolves_steering_file_conflict_with_owner_approval(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Trusted self-improvement PRs on ``code_repo`` can resolve conflicts in agent
+    instruction files such as ``AGENTS.md``, while ``code.update`` still requires
+    owner approval."""
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=46,
+            head_ref="am/self/agents-46",
+            mergeable=Mergeable.CONFLICTING,
+        )
+    )
+    h.service.a.workspace.merge_conflicts = {  # type: ignore[attr-defined]
+        "AGENTS.md": "<<<<<<< HEAD\nour rule\n=======\nmain's rule\n>>>>>>> main\n"
+    }
+    h.service.a.workspace.merge_steering = ["AGENTS.md"]  # type: ignore[attr-defined]
+
+    def resolve(task: AgentTask) -> AgentResult:
+        assert task.repo == CODE and "AGENTS.md" in task.prompt
+        (Path(task.workdir) / "AGENTS.md").write_text("our rule\nmain's rule\n")
+        return AgentResult(
+            runtime="codex",
+            ok=True,
+            text="Kept both rules in AGENTS.md.",
+        )
+
+    h.runner.on("fix", resolve)
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        started = await maria.post("/api/service/prs/46/merge-base")
+        assert started.status_code == 200, started.text
+        assert started.json()["run"] == "resolve"
+        await h.settle()
+        assert h.service.a.workspace.merge_allow_steering == [True]  # type: ignore[attr-defined]
+        [proposal] = [
+            p for p in (await maria.get("/api/proposals")).json() if p["repo"] == CODE
+        ]
+        assert proposal["action"]["action"]["kind"] == "code.update"
+        payload = proposal["action"]["action"]["payload"]
+        assert payload["resolved"] == {"AGENTS.md": "our rule\nmain's rule\n"}
+        assert "AGENTS.md" in payload["patch"]
+
+    async with _client(app, "walt") as walt:
+        assert (
+            await walt.post(f"/api/proposals/{proposal['id']}/approve", json={})
+        ).status_code == 403
+
+    async with _client(app, "maria") as maria:
+        approved = await maria.post(f"/api/proposals/{proposal['id']}/approve", json={})
+        assert approved.status_code == 200, approved.text
+        await h.settle()
+
+    [pushed] = h.service.a.publisher.published  # type: ignore[union-attr]
+    assert pushed["repo"] == CODE and pushed["branch"] == "am/self/agents-46"
+    assert pushed["resolved"] == {"AGENTS.md": "our rule\nmain's rule\n"}
 
 
 def test_only_files_keeps_resolved_files_from_git_patches() -> None:
@@ -761,3 +1074,52 @@ async def test_self_improve_never_uses_requesters_token_when_someone_else_approv
     assert record.status == ActionStatus.EXECUTED
     assert record.post_as is None
     assert "posted_as" not in record.external_ref
+
+
+async def test_self_improve_syncs_through_pypi_mirror_when_configured(
+    h: Harness,
+) -> None:
+    """With ``system.pypi_mirror`` set, self-improvement passes mirror env to the
+    agent, instructs ``uv run --frozen``, and pre-syncs ``.venv`` through the mirror
+    (trying ``--offline`` first) before running checks."""
+    mirror = "https://mirror.example/simple"
+    h.memory.files["config/service.yaml"] = f"system:\n  pypi_mirror: {mirror}\n"
+    await h.service.reload_settings()
+    h.runner.on("self_improve", _implement)
+    # Pre-agent sync: offline fails -> venv + export succeed -> pip sync offline fails
+    # -> pip sync online succeeds -> pip install offline succeeds.
+    # Pre-checks sync: offline succeeds immediately (already synced).
+    # Then TESTS, LINT, FORMAT succeed.
+    h.sandbox.results = [
+        _failing("not synced yet"),  # pre-agent: uv sync --frozen --offline
+        CommandResult(exit_code=0),  # uv venv --allow-existing .venv
+        CommandResult(exit_code=0),  # uv export --frozen ...
+        _failing("cache miss"),  # uv pip sync --offline ...
+        CommandResult(exit_code=0),  # uv pip sync --default-index <mirror> ...
+        CommandResult(exit_code=0),  # uv pip install --offline ...
+        CommandResult(exit_code=0),  # pre-checks: uv sync --frozen --offline
+        CommandResult(exit_code=0),  # TESTS
+        CommandResult(exit_code=0),  # LINT
+        CommandResult(exit_code=0),  # FORMAT
+    ]
+    await _improve(h)
+
+    [edit] = [
+        t
+        for t in h.runner.tasks
+        if t.kind == "self_improve" and t.mode == "workspace_write"
+    ]
+    assert edit.env["UV_DEFAULT_INDEX"] == mirror
+    assert edit.env["PIP_INDEX_URL"] == mirror
+    assert "uv run --frozen pytest" in edit.prompt
+    assert any(
+        cmd[:3] == ["uv", "pip", "sync"]
+        and "--offline" not in cmd
+        and "--default-index" in cmd
+        and mirror in cmd
+        for cmd in h.sandbox.runs
+    )
+    assert (
+        TESTS in h.sandbox.runs and LINT in h.sandbox.runs and FORMAT in h.sandbox.runs
+    )
+    assert len(h.forge.writes_of("create_service_pr")) == 1

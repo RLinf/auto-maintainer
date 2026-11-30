@@ -19,9 +19,11 @@ skips a runtime that is unknown, disabled, not installed (its ``installed()`` sa
 so), over its daily budget, or whose circuit breaker is open. A missing CLI opens
 no breaker, so installing it makes it usable at once. A breaker opens for the whole
 runtime after an ``auth``, ``quota``, or ``crash`` failure, and for one task kind on
-that runtime after a ``timeout`` or two invalid structured answers in a row (a long
-reproduction that runs out of time, or a CLI that cannot answer one kind of task,
-leaves the others running); both close after the cool-down. ``route.model`` applies to the primary runtime only, since
+that runtime after two invalid structured answers in a row, or after a ``timeout``
+when another runtime in the route is usable (a long reproduction that runs out of
+time leaves the other task kinds running, never locks out the sole usable runtime,
+and skips unusable fallbacks). A timed-out task holding a test-machine session stops
+without trying fallbacks on the expired session. Breakers close after the cool-down. ``route.model`` applies to the primary runtime only, since
 model names differ between CLIs; ``route.effort`` (unless the agent has its own
 ``effort``) and ``route.timeout_seconds`` apply to every attempt.
 
@@ -190,6 +192,10 @@ class AgentRouter:
         self.runtimes = dict(runtimes)
         self._probes: dict[str, tuple[Any, float, RuntimeHealth]] = {}
         """Each runtime's last answering probe, with the runtime and when."""
+        self._probes_dropped: dict[str, int] = {}
+        """How many times each runtime's kept probe was dropped (``invalidate_probe``):
+        a probe that started before a drop keeps nothing, so it cannot put back an old
+        version."""
         self.service_code = service_code
         """The service's own code at the commit it runs, which every run may read
         (mounted read-only, and named in the prompt), so an agent can see how the
@@ -380,6 +386,15 @@ class AgentRouter:
                 if result.ok:
                     return result
             last = result
+            if result.error_kind == "timeout":
+                if await self._has_other_usable(name, names, whole, on_service):
+                    self._open_timeout_breaker(
+                        await self._breaker_key(runtime, attempt), str(attempt.kind)
+                    )
+                    if attempt.lab_session:
+                        return result
+                else:
+                    return result
         if last is not None:
             return last
         limits = {s.split(": ", 1)[1] for s in skipped if ": token limit: " in s}
@@ -442,11 +457,27 @@ class AgentRouter:
             None,
         )
 
+    def invalidate_probe(self, name: str | None = None) -> None:
+        """Drop the kept health probe for ``name`` (or every runtime when ``None``),
+        so the next ``health()`` probes the CLI again."""
+        if name is None:
+            for runtime_name in (
+                set(self.runtimes) | set(self._probes) | set(self._probes_dropped)
+            ):
+                self._probes_dropped[runtime_name] = (
+                    self._probes_dropped.get(runtime_name, 0) + 1
+                )
+            self._probes.clear()
+        else:
+            self._probes_dropped[name] = self._probes_dropped.get(name, 0) + 1
+            self._probes.pop(name, None)
+
     async def health(self, fresh: bool = False) -> list[RuntimeHealth]:
         """Probe every runtime and report its breaker state. A runtime that answered
-        is not probed again for ``PROBE_SECONDS`` unless ``fresh``: each probe starts
-        its CLI in a container, seconds per page load. A new runtime (new settings)
-        is probed at once, and one that did not answer on every call."""
+        is not probed again for ``PROBE_SECONDS`` unless ``fresh`` or dropped by
+        ``invalidate_probe``: each probe starts its CLI in a container, seconds per
+        page load. A new runtime (new settings) is probed at once, and one that did
+        not answer on every call."""
         names = list(self.runtimes)
 
         async def probe(name: str) -> RuntimeHealth:
@@ -459,11 +490,13 @@ class AgentRouter:
                 and time.monotonic() - kept[1] < PROBE_SECONDS
             ):
                 return kept[2]
+            dropped = self._probes_dropped.get(name, 0)
             found = await runtime.probe()
-            if found.available:
-                self._probes[name] = (runtime, time.monotonic(), found)
-            else:
-                self._probes.pop(name, None)
+            if self._probes_dropped.get(name, 0) == dropped:
+                if found.available:
+                    self._probes[name] = (runtime, time.monotonic(), found)
+                else:
+                    self._probes.pop(name, None)
             return found
 
         probes = await asyncio.gather(
@@ -873,6 +906,31 @@ class AgentRouter:
             )
         return result
 
+    async def _has_other_usable(
+        self,
+        current: str,
+        names: list[str],
+        whole: AgentTask,
+        on_service: set[str],
+    ) -> bool:
+        """Whether any runtime in ``names`` besides ``current`` can run ``whole`` now."""
+        for other in names:
+            if other == current:
+                continue
+            candidate = (
+                whole.model_copy(update={"service_account": True})
+                if other in on_service
+                else whole
+            )
+            if await self._unusable(other, str(candidate.kind), candidate) is None:
+                return True
+        return False
+
+    def _open_timeout_breaker(self, name: str, kind: str) -> None:
+        breaker = self.output_breakers.setdefault((name, kind), BreakerState())
+        breaker.open_until = self.clock.now() + self.cooldown
+        breaker.reason = "timeout"
+
     def _succeeded(self, name: str, kind: str = "") -> None:
         self.output_breakers.setdefault((name, kind), BreakerState()).invalid_streak = 0
 
@@ -883,11 +941,6 @@ class AgentRouter:
             breaker = self.breakers.setdefault(name, BreakerState())
             breaker.open_until = self.clock.now() + self.cooldown
             breaker.reason = str(result.error_kind)
-            return
-        if result.error_kind == "timeout":
-            breaker = self.output_breakers.setdefault((name, kind), BreakerState())
-            breaker.open_until = self.clock.now() + self.cooldown
-            breaker.reason = "timeout"
             return
         if result.error_kind == "invalid_output":
             breaker = self.output_breakers.setdefault((name, kind), BreakerState())
