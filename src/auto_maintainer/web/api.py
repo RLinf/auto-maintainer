@@ -4280,7 +4280,9 @@ def build_router() -> APIRouter:
 
     @r.get("/service")
     async def service_status(
-        request: Request, user: User = Depends(current_user)
+        request: Request,
+        refresh: bool = False,
+        user: User = Depends(current_user),
     ) -> dict[str, Any]:
         service = service_of(request)
         repo = service.settings.code_repo
@@ -4295,7 +4297,13 @@ def build_router() -> APIRouter:
             )
         owner = await shows_owner(service, user.login)
         allowed, reason = owner.allowed, "" if owner.allowed else owner.reason
-        status = await service.a.updater.status() if service.a.updater else None
+        if refresh:
+            service.forget_views("service_prs")
+        status = (
+            await service.a.updater.status(refresh=refresh)
+            if service.a.updater
+            else None
+        )
 
         def _service_pr(pr: PrSnapshot) -> dict[str, Any]:
             ci = service_pr_ci(pr)
@@ -4321,11 +4329,14 @@ def build_router() -> APIRouter:
 
         prs = [
             _service_pr(pr)
-            # Kept half a minute: the page reloads after each action it runs.
+            # Short window shares reads across tabs without serving stale PR status
+            # past expiry; ``code.pr``/``code.update``/``code.merge`` and ``refresh``
+            # drop ``service_prs`` at once.
             for pr in await service.view_cached(
                 ("service_prs", repo),
                 lambda: service.a.forge.list_open_prs(repo),
-                seconds=30,
+                seconds=10,
+                stale_seconds=0,
             )
         ]
         actions = await service.store.list_actions(

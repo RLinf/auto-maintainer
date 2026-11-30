@@ -174,22 +174,23 @@ class GitServiceUpdater:
     def upstream(self) -> str:
         return f"{TRACKING}/{self.branch}"
 
-    async def _recent_fetch(self) -> None:
+    async def _recent_fetch(self, *, refresh: bool = False) -> None:
         """``upstream`` as fetched within ``STATUS_FETCH_SECONDS``; callers that ask
         at once share one fetch. A fetch up to ``STATUS_STALE_SECONDS`` old is used
-        at once while the branch is fetched again in the background."""
+        at once while the branch is fetched again in the background, unless
+        ``refresh`` is set (then the caller waits for a fresh fetch)."""
         age = (
             time.monotonic() - self._fetched_at
             if self._fetched_at is not None
             else None
         )
-        if age is not None and age < STATUS_FETCH_SECONDS:
+        if not refresh and age is not None and age < STATUS_FETCH_SECONDS:
             return
         if self._fetching is None or self._fetching.done():
             self._fetching = asyncio.ensure_future(self._fetch())
             # Read: a fetch nobody waits for may fail; the next status tries again.
             self._fetching.add_done_callback(lambda f: f.cancelled() or f.exception())
-        if age is not None and age < STATUS_STALE_SECONDS:
+        if not refresh and age is not None and age < STATUS_STALE_SECONDS:
             return
         await asyncio.shield(self._fetching)
 
@@ -254,7 +255,7 @@ class GitServiceUpdater:
         self.state_file.write_text(json.dumps(state), encoding="utf-8")
         return state
 
-    async def status(self) -> UpdateStatus:
+    async def status(self, *, refresh: bool = False) -> UpdateStatus:
         try:
             running = await self._git("rev-parse", "HEAD")
             branch = await self._git("rev-parse", "--abbrev-ref", "HEAD")
@@ -264,7 +265,7 @@ class GitServiceUpdater:
         except RuntimeError as e:
             return UpdateStatus(running_sha="", error=str(e))
         try:
-            await self._recent_fetch()
+            await self._recent_fetch(refresh=refresh)
             upstream = await self._git("rev-parse", self.upstream)
             log = await self._git(
                 "log", "--format=%H%x09%an%x09%s", f"HEAD..{self.upstream}"
