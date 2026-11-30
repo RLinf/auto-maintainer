@@ -142,7 +142,7 @@ class SelfImprove(Playbook):
             if mirror:
                 # Pre-populate ``.venv`` from the mirror before the agent runs tests so
                 # ``uv run --frozen`` does not fetch from ``files.pythonhosted.org``.
-                await _sync_with_mirror(ctx, path, mirror)
+                await sync_with_mirror(ctx, path, mirror)
             work = await ctx.ask(
                 AgentTask(
                     kind=TaskKind.SELF_IMPROVE,
@@ -175,15 +175,15 @@ class SelfImprove(Playbook):
                     + (f" {clip(account, 1500)}" if account else ""),
                 )
                 return PlaybookResult(result={"done": False})
-            checks = await _run_checks(ctx, path, mirror=mirror)
+            checks = await run_checks(ctx, path, mirror=mirror)
             repairs = 0
             tried: set[str] = set()
-            while _failed(checks) and repairs < MAX_REPAIRS:
-                if repairs and _failures(checks) == tried:
+            while failed_checks(checks) and repairs < MAX_REPAIRS:
+                if repairs and check_failures(checks) == tried:
                     # The last turn changed nothing the checks see: another one,
                     # which reads the whole session again, would not either.
                     break
-                tried = _failures(checks)
+                tried = check_failures(checks)
                 repairs += 1
                 fixed = await ctx.ask(
                     AgentTask(
@@ -200,10 +200,10 @@ class SelfImprove(Playbook):
                     break
                 work = fixed
                 account = fixed.text.strip() or account
-                checks = await _run_checks(ctx, path, mirror=mirror)
-            if _failed(checks):
+                checks = await run_checks(ctx, path, mirror=mirror)
+            if failed_checks(checks):
                 changes = await ctx.workspace.changes(path)
-                failing = ", ".join(_failed(checks))
+                failing = ", ".join(failed_checks(checks))
                 tries = f"{repairs + 1} {'tries' if repairs else 'try'}"
                 await _tell(
                     ctx,
@@ -212,14 +212,14 @@ class SelfImprove(Playbook):
                     f"{failing}. Files I changed: "
                     f"{', '.join(changes.files[:40]) or 'none'}.\n\n"
                     + "\n".join(
-                        _check(name, " ".join(argv), result)
+                        format_check(name, " ".join(argv), result)
                         for name, argv, result in checks
                         if result.exit_code != 0
                     ),
                 )
                 return PlaybookResult(
                     failed=f"checks still fail after {tries}: {failing}",
-                    result={"files": changes.files, "failed": _failed(checks)},
+                    result={"files": changes.files, "failed": failed_checks(checks)},
                 )
             changes = await ctx.workspace.changes(path)
             described = await ctx.ask(
@@ -254,7 +254,7 @@ class SelfImprove(Playbook):
                 "## What changed\n" + summary.summary,
                 "## Checks\n"
                 + "\n".join(
-                    _check(name, " ".join(argv), result)
+                    format_check(name, " ".join(argv), result)
                     for name, argv, result in checks
                 ),
                 "## The agent's account\n" + clip(account, 8000) if account else "",
@@ -323,12 +323,11 @@ def _prompt(request: str, by: Any, context: str) -> str:
     return "\n\n".join(parts)
 
 
-def _repair_prompt(
-    request: str, checks: list[tuple[str, list[str], CommandResult]]
-) -> str:
-    """The next turn of the editing agent, or a fresh agent in the same worktree:
-    what was asked, and the end of each failing check's output."""
-    failures = [
+def failure_blocks(
+    checks: list[tuple[str, list[str], CommandResult]],
+) -> list[str]:
+    """Prompt blocks for each failing check, showing the tail of its output."""
+    return [
         f"`{' '.join(argv)}` exited with {result.exit_code}"
         + (" (timed out)" if result.timed_out else "")
         + ":\n"
@@ -340,6 +339,13 @@ def _repair_prompt(
         for name, argv, result in checks
         if result.exit_code != 0
     ]
+
+
+def _repair_prompt(
+    request: str, checks: list[tuple[str, list[str], CommandResult]]
+) -> str:
+    """The next turn of the editing agent, or a fresh agent in the same worktree:
+    what was asked, and the end of each failing check's output."""
     return "\n\n".join(
         [
             "The service ran its checks on your change to auto-maintainer's own code, "
@@ -347,14 +353,14 @@ def _repair_prompt(
             "keeping to what was asked; if a check fails for a reason the change did not "
             "cause, say so.",
             f"What was asked:\n\n{request}",
-            *failures,
+            *failure_blocks(checks),
             "Run what failed again (the failing tests, Ruff, or the format check) "
             "before you end. " + CLOSING,
         ]
     )
 
 
-async def _sync_with_mirror(
+async def sync_with_mirror(
     ctx: PlaybookContext, path: Any, mirror: str
 ) -> tuple[list[str], CommandResult] | None:
     """Populate ``path/.venv`` from ``uv.lock`` through ``mirror`` without touching
@@ -382,11 +388,12 @@ async def _sync_with_mirror(
     return None
 
 
-async def _run_checks(
+async def run_checks(
     ctx: PlaybookContext, path: Any, *, mirror: str | None = None
 ) -> list[tuple[str, list[str], CommandResult]]:
+    """Run the code repository's Python checks (tests, lint, format) in ``path``."""
     if mirror:
-        failed = await _sync_with_mirror(ctx, path, mirror)
+        failed = await sync_with_mirror(ctx, path, mirror)
         if failed is not None:
             argv, result = failed
             return [("sync", argv, result)]
@@ -403,7 +410,7 @@ async def _run_checks(
 _DIGITS = re.compile(r"\d+(\.\d+)?")
 
 
-def _failures(checks: list[tuple[str, list[str], CommandResult]]) -> set[str]:
+def check_failures(checks: list[tuple[str, list[str], CommandResult]]) -> set[str]:
     """What the failing checks report, without their timings: the same set after a
     repair turn means the turn fixed nothing."""
     return {
@@ -416,7 +423,8 @@ def _failures(checks: list[tuple[str, list[str], CommandResult]]) -> set[str]:
     }
 
 
-def _failed(checks: list[tuple[str, list[str], CommandResult]]) -> list[str]:
+def failed_checks(checks: list[tuple[str, list[str], CommandResult]]) -> list[str]:
+    """Names of the checks that exited non-zero."""
     return [name for name, _, result in checks if result.exit_code != 0]
 
 
@@ -459,7 +467,8 @@ def _slug(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:40] or "change"
 
 
-def _check(name: str, command: str, result: CommandResult) -> str:
+def format_check(name: str, command: str, result: CommandResult) -> str:
+    """Format one check result as a Markdown list item for a PR or proposal body."""
     code = result.exit_code
     mark = "passed" if code == 0 else f"failed (exit {code})"
     tail = (result.stdout + result.stderr).strip()[-1500:]

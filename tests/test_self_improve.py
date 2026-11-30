@@ -786,13 +786,19 @@ async def test_conflicting_self_pr_resolves_docs_conflict_and_pushes_after_appro
     h.service.a.workspace.merge_conflicts = {  # type: ignore[attr-defined]
         "docs/design.md": "<<<<<<< HEAD\nour section\n=======\nmain's section\n>>>>>>> main\n"
     }
+    h.service.a.workspace.merge_clean = {  # type: ignore[attr-defined]
+        "README.md": "brought by main\n"
+    }
 
     def resolve(task: AgentTask) -> AgentResult:
         assert task.repo == CODE and "docs/design.md" in task.prompt
+        assert task.use_uv_cache is True
+        assert "AGENTS.md" in task.prompt
+        assert "Change nothing outside the conflicted files" not in task.prompt
+        assert "Do not run tests" not in task.prompt
         (Path(task.workdir) / "docs" / "design.md").write_text(
             "our section\nmain's section\n"
         )
-        (Path(task.workdir) / "README.md").write_text("brought by main\n")
         return AgentResult(
             runtime="codex",
             ok=True,
@@ -826,6 +832,12 @@ async def test_conflicting_self_pr_resolves_docs_conflict_and_pushes_after_appro
         assert payload["runtime"] == "codex"
         assert "docs/design.md" in payload["patch"]
         assert "README.md" not in payload["patch"]
+        assert "## Checks" in payload["body"]
+        assert (
+            TESTS in h.sandbox.runs
+            and LINT in h.sandbox.runs
+            and FORMAT in h.sandbox.runs
+        )
 
     async with _client(app, "walt") as walt:
         [seen] = [
@@ -913,6 +925,216 @@ async def test_conflicting_self_pr_resolves_steering_file_conflict_with_owner_ap
     [pushed] = h.service.a.publisher.published  # type: ignore[union-attr]
     assert pushed["repo"] == CODE and pushed["branch"] == "am/self/agents-46"
     assert pushed["resolved"] == {"AGENTS.md": "our rule\nmain's rule\n"}
+
+
+async def test_self_pr_merge_base_updates_non_conflicted_files_and_repairs_checks(
+    h: Harness, tmp_path: Path
+) -> None:
+    """For a conflicting self-improvement PR on ``code_repo``, failing checks go back
+    to the same agent session, edits to affected non-conflicted files (and deletions)
+    are included in ``code.update``, and untouched files cleanly brought by ``main``
+    stay out of the proposal."""
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=47,
+            head_ref="am/self/labs-47",
+            mergeable=Mergeable.CONFLICTING,
+        )
+    )
+    h.service.a.workspace.merge_conflicts = {  # type: ignore[attr-defined]
+        "src/labs.py": "<<<<<<< HEAD\nour lab\n=======\nmain's lab\n>>>>>>> main\n"
+    }
+    h.service.a.workspace.merge_clean = {  # type: ignore[attr-defined]
+        "README.md": "brought cleanly by main\n",
+        "tests/test_lab_sessions.py": "def test_session():\n    assert old_api()\n",
+        "tests/obsolete.py": "old test\n",
+    }
+
+    turns = 0
+
+    def resolve(task: AgentTask) -> AgentResult:
+        nonlocal turns
+        turns += 1
+        workdir = Path(task.workdir)
+        if turns == 1:
+            assert task.resume_session is None
+            (workdir / "src" / "labs.py").write_text("our lab + main's lab\n")
+            return AgentResult(
+                runtime="codex",
+                ok=True,
+                text="Resolved src/labs.py.",
+                session="sess-merge",
+            )
+        assert task.resume_session == "sess-merge"
+        assert "FAILED tests/test_lab_sessions.py::test_session" in task.prompt
+        (workdir / "tests" / "test_lab_sessions.py").write_text(
+            "def test_session():\n    assert new_api()\n"
+        )
+        (workdir / "tests" / "obsolete.py").unlink()
+        return AgentResult(
+            runtime="codex",
+            ok=True,
+            text="Updated tests/test_lab_sessions.py and removed tests/obsolete.py.",
+            session="sess-merge",
+        )
+
+    h.runner.on("fix", resolve)
+    # Round 1: tests fail (semantic mismatch in non-conflicted test file), ruff passes.
+    # Round 2: all checks pass.
+    h.sandbox.results = [
+        _failing("FAILED tests/test_lab_sessions.py::test_session"),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+    ]
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        started = await maria.post(
+            "/api/service/prs/47/merge-base", json={"agent": "codex"}
+        )
+        assert started.status_code == 200, started.text
+        await h.settle()
+        [proposal] = [
+            p for p in (await maria.get("/api/proposals")).json() if p["repo"] == CODE
+        ]
+        payload = proposal["action"]["action"]["payload"]
+        assert payload["resolved"] == {
+            "src/labs.py": "our lab + main's lab\n",
+            "tests/test_lab_sessions.py": "def test_session():\n    assert new_api()\n",
+        }
+        assert payload["deleted"] == ["tests/obsolete.py"]
+        assert payload["files"] == [
+            "src/labs.py",
+            "tests/obsolete.py",
+            "tests/test_lab_sessions.py",
+        ]
+        assert "src/labs.py" in payload["patch"]
+        assert "tests/test_lab_sessions.py" in payload["patch"]
+        assert "README.md" not in payload["patch"]
+        assert "## Checks" in payload["body"]
+        assert h.sandbox.runs.count(TESTS) == 2 and FORMAT in h.sandbox.runs
+        assert all(h.sandbox.untrusted)
+
+        approved = await maria.post(f"/api/proposals/{proposal['id']}/approve", json={})
+        assert approved.status_code == 200, approved.text
+        await h.settle()
+
+    [pushed] = h.service.a.publisher.published  # type: ignore[union-attr]
+    assert pushed["resolved"] == payload["resolved"]
+    assert pushed["deleted"] == ["tests/obsolete.py"]
+
+
+async def test_self_pr_merge_base_failing_checks_propose_no_code_update(
+    h: Harness, tmp_path: Path
+) -> None:
+    """When checks keep failing on a self-PR conflict resolution, no ``code.update``
+    is proposed and the job fails."""
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=48,
+            head_ref="am/self/labs-48",
+            mergeable=Mergeable.CONFLICTING,
+        )
+    )
+    h.service.a.workspace.merge_conflicts = {  # type: ignore[attr-defined]
+        "src/labs.py": "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n"
+    }
+
+    def resolve(task: AgentTask) -> AgentResult:
+        (Path(task.workdir) / "src" / "labs.py").write_text("a + b\n")
+        return AgentResult(runtime="codex", ok=True, text="Resolved.", session="s-fail")
+
+    h.runner.on("fix", resolve)
+    h.sandbox.results = [
+        CommandResult(exit_code=0),
+        _failing("E501 line too long"),
+        CommandResult(exit_code=0),
+    ] * (MAX_REPAIRS + 1)
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        res = await maria.post("/api/service/prs/48/merge-base")
+        assert res.status_code == 200, res.text
+        await h.settle()
+        proposals = [
+            p for p in (await maria.get("/api/proposals")).json() if p["repo"] == CODE
+        ]
+    assert proposals == []
+    assert h.service.a.publisher.published == []  # type: ignore[union-attr]
+    edits = [t for t in h.runner.tasks if t.kind == "fix"]
+    assert len(edits) == 2, "one repair turn, then stops when failures are unchanged"
+    [job] = [
+        j for j in await h.store.list_jobs(limit=100) if j.playbook == "merge_base"
+    ]
+    assert job.status == "failed" and "lint" in (job.error or "")
+
+
+async def test_self_pr_merge_base_syncs_through_pypi_mirror_when_configured(
+    h: Harness, tmp_path: Path
+) -> None:
+    """With ``system.pypi_mirror`` set, self-PR merge resolution passes mirror env to
+    the agent, mounts ``uv_cache``, and pre-syncs ``.venv`` through the mirror."""
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    mirror = "https://mirror.example/simple"
+    h.memory.files["config/service.yaml"] = f"system:\n  pypi_mirror: {mirror}\n"
+    await h.service.reload_settings()
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=49,
+            head_ref="am/self/mirror-49",
+            mergeable=Mergeable.CONFLICTING,
+        )
+    )
+    h.service.a.workspace.merge_conflicts = {  # type: ignore[attr-defined]
+        "src/labs.py": "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n"
+    }
+
+    def resolve(task: AgentTask) -> AgentResult:
+        (Path(task.workdir) / "src" / "labs.py").write_text("a + b\n")
+        return AgentResult(runtime="codex", ok=True, text="Resolved.")
+
+    h.runner.on("fix", resolve)
+    h.sandbox.results = [
+        _failing("not synced yet"),  # pre-agent: uv sync --frozen --offline
+        CommandResult(exit_code=0),  # uv venv --allow-existing .venv
+        CommandResult(exit_code=0),  # uv export --frozen ...
+        _failing("cache miss"),  # uv pip sync --offline ...
+        CommandResult(exit_code=0),  # uv pip sync --default-index <mirror> ...
+        CommandResult(exit_code=0),  # uv pip install --offline ...
+        CommandResult(exit_code=0),  # pre-checks: uv sync --frozen --offline
+        CommandResult(exit_code=0),  # TESTS
+        CommandResult(exit_code=0),  # LINT
+        CommandResult(exit_code=0),  # FORMAT
+    ]
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        res = await maria.post("/api/service/prs/49/merge-base")
+        assert res.status_code == 200, res.text
+        await h.settle()
+        [proposal] = [
+            p for p in (await maria.get("/api/proposals")).json() if p["repo"] == CODE
+        ]
+    assert proposal["action"]["action"]["kind"] == "code.update"
+    [task] = [t for t in h.runner.tasks if t.kind == "fix"]
+    assert task.use_uv_cache is True
+    assert task.env["UV_DEFAULT_INDEX"] == mirror
+    assert task.env["PIP_INDEX_URL"] == mirror
+    assert any(
+        cmd[:3] == ["uv", "pip", "sync"]
+        and "--offline" not in cmd
+        and "--default-index" in cmd
+        and mirror in cmd
+        for cmd in h.sandbox.runs
+    )
 
 
 def test_only_files_keeps_resolved_files_from_git_patches() -> None:

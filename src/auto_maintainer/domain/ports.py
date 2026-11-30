@@ -476,6 +476,12 @@ class Workspace(Protocol):
         the default branch afterward so no agent reads a PR's own."""
         ...
 
+    async def merge_edits(self, path: Any) -> MergeEdits:
+        """Files modified, created, or deleted in ``path`` since ``merge`` ran:
+        conflicted files plus any non-conflicted files changed afterward, excluding
+        files cleanly merged from the base branch untouched."""
+        ...
+
     async def archive(self, path: Any, ref: str, max_bytes: int = 200_000_000) -> str:
         """The files of ``ref`` as a gzipped tar, base64-encoded, for copying the code
         to a test machine without giving it any credentials.
@@ -516,6 +522,16 @@ class WorkChanges(BaseModel):
     files: list[str] = Field(default_factory=list)
 
 
+class MergeEdits(BaseModel):
+    """Files touched after ``Workspace.merge``: ``changed`` (existing files that
+    conflicted or were modified/added afterward), ``deleted`` (files removed
+    afterward), and ``patch`` (diff against the checkout's ``HEAD``)."""
+
+    changed: list[str] = Field(default_factory=list)
+    deleted: list[str] = Field(default_factory=list)
+    patch: str = ""
+
+
 @runtime_checkable
 class BranchPublisher(Protocol):
     """Puts a patch on a new branch of the service's own repository (actuator only)."""
@@ -531,10 +547,11 @@ class BranchPublisher(Protocol):
         *,
         merge_sha: str | None = None,
         resolved: dict[str, str] | None = None,
+        deleted: list[str] | None = None,
         push_to: str | None = None,
     ) -> str:
         """Apply ``patch`` on ``base_sha`` (or, with ``merge_sha``, merge that commit
-        into ``base_sha``, taking ``resolved`` for the files that conflict), commit it
+        into ``base_sha``, writing ``resolved`` and removing ``deleted``), commit it
         (as ``author``: name and email, else the service), and push ``branch`` of
         ``push_to`` (else ``repo``) without forcing; return the commit."""
         ...

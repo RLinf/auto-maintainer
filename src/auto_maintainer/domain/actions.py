@@ -517,9 +517,9 @@ class CodePrPayload(_Payload):
 
 class CodeUpdatePayload(_Payload):
     """Update a self-improvement PR on ``code_repo``: bring the base branch in through
-    the forge when clean, push ``merge_sha`` with ``resolved`` for a conflict
-    resolution, or apply and push ``patch`` onto its ``am/self/*`` branch after
-    owner approval."""
+    the forge when clean, push ``merge_sha`` with ``resolved`` (and any ``deleted``
+    files) for a conflict resolution, or apply and push ``patch`` onto its
+    ``am/self/*`` branch after owner approval."""
 
     base_ref: str = "main"
     title: str = ""
@@ -531,6 +531,7 @@ class CodeUpdatePayload(_Payload):
     merge_ref: str | None = None
     merge_sha: str | None = None
     resolved: dict[str, str] = Field(default_factory=dict)
+    deleted: list[str] = Field(default_factory=list)
     files: list[str] = Field(default_factory=list)
     runtime: str | None = None
     requested_by: str | None = None

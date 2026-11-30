@@ -1007,7 +1007,7 @@ class ExecRuntime:
                 ro=[*task.skill_dirs, *task.reference_dirs],
                 home_paths=self.home_paths,
                 home_source=self.account_home,
-                use_uv_cache=str(task.kind) == "self_improve",
+                use_uv_cache=str(task.kind) == "self_improve" or task.use_uv_cache,
             )
             invocation = Invocation(argv=prepared.argv, stdin=invocation.stdin)
             env = prepared.env

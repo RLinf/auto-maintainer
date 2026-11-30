@@ -166,6 +166,10 @@ class AgentTask(BaseModel):
     test machine session the agent works in, and some to report."""
     env: dict[str, str] = Field(default_factory=dict)
     """Extra environment for the subprocess, on top of the sandbox allowlist."""
+    use_uv_cache: bool = False
+    """Mount the shared ``uv`` package cache in the agent's container. Set only for
+    trusted tasks on ``code_repo`` (``self_improve`` and self-PR conflict resolution),
+    never for watched repositories."""
     repo: str | None = None
     pr: int | None = None
     """The PR the task is about, shown to reviewers next to the agent's questions."""

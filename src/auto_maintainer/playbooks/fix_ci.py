@@ -28,7 +28,7 @@ themselves, as for a review's findings.
 For an open self-improvement PR (``am/self/*``) on ``code_repo``, the service owner
 asks from the Service or Home page (``service_pr: true``). An agent diagnoses and
 fixes the failing CI jobs in a checkout of the PR's head, the playbook verifies the
-fix with the service's own checks (``self_improve._run_checks``, with up to
+fix with the service's own checks (``self_improve.run_checks``, with up to
 ``MAX_REPAIRS`` repair turns), and a passing fix is proposed as a ``code.update``
 action for the owner to review and push onto the ``am/self/*`` branch.
 
@@ -86,13 +86,13 @@ from .prompts import (
 from .review_session import earlier_work
 from .self_improve import (
     MAX_REPAIRS,
-    _check,
-    _failed,
-    _failures,
     _repair_prompt,
-    _run_checks,
-    _sync_with_mirror,
     _title,
+    check_failures,
+    failed_checks,
+    format_check,
+    run_checks,
+    sync_with_mirror,
 )
 
 
@@ -628,7 +628,7 @@ class FixCiPlaybook(Playbook):
         )
         try:
             if mirror:
-                await _sync_with_mirror(ctx, workdir, mirror)
+                await sync_with_mirror(ctx, workdir, mirror)
             prompt = "\n\n".join(
                 part
                 for part in [
@@ -678,7 +678,7 @@ class FixCiPlaybook(Playbook):
                         "summary": clip(account, 2000),
                     }
                 )
-            checks = await _run_checks(ctx, workdir, mirror=mirror)
+            checks = await run_checks(ctx, workdir, mirror=mirror)
             repairs = 0
             tried: set[str] = set()
             repair_request = (
@@ -686,10 +686,10 @@ class FixCiPlaybook(Playbook):
                 + ", ".join(sorted(names))
                 + (f"\n\nAdditional note from {by}: {note}" if note else "")
             )
-            while _failed(checks) and repairs < MAX_REPAIRS:
-                if repairs and _failures(checks) == tried:
+            while failed_checks(checks) and repairs < MAX_REPAIRS:
+                if repairs and check_failures(checks) == tried:
                     break
-                tried = _failures(checks)
+                tried = check_failures(checks)
                 repairs += 1
                 fixed = await ctx.ask(
                     AgentTask(
@@ -708,16 +708,16 @@ class FixCiPlaybook(Playbook):
                 work = fixed
                 account = checkout_paths(fixed.text.strip(), workdir) or account
                 await ctx.keep_work_session(work, workdir)
-                checks = await _run_checks(ctx, workdir, mirror=mirror)
-            if _failed(checks):
+                checks = await run_checks(ctx, workdir, mirror=mirror)
+            if failed_checks(checks):
                 changes = await ctx.workspace.changes(workdir)
-                failing = ", ".join(_failed(checks))
+                failing = ", ".join(failed_checks(checks))
                 tries = f"{repairs + 1} {'tries' if repairs else 'try'}"
                 return PlaybookResult(
                     failed=f"checks still fail after {tries}: {failing}",
                     result={
                         "files": changes.files,
-                        "failed": _failed(checks),
+                        "failed": failed_checks(checks),
                         "summary": clip(account, 2000),
                     },
                 )
@@ -775,7 +775,10 @@ class FixCiPlaybook(Playbook):
         lines += [
             "",
             "## Checks",
-            *(_check(name, " ".join(argv), result) for name, argv, result in checks),
+            *(
+                format_check(name, " ".join(argv), result)
+                for name, argv, result in checks
+            ),
             "",
             f"For #{pr.number}, from its CI at {short_sha(pr.head_sha)}.",
         ]

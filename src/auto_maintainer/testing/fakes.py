@@ -48,6 +48,7 @@ from ..domain.ports import (
     DeployResult,
     GpuStatus,
     MergeAttempt,
+    MergeEdits,
     ReviewCommentSpec,
     UpdateStatus,
     WorkChanges,
@@ -793,6 +794,9 @@ class FakeWorkspace:
         self.merge_conflicts: dict[str, str] = {}
         """Files a merge conflicts in, with their content (conflict markers included),
         written into the worktree by ``merge``."""
+        self.merge_clean: dict[str, str] = {}
+        """Non-conflicted files brought cleanly by the merged branch, written into the
+        worktree by ``merge`` before the agent runs."""
         self.merged: list[str] = []
         self.applied: list[tuple[Path, str]] = []
         self.merge_sides: dict[str, ConflictSides] = {}
@@ -801,6 +805,7 @@ class FakeWorkspace:
         """Conflicted files that steer coding agents (``MergeAttempt.steering``)."""
         self.merge_allow_steering: list[bool] = []
         """``allow_steering`` argument passed to each ``merge`` call."""
+        self._merge_baseline: dict[Path, dict[str, str]] = {}
 
     async def prepare(
         self,
@@ -826,7 +831,9 @@ class FakeWorkspace:
         return text[:max_bytes]
 
     async def release(self, path: Any) -> None:
-        self.released.append(Path(path))
+        p = Path(path)
+        self._merge_baseline.pop(p, None)
+        self.released.append(p)
 
     async def merge_base(self, path: Any, a: str, b: str) -> str | None:
         return "b" * 40
@@ -834,10 +841,22 @@ class FakeWorkspace:
     async def merge(
         self, path: Any, branch: str, *, allow_steering: bool = False
     ) -> MergeAttempt:
+        p = Path(path)
         self.merged.append(branch)
         self.merge_allow_steering.append(allow_steering)
+        for name, text in self.merge_clean.items():
+            target = p / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        self._merge_baseline[p] = {
+            str(f.relative_to(p)): f.read_text()
+            for f in p.rglob("*")
+            if f.is_file()
+            and ".git" not in f.parts
+            and str(f.relative_to(p)) not in self.merge_conflicts
+        }
         for name, text in self.merge_conflicts.items():
-            target = Path(path) / name
+            target = p / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text)
         return MergeAttempt(
@@ -849,6 +868,25 @@ class FakeWorkspace:
             },
             steering=list(self.merge_steering),
         )
+
+    async def merge_edits(self, path: Any) -> MergeEdits:
+        p = Path(path)
+        changes = await self.changes(p)
+        before = self._merge_baseline.get(p)
+        if before is None:
+            return MergeEdits(changed=changes.files, patch=changes.patch)
+        current = {
+            str(f.relative_to(p)): f.read_text()
+            for f in p.rglob("*")
+            if f.is_file() and ".git" not in f.parts
+        }
+        changed = sorted(
+            name
+            for name, text in current.items()
+            if name not in before or before[name] != text
+        )
+        deleted = sorted(name for name in before if name not in current)
+        return MergeEdits(changed=changed, deleted=deleted, patch=changes.patch)
 
     async def archive(self, path: Any, ref: str, max_bytes: int = 200_000_000) -> str:
         return base64.b64encode(f"code at {ref}".encode()).decode("ascii")
@@ -901,6 +939,7 @@ class FakePublisher:
         *,
         merge_sha: str | None = None,
         resolved: dict[str, str] | None = None,
+        deleted: list[str] | None = None,
         push_to: str | None = None,
     ) -> str:
         self.published.append(
@@ -913,6 +952,7 @@ class FakePublisher:
                 "author": author,
                 "merge_sha": merge_sha,
                 "resolved": resolved or {},
+                "deleted": list(deleted or ()),
                 "push_to": push_to or repo,
             }
         )
