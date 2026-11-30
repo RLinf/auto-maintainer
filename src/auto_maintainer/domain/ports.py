@@ -435,13 +435,17 @@ class Workspace(Protocol):
         sha: str,
         default_branch: str,
         at: Path | None = None,
+        *,
+        reuse: bool = False,
     ) -> Any:
-        """Check out ``sha`` in a fresh worktree from the service's mirror and return its path.
+        """Check out ``sha`` in a worktree from the service's mirror and return its path.
 
         Agent instruction files and skills are replaced with their default-branch
         versions, so a PR cannot change how it is reviewed. ``at``: the path to use,
         when it is free (a checkout released earlier, whose agent session is taken up
-        there); otherwise a new one.
+        there); otherwise a new one. With ``reuse=True``, an existing valid worktree
+        at ``at`` for ``repo`` at ``sha`` is kept in place and re-registered as held
+        so a resumed job mounts the exact same working directory.
         """
         ...
 

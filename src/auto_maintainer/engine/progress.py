@@ -97,6 +97,7 @@ class JobProgress:
                     "runtime": runtime,
                     "session": str(event.data.get("session") or ""),
                     "run": task.id,
+                    "workdir": str(task.workdir),
                     "lab_session": bool(task.lab_session),
                     "at": self.clock.now().isoformat(),
                 },

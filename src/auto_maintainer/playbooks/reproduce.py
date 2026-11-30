@@ -560,68 +560,74 @@ class ReproducePlaybook(Playbook):
         profile = ctx.require_profile()
         machine = ctx.service.machines.get(lab)
         info = await ctx.forge.get_repo(pr.repo)
-        workdir = await ctx.workspace.prepare(
+        workdir = await ctx.prepare_workdir(
             pr.repo,
             pr.number,
             record.action.head_sha or pr.head_sha,
             info.default_branch,
         )
-        note = str(request.payload.get("note") or "").strip()
-        brief = (
-            "The reviewer's brief, which you follow:\n"
-            + untrusted("review.brief", payload.brief, 8_000)
-            if payload.brief
-            else ""
-        )
-        asked = (
-            "\n".join(x for x in (ALONGSIDE, brief) if x)
-            if request.payload.get("alongside")
-            else brief
-            if brief
-            else f"{by} asked for this reproduction"
-            + (
-                "; what they want checked:\n"
-                + untrusted("maintainer.note", note, 2_000)
-                if note
-                else ": reproduce what the PR adds or claims, as your skill says."
-            )
-        )
-        session_limit = payload.timeout_seconds or (
-            time_limit(machine, profile.labs.get(lab)) if machine else 3600
-        )
-        prompt = "\n\n".join(
-            part
-            for part in [
-                SESSION.format(
-                    number=pr.number,
-                    repo=pr.repo,
-                    lab=lab,
-                    skill=SKILL.format(
-                        path=review_skill_path(profile, ctx.service.skills_dir, workdir)
-                    ),
-                    asked=asked,
-                    gpus=GPUS,
-                    persistence=PERSISTENCE,
-                    public_language=profile.languages.public,
-                ),
-                ASK.format(by=by) if by else "",
-                work_lessons_block(await ctx.knowledge.agent_lessons(pr.repo, [lab])),
-                machine_facts(
-                    lab,
-                    machine.description if machine else "",
-                    held_gpus(record.external_ref),
-                    setup_lines(machine, profile.labs.get(lab)) if machine else None,
-                    session_limit // 60,
-                    machine.suited_for if machine else "",
-                ),
-                await earlier_work(ctx, pr),
-                pr_block(pr),
-                schema_hint(ReproReport.model_json_schema()),
-            ]
-            if part
-        )
         answer = None
         try:
+            note = str(request.payload.get("note") or "").strip()
+            brief = (
+                "The reviewer's brief, which you follow:\n"
+                + untrusted("review.brief", payload.brief, 8_000)
+                if payload.brief
+                else ""
+            )
+            asked = (
+                "\n".join(x for x in (ALONGSIDE, brief) if x)
+                if request.payload.get("alongside")
+                else brief
+                if brief
+                else f"{by} asked for this reproduction"
+                + (
+                    "; what they want checked:\n"
+                    + untrusted("maintainer.note", note, 2_000)
+                    if note
+                    else ": reproduce what the PR adds or claims, as your skill says."
+                )
+            )
+            session_limit = payload.timeout_seconds or (
+                time_limit(machine, profile.labs.get(lab)) if machine else 3600
+            )
+            prompt = "\n\n".join(
+                part
+                for part in [
+                    SESSION.format(
+                        number=pr.number,
+                        repo=pr.repo,
+                        lab=lab,
+                        skill=SKILL.format(
+                            path=review_skill_path(
+                                profile, ctx.service.skills_dir, workdir
+                            )
+                        ),
+                        asked=asked,
+                        gpus=GPUS,
+                        persistence=PERSISTENCE,
+                        public_language=profile.languages.public,
+                    ),
+                    ASK.format(by=by) if by else "",
+                    work_lessons_block(
+                        await ctx.knowledge.agent_lessons(pr.repo, [lab])
+                    ),
+                    machine_facts(
+                        lab,
+                        machine.description if machine else "",
+                        held_gpus(record.external_ref),
+                        setup_lines(machine, profile.labs.get(lab))
+                        if machine
+                        else None,
+                        session_limit // 60,
+                        machine.suited_for if machine else "",
+                    ),
+                    await earlier_work(ctx, pr),
+                    pr_block(pr),
+                    schema_hint(ReproReport.model_json_schema()),
+                ]
+                if part
+            )
             answer = await ctx.ask(
                 AgentTask(
                     kind=TaskKind.REPRODUCE,
@@ -644,10 +650,10 @@ class ReproducePlaybook(Playbook):
                 ReproReport,
             )
         finally:
-            await ctx.workspace.release(workdir)
             keep = keeps_session(ctx, answer) and (
                 answer is None or answer.error_kind != "timeout"
             )
+            await ctx.release_workdir(workdir, keep=keep)
             if keep:
                 await ctx.lab_sessions.stop_processes(session_id)
                 closed = None
@@ -817,9 +823,10 @@ class ReproducePlaybook(Playbook):
         what, field = names(kind)
         model = answer_model(kind)
         info = await ctx.forge.get_repo(pr.repo)
-        workdir = await ctx.workspace.prepare(
+        workdir = await ctx.prepare_workdir(
             pr.repo, pr.number, head, info.default_branch
         )
+        answer = None
         try:
             diff = await ctx.workspace.diff(
                 workdir, f"origin/{info.default_branch}", head
@@ -865,7 +872,7 @@ class ReproducePlaybook(Playbook):
                 model,
             )
         finally:
-            await ctx.workspace.release(workdir)
+            await ctx.release_workdir(workdir, keep=keeps_session(ctx, answer))
         if not answer.ok or answer.structured is None:
             return None
         new_payload = apply_revision(

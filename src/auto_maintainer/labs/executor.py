@@ -378,6 +378,7 @@ class LabSession:
             "deadline": self.deadline.isoformat(),
             "idle_limit": self.idle_limit,
             "hard_deadline": (self.hard_deadline or self.deadline).isoformat(),
+            "active": self.active_commands > 0,
             "job": self.job,
             "ready": self.ready,
             "worktree": self.worktree,
@@ -675,15 +676,18 @@ class LabExecutor:
                             },
                             timeout=120,
                         )
+                        base_ok = "base" not in payload.sides
                         if "base" in payload.sides and base_sha:
-                            await host.run(
+                            base_res = await host.run(
                                 f"git --git-dir {shlex.quote(mirror)} worktree add -q --detach "
                                 f"{shlex.quote(run_dir + '/base')} {shlex.quote(base_sha)}",
                                 timeout=300,
                             )
-                        session.worktree = head_wt
-                        session.mirror = mirror
-                        used_git = True
+                            base_ok = base_res.exit_code == 0
+                        if base_ok:
+                            session.worktree = head_wt
+                            session.mirror = mirror
+                            used_git = True
 
             if not used_git:
                 # Archive fallback (fakes, non-git machines, or when git mirror sync is unavailable).
@@ -826,6 +830,8 @@ class LabExecutor:
         if task is not None:
             session.running_tasks.add(task)
         session.active_commands += 1
+        with contextlib.suppress(Exception):
+            await self._save(session)
         start_wait = time.monotonic()
         locked = False
         try:
@@ -923,10 +929,17 @@ class LabExecutor:
             until = min(now + timedelta(seconds=max(0, wait_seconds)), cap)
             waited = False
             session.active_commands += 1
+            last_saved = now
+            with contextlib.suppress(Exception):
+                await self._save(session)
             try:
                 while not session.closed:
                     cur = self.clock.now()
                     session.slide(cur)
+                    if (cur - last_saved).total_seconds() >= SLIDE_SAVE_INTERVAL:
+                        last_saved = cur
+                        with contextlib.suppress(Exception):
+                            await self._save(session)
                     idle = await self.idle_gpus(session.lab)
                     if len(idle) >= count or cur >= until:
                         session.gpus = idle
@@ -1337,10 +1350,24 @@ class LabExecutor:
         self, session_id: str, record: dict[str, Any], now: datetime
     ) -> LabSession | None:
         """The session ``record`` describes, under a new token, when it can go on:
-        its code was on the machine and it has a minute or more left."""
+        its code was on the machine and it has a minute or more left. A session that
+        had an active command or GPU wait when the service restarted slides its idle
+        deadline from ``now`` up to ``hard_deadline``."""
         try:
             deadline = datetime.fromisoformat(str(record["deadline"]))
-            if not record.get("ready") or deadline <= now + timedelta(minutes=1):
+            idle_limit = int(record.get("idle_limit") or 1800)
+            hard_deadline = (
+                datetime.fromisoformat(str(record["hard_deadline"]))
+                if record.get("hard_deadline")
+                else deadline
+            )
+            if not record.get("ready") or hard_deadline <= now + timedelta(minutes=1):
+                return None
+            if record.get("active"):
+                deadline = min(
+                    hard_deadline, max(deadline, now + timedelta(seconds=idle_limit))
+                )
+            elif deadline <= now + timedelta(minutes=1):
                 return None
             session = LabSession(
                 id=str(record.get("id") or session_id),
@@ -1356,10 +1383,8 @@ class LabExecutor:
                 before=list(record.get("before") or []),
                 forbid=list(record.get("forbid") or []),
                 deadline=deadline,
-                idle_limit=int(record.get("idle_limit") or 1800),
-                hard_deadline=datetime.fromisoformat(str(record["hard_deadline"]))
-                if record.get("hard_deadline")
-                else deadline,
+                idle_limit=idle_limit,
+                hard_deadline=hard_deadline,
                 job=record.get("job"),
                 ready=True,
                 worktree=record.get("worktree"),

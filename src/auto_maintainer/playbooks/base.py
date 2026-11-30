@@ -56,7 +56,7 @@ from ..domain.ports import (
     Workspace,
 )
 from ..domain.profile import RepoProfile, Route
-from ..domain.progress import agent_session_key, work_session_key
+from ..domain.progress import agent_session_key, job_workdir_key, work_session_key
 from ..domain.records import Job
 from ..domain.review import ReviewClassification, classify_review_state
 from ..domain.settings import KEEPS_OWN_PRIMARY, LabMachine
@@ -244,9 +244,9 @@ class DraftEditor(Protocol):
     ) -> int: ...
 
 
-RESUMED = """The service restarted while you were working on this task. This is the same session: go on from where you were. Whatever was still running when the service stopped was stopped; run it again if you need its result.{lab} Finish the task; it follows as it was first given."""
+RESUMED = """The service restarted while you were working on this task. This is the same session: go on from where you were. Whatever was still running when the service stopped was stopped; run it again if you need its result.{workdir}{lab} Finish the task; it follows as it was first given."""
 
-LAB_KEPT = " Your session on the test machine is still open: its folders, environments, and files are as you left them, and `lab` works as before."
+LAB_KEPT = " Your session on the test machine is still open: its folders (`head`, `base`, and `$AM_LAB_KEEP`), environments, and files are as you left them, and `lab` works as before (run `lab --info` for paths and remaining time)."
 
 STARTED_OVER = """An earlier agent worked on this task in this session on the test machine until the service restarted. The session's folders keep what it made (environments, downloads, builds): look at what is there before you repeat a step."""
 
@@ -387,12 +387,24 @@ class PlaybookContext:
             )
         earlier = await self._cut_off(task.kind)
         if earlier is not None:
+            old_workdir = str(earlier.get("workdir") or "")
+            cur_workdir = str(task.workdir)
+            if old_workdir and old_workdir != cur_workdir:
+                workdir_note = (
+                    f" Your local working directory is now `{cur_workdir}` "
+                    f"(the previous path `{old_workdir}` is no longer available; "
+                    f"run local commands in `{cur_workdir}`)."
+                )
+            else:
+                workdir_note = f" Your local working directory is `{cur_workdir}`."
             kept = LAB_KEPT if task.lab_session else ""
             resumed = await self.agents.run(
                 task.model_copy(
                     update={
                         "resume_session": earlier["session"],
-                        "prompt": RESUMED.format(lab=kept) + "\n\n" + task.prompt,
+                        "prompt": RESUMED.format(workdir=workdir_note, lab=kept)
+                        + "\n\n"
+                        + task.prompt,
                     }
                 ),
                 route.model_copy(
@@ -408,6 +420,46 @@ class PlaybookContext:
                     update={"prompt": STARTED_OVER + "\n\n" + task.prompt}
                 )
         return await self.agents.run(task, route, output_model)
+
+    async def prepare_workdir(
+        self, repo: str, number: int | None, sha: str, default_branch: str
+    ) -> Path:
+        """Prepare or reuse this job's checkout worktree at ``sha``, recording it
+        under ``job_workdir_key`` so restarts and retries remount the same path and
+        disk cleanup never removes it while the job is active."""
+        key = job_workdir_key(self.job.id)
+        saved = await self.store.get_state(key)
+        at: Path | None = None
+        if isinstance(saved, dict) and saved.get("path"):
+            saved_path = Path(str(saved["path"]))
+            if saved.get("repo") == repo and saved.get("sha") == sha:
+                at = saved_path
+            else:
+                await self.workspace.release(saved_path)
+        if at is not None:
+            path = Path(
+                await self.workspace.prepare(
+                    repo, number, sha, default_branch, at=at, reuse=True
+                )
+            )
+        else:
+            path = Path(await self.workspace.prepare(repo, number, sha, default_branch))
+        await self.store.set_state(
+            key,
+            {"path": str(path), "repo": repo, "number": number, "sha": sha},
+        )
+        return path
+
+    async def release_workdir(self, workdir: object, *, keep: bool = False) -> None:
+        """Release this job's checkout worktree unless ``keep`` preserves it for a
+        restart or retry."""
+        if keep:
+            return
+        await self.workspace.release(workdir)
+        key = job_workdir_key(self.job.id)
+        saved = await self.store.get_state(key)
+        if isinstance(saved, dict) and saved.get("path") == str(workdir):
+            await self.store.set_state(key, None)
 
     async def keep_work_session(self, answer: AgentResult, workdir: object) -> None:
         """Keep the session ``answer``'s agent finished the job's work in, with the

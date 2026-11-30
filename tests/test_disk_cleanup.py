@@ -28,6 +28,7 @@ import pytest
 
 from auto_maintainer.agents.registry import ADAPTERS
 from auto_maintainer.agents.retention import prune_agent_files
+from auto_maintainer.domain.progress import job_workdir_key
 from auto_maintainer.domain.records import ChatMessage, ChatThread, Job, JobStatus
 from auto_maintainer.store import sqlite
 from auto_maintainer.testing.harness import Harness
@@ -240,3 +241,90 @@ def test_session_paths_lie_in_the_clis_own_home_paths() -> None:
                 name,
                 pattern,
             )
+
+
+async def test_clean_disk_keeps_active_job_worktrees_and_releases_terminal_ones(
+    harness: Harness,
+) -> None:
+    """``clean_disk`` never removes checkouts held by queued, running, or waiting
+    jobs, and cleans up any leftover worktree recorded for a terminal job."""
+    h = harness
+    now = h.clock.now()
+    paths: dict[str, Path] = {}
+    for name, status in [
+        ("queued", JobStatus.QUEUED),
+        ("running", JobStatus.RUNNING),
+        ("waiting", JobStatus.WAITING),
+        ("done", JobStatus.DONE),
+    ]:
+        job = Job(
+            id=f"job_{name}",
+            playbook="reproduce",
+            key=f"reproduce:acme/widget#42:{name}",
+            repo="acme/widget",
+            number=42,
+            pool="agent",
+            status=status,
+            created_at=now,
+            updated_at=now,
+        )
+        await h.store.upsert_job(job)
+        path = Path(f"/data/repos/acme/widget/pr-42-{name}")
+        paths[name] = path
+        await h.store.set_state(
+            job_workdir_key(job.id),
+            {"path": str(path), "repo": "acme/widget", "number": 42, "sha": "a" * 40},
+        )
+
+    kept: list[frozenset[Path]] = []
+
+    async def cleanup(keep: frozenset[Path]) -> None:
+        kept.append(keep)
+
+    h.service.a.cleanup = cleanup
+    await h.service.clean_disk()
+
+    assert kept == [frozenset({paths["queued"], paths["running"], paths["waiting"]})]
+    assert h.service.a.workspace.released == [paths["done"]]  # type: ignore[attr-defined]
+    assert await h.store.get_state(job_workdir_key("job_done")) is None
+    assert await h.store.get_state(job_workdir_key("job_running")) is not None
+
+
+async def test_prepare_reuse_keeps_existing_worktree_and_protects_it_from_sweep(
+    tmp_path: Path,
+) -> None:
+    """After a restart, ``GitWorkspace.prepare(..., at=path, reuse=True)`` keeps
+    an existing valid worktree at ``sha`` in place, re-holds it against ``sweep``,
+    and recreates it at the same path if it was removed."""
+    forge = tmp_path / "forge"
+    upstream = forge / "acme" / "widget.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(upstream))
+    work = tmp_path / "work"
+    git(tmp_path, "clone", "-q", str(upstream), str(work))
+    (work / "a.txt").write_text("a\n")
+    git(work, "add", ".")
+    git(work, "commit", "-q", "-m", "seed")
+    git(work, "push", "-q", "origin", "HEAD:main")
+    sha = git(work, "rev-parse", "HEAD")
+
+    data = tmp_path / "data"
+    before = GitWorkspace(data, forge_url=f"file://{forge}")
+    kept = await before.prepare("acme/widget", None, sha, "main")
+    (kept / "notes.txt").write_text("in-progress")
+    age(kept, 2)
+
+    # Fresh GitWorkspace after a service restart reuses ``kept`` in place.
+    after = GitWorkspace(data, forge_url=f"file://{forge}")
+    reused = await after.prepare("acme/widget", None, sha, "main", at=kept, reuse=True)
+    assert reused == kept
+    assert (reused / "notes.txt").read_text() == "in-progress"
+    assert await after.sweep(set(), older_than=timedelta(days=1)) == 0
+    assert kept.is_dir()
+
+    # If the worktree had vanished, ``reuse=True`` recreates it at the same path.
+    await after.release(kept)
+    assert not kept.exists()
+    recreated = await after.prepare(
+        "acme/widget", None, sha, "main", at=kept, reuse=True
+    )
+    assert recreated == kept and recreated.is_dir()
