@@ -1345,3 +1345,186 @@ async def test_self_improve_syncs_through_pypi_mirror_when_configured(
         TESTS in h.sandbox.runs and LINT in h.sandbox.runs and FORMAT in h.sandbox.runs
     )
     assert len(h.forge.writes_of("create_service_pr")) == 1
+
+
+async def test_service_prs_cache_invalidates_on_code_actions(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Completing ``code.pr``, ``code.update``, or ``code.merge`` immediately drops
+    the ``service_prs`` cache so the next ``GET /api/service`` reads live PR state."""
+    from auto_maintainer.domain.snapshot import (
+        CheckConclusion,
+        CheckRun,
+        CheckStatus,
+        PrState,
+    )
+
+    h.runner.on("self_improve", _implement)
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        # Warm the cache with no open PRs.
+        initial = (await maria.get("/api/service")).json()
+        assert initial["prs"] == []
+        assert ("service_prs", CODE) in h.service._views
+
+        # 1. code.pr opens a PR on the forge and invalidates service_prs immediately.
+        await _improve(h)
+        assert ("service_prs", CODE) not in h.service._views
+        [created] = h.forge.writes_of("create_service_pr")
+        pr_num = created["number"]
+        h.forge.put_pr(
+            make_pr(
+                repo=CODE,
+                number=pr_num,
+                head_ref=created["head"],
+                sha="1" * 40,
+                checks=[
+                    CheckRun(
+                        id=1,
+                        name="Tests",
+                        workflow="CI",
+                        run_id=1,
+                        status=CheckStatus.IN_PROGRESS,
+                    )
+                ],
+            )
+        )
+        after_pr = (await maria.get("/api/service")).json()
+        assert [p["number"] for p in after_pr["prs"]] == [pr_num]
+        assert after_pr["prs"][0]["ci_status"] == "pending"
+        assert ("service_prs", CODE) in h.service._views
+
+        # 2. code.update updates the PR branch and invalidates service_prs immediately.
+        res = await maria.post(f"/api/service/prs/{pr_num}/merge-base")
+        assert res.status_code == 200, res.text
+        await h.settle()
+        assert ("service_prs", CODE) not in h.service._views
+        h.forge.put_pr(
+            make_pr(
+                repo=CODE,
+                number=pr_num,
+                head_ref=created["head"],
+                sha="2" * 40,
+                checks=[
+                    CheckRun(
+                        id=2,
+                        name="Tests",
+                        workflow="CI",
+                        run_id=2,
+                        status=CheckStatus.COMPLETED,
+                        conclusion=CheckConclusion.SUCCESS,
+                    )
+                ],
+            )
+        )
+        after_update = (await maria.get("/api/service")).json()
+        assert after_update["prs"][0]["head_sha"] == "2" * 40
+        assert after_update["prs"][0]["ci_status"] == "passed"
+        assert after_update["prs"][0]["ready_to_merge"] is True
+        assert ("service_prs", CODE) in h.service._views
+
+        # 3. code.merge merges the PR and invalidates service_prs immediately.
+        merged = await maria.post(f"/api/service/prs/{pr_num}/merge")
+        assert merged.status_code == 200, merged.text
+        await h.settle()
+        assert ("service_prs", CODE) not in h.service._views
+        h.forge.put_pr(
+            make_pr(
+                repo=CODE,
+                number=pr_num,
+                head_ref=created["head"],
+                state=PrState.MERGED,
+            )
+        )
+        after_merge = (await maria.get("/api/service")).json()
+        assert after_merge["prs"] == []
+
+
+async def test_service_endpoint_avoids_stale_prs_and_supports_refresh(
+    h: Harness, tmp_path: Path
+) -> None:
+    """``GET /api/service`` waits for fresh PR data once its short cache expires
+    (never serving stale entries up to ``VIEW_STALE_LIMIT``), and ``?refresh=true``
+    bypasses the cache immediately and refreshes updater status."""
+    from auto_maintainer.domain.snapshot import (
+        CheckConclusion,
+        CheckRun,
+        CheckStatus,
+        Mergeable,
+    )
+
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=60,
+            head_ref="am/self/sync-60",
+            mergeable=Mergeable.UNKNOWN,
+            checks=[
+                CheckRun(
+                    id=1,
+                    name="Tests",
+                    workflow="CI",
+                    run_id=10,
+                    status=CheckStatus.IN_PROGRESS,
+                )
+            ],
+        )
+    )
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        first = (await maria.get("/api/service")).json()
+        assert first["prs"][0]["ci_status"] == "pending"
+        assert first["prs"][0]["mergeable"] == "UNKNOWN"
+
+        # Update PR on forge while still inside the 10-second cache window.
+        h.forge.put_pr(
+            make_pr(
+                repo=CODE,
+                number=60,
+                head_ref="am/self/sync-60",
+                mergeable=Mergeable.MERGEABLE,
+                checks=[
+                    CheckRun(
+                        id=1,
+                        name="Tests",
+                        workflow="CI",
+                        run_id=10,
+                        status=CheckStatus.COMPLETED,
+                        conclusion=CheckConclusion.SUCCESS,
+                    )
+                ],
+            )
+        )
+        # Normal request within the short window reuses cache; ?refresh=true reads live.
+        cached = (await maria.get("/api/service")).json()
+        assert cached["prs"][0]["ci_status"] == "pending"
+        refreshed = (await maria.get("/api/service?refresh=true")).json()
+        assert refreshed["prs"][0]["ci_status"] == "passed"
+        assert refreshed["prs"][0]["mergeable"] == "MERGEABLE"
+        assert refreshed["prs"][0]["ready_to_merge"] is True
+        assert h.service.a.updater.status_refreshes == 1  # type: ignore[union-attr]
+
+        # Update PR again and advance past the cache window (still well under VIEW_STALE_LIMIT):
+        # /api/service returns the fresh state on that request rather than stale data.
+        h.forge.put_pr(
+            make_pr(
+                repo=CODE,
+                number=60,
+                head_ref="am/self/sync-60",
+                mergeable=Mergeable.CONFLICTING,
+                checks=[
+                    CheckRun(
+                        id=1,
+                        name="Tests",
+                        workflow="CI",
+                        run_id=10,
+                        status=CheckStatus.COMPLETED,
+                        conclusion=CheckConclusion.SUCCESS,
+                    )
+                ],
+            )
+        )
+        h.clock.advance(seconds=15)
+        after_expiry = (await maria.get("/api/service")).json()
+        assert after_expiry["prs"][0]["conflicting"] is True
+        assert after_expiry["prs"][0]["ready_to_merge"] is False

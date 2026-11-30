@@ -3061,6 +3061,11 @@ const zh: Record<string, string> = {
   "CI checks failed": "CI 检查失败",
   "CI checks are still running": "CI 检查仍在运行",
   "Waiting for CI checks to pass": "等待 CI 检查通过",
+  Refresh: "刷新",
+  "Refreshing…": "刷新中…",
+  "Read the service repository's PRs and commits from GitHub now": "立即从 GitHub 读取服务仓库的 PR 和提交",
+  "Service status refreshed": "已刷新服务状态",
+  "Could not refresh service status": "无法刷新服务状态",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

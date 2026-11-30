@@ -4,6 +4,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { openJob } from "./openJob";
+import { serviceNeedsPoll } from "./prActions";
 import {
   api,
   type AgentQuestion,
@@ -105,8 +106,17 @@ export function useMemoryChanges(enabled = true) {
   });
 }
 
+/** How often ``useService`` polls while a self-improvement PR has running CI or
+ * pending mergeability, since ``code_repo`` is not polled by the repository poller. */
+export const SERVICE_POLL_MS = 15_000;
+
 export function useService(enabled = true) {
-  return useQuery({ queryKey: ["service"], queryFn: () => api.get<ServiceView>("/api/service"), enabled });
+  return useQuery({
+    queryKey: ["service"],
+    queryFn: () => api.get<ServiceView>("/api/service"),
+    enabled,
+    refetchInterval: (query) => (serviceNeedsPoll(query.state.data?.prs) ? SERVICE_POLL_MS : false),
+  });
 }
 
 export function useSettings(enabled = true) {

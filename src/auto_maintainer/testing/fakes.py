@@ -968,8 +968,11 @@ class FakeUpdater:
         self.tested: list[bool] = []
         """Whether each deploy ran the tests here."""
         self.fail = False
+        self.status_refreshes = 0
 
-    async def status(self) -> UpdateStatus:
+    async def status(self, *, refresh: bool = False) -> UpdateStatus:
+        if refresh:
+            self.status_refreshes += 1
         return UpdateStatus(
             running_sha=self.running,
             branch="main",

@@ -94,6 +94,77 @@ async def test_a_page_does_not_wait_for_what_it_showed_a_moment_ago(
         await h.close()
 
 
+async def test_view_cached_without_stale_window_waits_for_fresh_read(
+    tmp_path: Path,
+) -> None:
+    """With ``stale_seconds=0``, an expired entry waits for the fresh read instead of
+    serving stale data; a read started after ``forget_views`` does not join one that
+    started before the drop."""
+    h = await build_demo(tmp_path)
+    try:
+        values = iter(["v1", "v2", "v3"])
+        release_first_refresh = asyncio.Event()
+        started_first_refresh = asyncio.Event()
+        calls = 0
+
+        async def read() -> str:
+            nonlocal calls
+            calls += 1
+            val = next(values)
+            if calls == 2:
+                started_first_refresh.set()
+                await release_first_refresh.wait()
+            return val
+
+        assert (
+            await h.service.view_cached(
+                ("service_prs", "o/r"), read, seconds=10, stale_seconds=0
+            )
+            == "v1"
+        )
+        # Within the cache window, the kept value is returned without another read.
+        assert (
+            await h.service.view_cached(
+                ("service_prs", "o/r"), read, seconds=10, stale_seconds=0
+            )
+            == "v1"
+        )
+        assert calls == 1
+
+        # Past the cache window, stale_seconds=0 waits for the fresh read instead of returning v1.
+        h.clock.advance(seconds=11)
+        pending = asyncio.create_task(
+            h.service.view_cached(
+                ("service_prs", "o/r"), read, seconds=10, stale_seconds=0
+            )
+        )
+        await asyncio.wait_for(started_first_refresh.wait(), 1)
+        assert not pending.done(), "waits for fresh read rather than returning stale v1"
+
+        # If the cache is invalidated while that read is in flight, a new caller starts a
+        # fresh read instead of joining the pre-invalidation one.
+        h.service.forget_views("service_prs")
+        fresh = await asyncio.wait_for(
+            h.service.view_cached(
+                ("service_prs", "o/r"), read, seconds=10, stale_seconds=0
+            ),
+            1,
+        )
+        assert fresh == "v3"
+        release_first_refresh.set()
+        assert await asyncio.wait_for(pending, 1) == "v2"
+        # The older read does not overwrite the fresher v3 entry.
+        assert (
+            await h.service.view_cached(
+                ("service_prs", "o/r"), read, seconds=10, stale_seconds=0
+            )
+            == "v3"
+        )
+        assert calls == 3
+    finally:
+        await h.close()
+
+
 async def test_pr_list_batches_approver_permissions_and_negative_codeowners(
     tmp_path: Path,
 ) -> None:
