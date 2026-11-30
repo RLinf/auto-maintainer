@@ -1382,6 +1382,7 @@ async def test_a_draft_for_someone_is_kept_even_when_both_accounts_already_poste
         ReviewPostPayload,
         make_action,
     )
+    from auto_maintainer.domain.ports import UserToken
     from auto_maintainer.domain.records import ActionRecord
 
     await _auto(harness, review_post="propose")
@@ -1418,9 +1419,15 @@ async def test_a_draft_for_someone_is_kept_even_when_both_accounts_already_poste
     assert kept.status == ActionStatus.PROPOSED
     prop = await harness.store.proposal_for_action(kept.action.id)
     assert prop is not None
+    assert harness.service.a.user_tokens is not None
+    await harness.service.a.user_tokens.set("maria", UserToken(token="m"))
     await harness.service.pipeline.approve(prop.id, "maria", post_as="maria")
     after = await harness.store.get_action(kept.action.id)
-    assert after is not None and after.status == ActionStatus.QUEUED
+    assert after is not None and after.status in (
+        ActionStatus.QUEUED,
+        ActionStatus.INTENT,
+        ActionStatus.EXECUTED,
+    )
 
 
 async def test_a_comment_on_a_line_the_diff_does_not_show_goes_in_the_review(

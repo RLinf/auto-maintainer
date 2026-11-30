@@ -491,14 +491,14 @@ async def test_the_agent_drafts_a_change_the_maintainer_applies(demo) -> None:
 # -- providers in each CLI ------------------------------------------------------------------
 
 
-def _binding(protocol: str, *specs: ModelSpec) -> ProviderBinding:
+def _binding(protocol: str, *specs: ModelSpec, api_key: str = KEY) -> ProviderBinding:
     return ProviderBinding(
         id="gw",
         name="Gateway",
         protocol=protocol,
         base_url="https://gw.example/v1",
         models=tuple(m.id for m in specs) or ("m-large",),
-        api_key=KEY,
+        api_key=api_key,
         specs=specs,
     )
 
@@ -659,9 +659,31 @@ def test_opencode_gets_an_inline_provider_that_reads_the_key_from_env(
     assert params["value"] == "am-gw/m-large"
 
 
-def test_a_provider_key_is_scrubbed_from_transcripts(tmp_path: Path) -> None:
-    build_runtime("codex", RuntimeConfig(adapter="codex"), tmp_path, _binding("openai"))
-    assert KEY not in scrub(f"the key is {KEY}.")
+def test_a_provider_key_is_scrubbed_from_transcripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from auto_maintainer.agents import sandbox
+
+    monkeypatch.setattr(sandbox, "_KNOWN_SECRETS", set(sandbox._KNOWN_SECRETS))
+    bound_key = "dsk-bound-provider-key-0123456789"
+    assert bound_key in scrub(f"the key is {bound_key}.")
+    build_runtime(
+        "codex",
+        RuntimeConfig(adapter="codex"),
+        tmp_path,
+        _binding("openai-responses", api_key=bound_key),
+    )
+    assert bound_key not in scrub(f"the key is {bound_key}.")
+
+    incompatible_key = "dsk-incompatible-provider-key-9876543210"
+    assert incompatible_key in scrub(f"the key is {incompatible_key}.")
+    build_runtime(
+        "codex",
+        RuntimeConfig(adapter="codex"),
+        tmp_path,
+        _binding("openai", api_key=incompatible_key),
+    )
+    assert incompatible_key not in scrub(f"the key is {incompatible_key}.")
 
 
 async def test_the_settings_say_which_agents_are_confined(demo) -> None:
