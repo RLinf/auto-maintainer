@@ -287,3 +287,23 @@ export function describeServicePrMerge(pr: ServicePrMergeInput): ServicePrMergeS
 export function canFixServicePrCi(state: Pick<ServicePrMergeState, "ciStatus" | "checkNames">): boolean {
   return state.ciStatus === "failed" && state.checkNames.length > 0;
 }
+
+export interface ServicePrPollInput {
+  self_improvement?: boolean;
+  ci_status?: ServicePrCiStatus;
+  ci_running?: string[];
+  mergeable?: string;
+}
+
+/** Whether any open self-improvement PR has running CI or pending mergeability, so
+ * the dashboard should poll ``/api/service`` until it settles. */
+export function serviceNeedsPoll(prs: ServicePrPollInput[] | undefined): boolean {
+  if (!prs?.length) return false;
+  return prs.some(
+    (p) =>
+      p.self_improvement &&
+      (p.ci_status === "pending" ||
+        (p.ci_running?.length ?? 0) > 0 ||
+        (p.mergeable ?? "").toUpperCase() === "UNKNOWN"),
+  );
+}

@@ -158,6 +158,11 @@ VIEW_STALE_LIMIT = 1800.0
 page: a view's forge reads (``Service.view_cached``), and agents' sign-in and quota
 readings. A page waits on the forge or an agent's CLI only for what it never read, or
 read longer ago than this; what the service acts on reads live."""
+_CODE_PR_ACTIONS = frozenset(
+    {ActionKind.CODE_PR, ActionKind.CODE_UPDATE, ActionKind.CODE_MERGE}
+)
+"""Actions that open, update, or merge a PR on ``code_repo``: each drops the
+``service_prs`` view cache at once so the Service page shows the new state."""
 WARM_DELAY_SECONDS = 10.0
 """How long after a start the service reads again what the dashboard's first pages
 would wait for (``Service.warm_views``)."""
@@ -332,6 +337,7 @@ class Service:
         """How many times ``forget_views`` dropped kept views: a read that started
         before a drop keeps nothing, so it cannot bring back what the change retired."""
         self._view_reads: dict[tuple[str, ...], asyncio.Future[Any]] = {}
+        self._view_read_gen: dict[tuple[str, ...], int] = {}
         self._permission_reads: dict[tuple[str, str], asyncio.Future[Any]] = {}
         self.installs: dict[str, AgentInstall] = {}
         self.latest: dict[str, dict[str, Any]] = {}
@@ -1442,6 +1448,11 @@ class Service:
                     log.exception("asking for the %s scope failed", ", ".join(scopes))
             return
         if (
+            event.kind in (EventKind.ACTION_EXECUTED, EventKind.ACTION_FAILED)
+            and event.payload.get("kind") in _CODE_PR_ACTIONS
+        ):
+            self.forget_views("service_prs")
+        if (
             event.kind == EventKind.ACTION_EXECUTED
             and event.repo
             and event.number is not None
@@ -1891,34 +1902,50 @@ class Service:
             del self._views[key]
 
     async def view_cached(
-        self, key: tuple[str, ...], read: Any, seconds: float = VIEW_CACHE_SECONDS
+        self,
+        key: tuple[str, ...],
+        read: Any,
+        seconds: float = VIEW_CACHE_SECONDS,
+        *,
+        stale_seconds: float | None = VIEW_STALE_LIMIT,
     ) -> Any:
         """What ``read`` returns, kept under ``key`` for ``seconds``, for what the
-        dashboard's views show; what the service acts on reads live. A value older
-        than ``seconds`` but younger than ``VIEW_STALE_LIMIT`` is shown at once while
-        it is read again, so a page does not wait on the forge for what it showed
-        before; an older one, or none, is waited for."""
+        dashboard's views show; what the service acts on reads live. When
+        ``stale_seconds`` is positive, a value older than ``seconds`` but younger than
+        ``max(seconds, stale_seconds)`` is shown at once while it is read again, so a
+        page does not wait on the forge for what it showed before; an older one,
+        none, or ``stale_seconds=0`` / ``None`` is waited for."""
         now = self.clock.now()
         hit = self._views.get(key)
         age = (now - hit[0]).total_seconds() if hit is not None else None
         if hit is not None and age is not None and age < seconds:
             return hit[1]
         reading = self._view_reads.get(key)
-        if reading is None:
-            # One read for every view that asks at once.
+        if reading is None or self._view_read_gen.get(key) != self._views_dropped:
+            # One read for every view that asks at once; never join a read that
+            # started before ``forget_views`` retired this view.
             reading = asyncio.ensure_future(read())
-            self._view_reads[key] = reading
             dropped = self._views_dropped
+            self._view_reads[key] = reading
+            self._view_read_gen[key] = dropped
 
             def kept(done: asyncio.Future[Any]) -> None:
-                self._view_reads.pop(key, None)
+                if self._view_reads.get(key) is done:
+                    self._view_reads.pop(key, None)
+                    self._view_read_gen.pop(key, None)
                 if done.cancelled() or done.exception() is not None:
                     return  # the next view reads again
                 if self._views_dropped == dropped:
                     self._views[key] = (now, done.result())
 
             reading.add_done_callback(kept)
-        if hit is not None and age is not None and age < max(seconds, VIEW_STALE_LIMIT):
+        if (
+            hit is not None
+            and age is not None
+            and stale_seconds is not None
+            and stale_seconds > 0
+            and age < max(seconds, stale_seconds)
+        ):
             return hit[1]
         return await asyncio.shield(reading)
 

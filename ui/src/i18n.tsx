@@ -3066,6 +3066,11 @@ const zh: Record<string, string> = {
   "An agent diagnoses why these checks fail, fixes the code, runs the tests and Ruff, and drafts a diff for you to approve and push:": "智能体将诊断这些检查失败的原因、修复代码、运行测试和 Ruff，并生成差异草稿供你批准后推送：",
   "The fix comes back as a draft for you to approve and push.": "修复会作为草稿交回给你批准并推送。",
   "Service PR updates to approve": "待批准的服务 PR 更新",
+  Refresh: "刷新",
+  "Refreshing…": "刷新中…",
+  "Read the service repository's PRs and commits from GitHub now": "立即从 GitHub 读取服务仓库的 PR 和提交",
+  "Service status refreshed": "已刷新服务状态",
+  "Could not refresh service status": "无法刷新服务状态",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

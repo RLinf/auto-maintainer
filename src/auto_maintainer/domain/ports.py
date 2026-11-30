@@ -570,7 +570,7 @@ class DeployResult(BaseModel):
 class ServiceUpdater(Protocol):
     """Updates the code the service runs (design 5.12)."""
 
-    async def status(self) -> UpdateStatus: ...
+    async def status(self, *, refresh: bool = False) -> UpdateStatus: ...
 
     async def confirm(self) -> dict[str, Any] | None:
         """Mark the running deploy healthy so it is not rolled back; return its record

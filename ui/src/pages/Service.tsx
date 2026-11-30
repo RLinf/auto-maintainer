@@ -2,7 +2,7 @@
 // self-improvement PRs it opened. Only maintainers of its repository merge and deploy.
 
 import { DeployChecksSelect } from "../deployChecks";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type ServiceView } from "../api";
@@ -24,8 +24,19 @@ export default function ServicePage() {
   const t = useT();
   const toast = useToast();
   const agent = useAgent();
+  const client = useQueryClient();
   const view = useService();
   const proposals = useProposals();
+  const refresh = useMutation({
+    mutationFn: () => api.get<ServiceView>("/api/service?refresh=true"),
+    onSuccess: (fresh) => {
+      client.setQueryData(["service"], fresh);
+      toast({ title: t("Service status refreshed"), icon: "refresh" });
+    },
+    onError: (e) => {
+      toast({ title: t("Could not refresh service status"), body: e instanceof Error ? e.message : String(e), icon: "x" });
+    },
+  });
   const merge = useAct((n: number) => api.post(`/api/service/prs/${n}/merge`), KEYS);
   const deploy = useAct((sha: string) => api.post("/api/service/deploy", { sha }), KEYS);
   const history = useList<HistoryRow>({
@@ -80,6 +91,14 @@ export default function ServicePage() {
         }
         actions={
           <>
+            <button
+              disabled={refresh.isPending}
+              title={t("Read the service repository's PRs and commits from GitHub now")}
+              onClick={() => refresh.mutate()}
+            >
+              <Icon name="refresh" />
+              {refresh.isPending ? t("Refreshing…") : t("Refresh")}
+            </button>
             <button className="agent" onClick={() => agent.open({ prompt: t("I'd like the service to be able to "), send: false })}>
               <Icon name="sparkles" />
               {t("Request an improvement")}
