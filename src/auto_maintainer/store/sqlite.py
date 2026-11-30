@@ -652,10 +652,10 @@ class SqliteStore:
         )
 
     async def save_action(self, record: ActionRecord) -> None:
+        values = self._action_values(record)
+        values.pop("idem_key", None)
         await self._exec(
-            update(m.actions)
-            .where(m.actions.c.id == record.action.id)
-            .values(**self._action_values(record))
+            update(m.actions).where(m.actions.c.id == record.action.id).values(**values)
         )
 
     async def list_actions(

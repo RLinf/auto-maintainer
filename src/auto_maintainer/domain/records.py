@@ -314,6 +314,9 @@ class ChatThread(BaseModel):
     workdir: str | None = None
     """The checkout of ``repo`` (at the PR's head, or its default branch) the agent
     works in for the whole conversation, so its session can resume there."""
+    workdir_sha: str | None = None
+    """The commit checked out in ``workdir``, so a conversation refreshes its
+    checkout when revising a pending draft after the PR advances."""
     session: str | None = None
     runtime: str | None = None
     agent: str | None = None

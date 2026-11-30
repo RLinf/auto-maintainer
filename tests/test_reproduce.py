@@ -1717,3 +1717,87 @@ async def test_timed_out_reproduction_closes_session_and_fails_without_retrying(
     [job] = [j for j in await h.store.list_jobs() if j.playbook == "reproduce"]
     assert job.status == JobStatus.FAILED
     assert job.error and "timed out after 22200 s" in job.error
+
+
+async def test_reproduction_revising_a_pending_draft_after_pr_advances_uses_new_head(
+    demo,
+) -> None:
+    """When the PR advances to a newer head before a reproduction revises a pending
+    review draft, the revision checks out and diffs the newer head, keeps inline
+    comments on its hunks, and advances the draft's head_sha to match."""
+    from auto_maintainer.domain.actions import ReviewPostPayload
+
+    h, app = demo
+    old_sha = "4c68803" + "0" * 33
+    new_sha = "dde0fe4" + "0" * 33
+    old_diff = (
+        "diff --git a/src/utils.py b/src/utils.py\n"
+        "--- a/src/utils.py\n+++ b/src/utils.py\n"
+        "@@ -509,15 +509,15 @@ def f():\n"
+        + "\n".join(f" line {i}" for i in range(509, 524))
+        + "\n"
+    )
+    new_diff = (
+        "diff --git a/src/utils.py b/src/utils.py\n"
+        "--- a/src/utils.py\n+++ b/src/utils.py\n"
+        "@@ -514,17 +514,17 @@ def f():\n"
+        + "\n".join(f" line {i}" for i in range(514, 531))
+        + "\n"
+    )
+    pr = await h.forge.get_pr(REPO, 42)
+    assert pr is not None
+    h.forge.put_pr(
+        pr.model_copy(
+            update={
+                "head_sha": old_sha,
+                "files": [
+                    *pr.files,
+                    pr.files[0].model_copy(update={"path": "src/utils.py"}),
+                ],
+            }
+        )
+    )
+    h.service.a.workspace.diffs_by_head[old_sha] = old_diff
+    h.service.a.workspace.diffs_by_head[new_sha] = new_diff
+    h.forge.diffs[(REPO, 42)] = old_diff
+
+    async with _as(app, "maria") as maria:
+        draft = await _review(h, maria, 42)
+        draft_id = draft["action_id"]
+
+        advanced = await h.forge.get_pr(REPO, 42)
+        assert advanced is not None
+        h.forge.put_pr(advanced.model_copy(update={"head_sha": new_sha}))
+        h.forge.diffs[(REPO, 42)] = new_diff
+
+        h.runner.on(
+            "review",
+            lambda _t: {
+                "reply": "Added reproduction finding on the new head.",
+                "review": {
+                    "summary": "Updated with reproduction.",
+                    "findings": [
+                        {
+                            "id": "F2",
+                            "severity": "major",
+                            "category": "correctness",
+                            "title": "Crash reproduced",
+                            "body": "Reproduced on lines 517-527.",
+                            "path": "src/utils.py",
+                            "start_line": 517,
+                            "line": 527,
+                        }
+                    ],
+                    "recommendation": "Changes requested",
+                },
+            },
+        )
+        await maria.post(f"/api/prs/{REPO}/42/reproduce", json={"lab": "gpu-01"})
+        await h.settle()
+
+    record = await h.store.get_action(draft_id)
+    assert record is not None and record.action.head_sha == new_sha
+    payload = ReviewPostPayload.model_validate(record.action.payload)
+    assert [(c.path, c.start_line, c.line) for c in payload.comments] == [
+        ("src/utils.py", 517, 527)
+    ]

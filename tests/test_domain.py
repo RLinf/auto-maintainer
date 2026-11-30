@@ -426,6 +426,83 @@ def test_a_skills_own_format_lists_the_findings_its_sections_refer_to() -> None:
     assert "Findings" not in out.body
 
 
+def test_dropped_inline_findings_stay_in_the_main_comment_with_own_findings_section() -> (
+    None
+):
+    from auto_maintainer.domain.diffs import commentable
+
+    profile = RepoProfile(repo="acme/widget")
+    result = ReviewResult.model_validate(
+        {
+            "summary": "s",
+            "recommendation": "Changes requested",
+            "sections": {
+                "Summary": "One summary.",
+                "Findings": "| ID | Location |\n|---|---|\n| F1 | inline |\n| F2 | inline |\n| F3 | inline |",
+            },
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "major",
+                    "category": "correctness",
+                    "title": "In hunk",
+                    "body": "Placed inline.",
+                    "path": "x.py",
+                    "line": 12,
+                },
+                {
+                    "id": "F2",
+                    "severity": "major",
+                    "category": "correctness",
+                    "title": "Out of hunk",
+                    "body": "Dropped by hunk check.\nSecond line.",
+                    "path": "x.py",
+                    "start_line": 25,
+                    "line": 30,
+                    "suggestion": "fixed()",
+                },
+                {
+                    "id": "F3",
+                    "severity": "minor",
+                    "category": "docs",
+                    "title": "Not in diff",
+                    "body": "Dropped because path is not in diff.",
+                    "path": "other.py",
+                    "line": 5,
+                },
+            ],
+        }
+    )
+    out = render_review(
+        result, profile, {"x.py"}, own_format=True, ranges=commentable(DIFF)
+    )
+    assert [(c.path, c.line) for c in out.comments] == [("x.py", 12)]
+    assert out.body.count("### Findings") == 1
+    assert "Placed inline." not in out.body, "placed inline finding is not repeated"
+    assert "**F2 · major · correctness: Out of hunk** (`x.py:25-30`)" in out.body
+    assert "  Dropped by hunk check.\n  Second line." in out.body
+    assert "  ```suggestion\n  fixed()\n  ```" in out.body
+    assert "**F3 · minor · docs: Not in diff** (`other.py:5`)" in out.body
+    assert "  Dropped because path is not in diff." in out.body
+
+    capped = profile.model_copy(
+        update={"review": profile.review.model_copy(update={"max_inline_comments": 0})}
+    )
+    over_cap = render_review(
+        result, capped, {"x.py"}, own_format=True, ranges=commentable(DIFF)
+    )
+    assert over_cap.comments == []
+    assert "**F1 · major · correctness: In hunk** (`x.py:12`)" in over_cap.body
+    assert "  Placed inline." in over_cap.body
+
+    template_override = render_review(
+        result, profile, {"x.py"}, own_format=False, ranges=commentable(DIFF)
+    )
+    assert "**F2 · major · correctness: Out of hunk** (`x.py:25-30`)" in (
+        template_override.body
+    )
+
+
 def test_scoring_boosts_are_capped_and_expire() -> None:
     goals = [
         StageGoal(id="A", title="a", keywords=["ascend"], boost=4),

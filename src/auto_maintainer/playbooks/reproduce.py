@@ -777,12 +777,19 @@ class ReproducePlaybook(Playbook):
         agent worked or the agent could not revise it."""
         if ctx.drafts is None:
             return None
-        new_payload = await self._revised_payload(ctx, record, pr, record_text)
+        head = pr.head_sha
+        new_payload = await self._revised_payload(
+            ctx, record, pr, record_text, head=head
+        )
         if new_payload is None:
             return None
         try:
             await ctx.drafts.save_edits(
-                proposal.id, ctx.service.login, new_payload, person=False
+                proposal.id,
+                ctx.service.login,
+                new_payload,
+                person=False,
+                head_sha=head,
             )
         except ValueError:
             return None  # decided while the agent worked
@@ -794,13 +801,15 @@ class ReproducePlaybook(Playbook):
         record: ActionRecord,
         pr: PrSnapshot,
         record_text: str,
+        *,
+        head: str | None = None,
     ) -> dict[str, Any] | None:
         """The review ``record`` drafted or posted, revised by an agent with the
         reproduction's record, rendered as the playbook renders it."""
         profile = ctx.require_profile()
         payload = ReviewPostPayload.model_validate(record.action.payload)
         kind = task_kind_of(payload)
-        head = record.action.head_sha or pr.head_sha
+        head = head or record.action.head_sha or pr.head_sha
         what, field = names(kind)
         model = answer_model(kind)
         info = await ctx.forge.get_repo(pr.repo)
@@ -833,6 +842,7 @@ class ReproducePlaybook(Playbook):
                         head=head,
                         default_branch=info.default_branch,
                         payload=payload,
+                        draft_head=record.action.head_sha,
                     ),
                     schema_hint(model.model_json_schema()),
                 ]

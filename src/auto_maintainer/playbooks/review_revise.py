@@ -41,6 +41,7 @@ from ..domain.actions import (
 )
 from ..domain.agents import TaskKind
 from ..domain.diffs import Ranges
+from ..domain.ids import same_commit
 from ..domain.profile import RepoProfile
 from ..domain.records import ActionRecord
 from ..domain.review import (
@@ -147,6 +148,7 @@ def revision_blocks(
     default_branch: str,
     payload: ReviewPostPayload,
     reviewer: str = "",
+    draft_head: str | None = None,
 ) -> list[str]:
     """Everything a revising agent reads after its instructions: the skill and the
     format, ``reproduction`` (a ``reproduction_block``), the lessons, the checkout, the
@@ -173,8 +175,14 @@ def revision_blocks(
         reviewer,
         checkout_line(head, default_branch)
         + (
+            f" The draft below was written at `{draft_head}`; the PR has moved to "
+            f"`{head}` since, so check findings and line numbers against this checkout."
+            if draft_head and not same_commit(draft_head, head)
+            else ""
+        )
+        + (
             f" The PR's head is now {pr.head_sha}: say so when it matters."
-            if pr.head_sha != head
+            if not same_commit(pr.head_sha, head)
             else ""
         ),
         forge_note(pr),
