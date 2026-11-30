@@ -787,6 +787,7 @@ class FakeWorkspace:
     def __init__(self, root: Path, diff_text: str = "") -> None:
         self.root = root
         self.diff_text = diff_text
+        self.diffs_by_head: dict[str, str] = {}
         self.prepared: list[tuple[str, int | None, str]] = []
         self.released: list[Path] = []
         self.merge_conflicts: dict[str, str] = {}
@@ -821,7 +822,8 @@ class FakeWorkspace:
     async def diff(
         self, path: Any, base: str, head: str, max_bytes: int = 200_000
     ) -> str:
-        return self.diff_text[:max_bytes]
+        text = self.diffs_by_head.get(head, self.diff_text)
+        return text[:max_bytes]
 
     async def release(self, path: Any) -> None:
         self.released.append(Path(path))

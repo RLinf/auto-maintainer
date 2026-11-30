@@ -681,3 +681,122 @@ async def test_a_discussion_goes_on_in_the_session_its_review_ended_in(demo) -> 
         first = h.runner.tasks[-1]
         assert first.workdir == review.workdir and first.resume_session == "s-review"
         assert first.fresh_prompt and "Why F1?" in first.fresh_prompt
+
+
+async def test_revising_a_pending_draft_after_the_pr_advances_uses_the_new_head(
+    demo,
+) -> None:
+    """When the PR moves to a newer head while a review draft is still pending,
+    a revision turn checks out and diffs the newer head, keeps inline comments
+    matching the newer diff, and advances the draft's head_sha so posting
+    validates and posts against the same commit."""
+    h, app = demo
+    old_sha = "4c68803" + "0" * 33
+    new_sha = "dde0fe4" + "0" * 33
+    old_diff = (
+        "diff --git a/src/utils.py b/src/utils.py\n"
+        "--- a/src/utils.py\n+++ b/src/utils.py\n"
+        "@@ -509,15 +509,15 @@ def f():\n"
+        + "\n".join(f" line {i}" for i in range(509, 524))
+        + "\n"
+    )
+    new_diff = (
+        "diff --git a/src/utils.py b/src/utils.py\n"
+        "--- a/src/utils.py\n+++ b/src/utils.py\n"
+        "@@ -514,17 +514,17 @@ def f():\n"
+        + "\n".join(f" line {i}" for i in range(514, 531))
+        + "\n"
+    )
+    pr = await h.forge.get_pr(REPO, 42)
+    assert pr is not None
+    h.forge.put_pr(
+        pr.model_copy(
+            update={
+                "head_sha": old_sha,
+                "files": [
+                    *pr.files,
+                    pr.files[0].model_copy(update={"path": "src/utils.py"}),
+                ],
+            }
+        )
+    )
+    h.service.a.workspace.diffs_by_head[old_sha] = old_diff
+    h.service.a.workspace.diffs_by_head[new_sha] = new_diff
+    h.forge.diffs[(REPO, 42)] = old_diff
+
+    async with _as(app, "maria") as maria:
+        job = await _reviewed(h, maria, 42)
+        url = f"/api/jobs/{job['id']}/talk"
+        draft_id = (await maria.get(url)).json()["draft"]
+        # First turn at the old head caches a checkout of old_sha.
+        await maria.post(url, json={"text": "Why is F1 a finding?"})
+        assert h.service.a.workspace.prepared[-1][2] == old_sha
+
+        # The PR advances to new_sha with shifted hunk lines 514-530.
+        advanced = await h.forge.get_pr(REPO, 42)
+        assert advanced is not None
+        h.forge.put_pr(advanced.model_copy(update={"head_sha": new_sha}))
+        h.forge.diffs[(REPO, 42)] = new_diff
+
+        h.runner.on(
+            "review",
+            lambda task: {
+                "reply": "Updated F2 for the new head.",
+                "review": {
+                    "summary": "Updated summary.",
+                    "findings": [
+                        {
+                            "id": "F2",
+                            "severity": "major",
+                            "category": "correctness",
+                            "title": "Bug at new lines",
+                            "body": "Still broken on lines 517-527.",
+                            "path": "src/utils.py",
+                            "start_line": 517,
+                            "line": 527,
+                        }
+                    ],
+                    "recommendation": "Changes requested",
+                },
+            },
+        )
+        revised = (
+            await maria.post(url, json={"text": "Re-check against the latest commit."})
+        ).json()
+        assert revised["proposals"] == [draft_id]
+
+        # Checkout, prompt, inline comment placement, and draft head_sha all match new_sha.
+        assert h.service.a.workspace.prepared[-1][2] == new_sha
+        turn = h.runner.tasks[-1]
+        assert new_sha in turn.prompt and old_sha in turn.prompt
+        record = await h.store.get_action(draft_id)
+        assert record is not None and record.action.head_sha == new_sha
+        payload = ReviewPostPayload.model_validate(record.action.payload)
+        assert [(c.path, c.start_line, c.line) for c in payload.comments] == [
+            ("src/utils.py", 517, 527)
+        ]
+
+        # Posting the revised draft validates and posts on new_sha with the inline comment.
+        proposal = await h.store.proposal_for_action(draft_id)
+        assert proposal is not None
+        await maria.post(f"/api/proposals/{proposal.id}/approve", json={})
+        await h.settle()
+    [posted] = h.forge.writes_of("create_review")
+    assert posted["commit_sha"] == new_sha
+    assert [(c["path"], c["line"]) for c in posted["comments"]] == [
+        ("src/utils.py", 527)
+    ]
+
+    # Once posted, a later push keeps review.update on the commit that was posted.
+    third_sha = "eef1234" + "0" * 33
+    after_post = await h.forge.get_pr(REPO, 42)
+    assert after_post is not None
+    h.forge.put_pr(after_post.model_copy(update={"head_sha": third_sha}))
+    async with _as(app, "maria") as maria:
+        edited = (
+            await maria.post(url, json={"text": "Clarify the wording in the summary."})
+        ).json()
+        [edit_id] = edited["proposals"]
+    edit = await h.store.get_action(edit_id)
+    assert edit is not None and edit.action.head_sha == new_sha
+    assert h.service.a.workspace.prepared[-1][2] == new_sha

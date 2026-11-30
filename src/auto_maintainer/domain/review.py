@@ -353,7 +353,9 @@ def render_review(
     ``result.sections``. With ``own_format`` (the repository's review skill sets
     the format) the main comment is ``result.sections`` as the agent returned them,
     in its order, when it returned any, followed by the findings listed by id, so a
-    section that refers to ``F1`` can be looked up.
+    section that refers to ``F1`` can be looked up; when ``result.sections`` already
+    includes a Findings section, any inline finding dropped by ``place()`` or
+    ``max_inline_comments`` is appended to it instead of being discarded.
     """
 
     def place(f: Finding) -> tuple[int, int | None] | None:
@@ -370,7 +372,12 @@ def render_review(
 
     placed = [(f, where) for f in result.findings if (where := place(f)) is not None]
     placed = placed[: profile.review.max_inline_comments]
-    inline_ids = {f.id for f, _ in placed}
+    placed_keys = {id(f) for f, _ in placed}
+    dropped = [
+        f
+        for f in result.findings
+        if f.path and f.line is not None and id(f) not in placed_keys
+    ]
     comments = [
         InlineComment(
             path=f.path or "",
@@ -388,9 +395,38 @@ def render_review(
         for f in result.findings:
             where = f" (`{f.path}:{f.line}`)" if f.path and f.line else ""
             lines.append(f"- {_finding_heading(f)}{where}")
-            if f.id not in inline_ids:
+            if id(f) not in placed_keys:
                 lines.append(f"  {f.body.strip()}")
         return "\n".join(lines)
+
+    def dropped_text() -> str:
+        blocks = []
+        for f in dropped:
+            loc = (
+                f"{f.start_line}-{f.line}"
+                if f.start_line and f.line is not None and f.start_line < f.line
+                else str(f.line)
+            )
+            parts = [f"- {_finding_heading(f)} (`{f.path}:{loc}`)"]
+            if text := f.body.strip():
+                parts.append(
+                    "\n".join(f"  {line}" if line else "" for line in text.splitlines())
+                )
+            if f.suggestion:
+                parts.append(
+                    "\n".join(
+                        [
+                            "  ```suggestion",
+                            *(
+                                f"  {line}"
+                                for line in f.suggestion.rstrip("\n").splitlines()
+                            ),
+                            "  ```",
+                        ]
+                    )
+                )
+            blocks.append("\n".join(parts))
+        return "\n".join(blocks)
 
     def tests_text() -> str:
         if not result.tests_run:
@@ -424,14 +460,23 @@ def render_review(
         listed = next(
             (s for s in profile.review.template if s.lower() == "findings"), "Findings"
         )
-        if result.findings and listed.lower() not in {h.lower() for h, _ in headings}:
+        findings_idx = next(
+            (i for i, (h, _) in enumerate(headings) if h.lower() == listed.lower()),
+            None,
+        )
+        if result.findings and findings_idx is None:
             headings.append((listed, findings_text()))
+        elif dropped and findings_idx is not None:
+            heading, text = headings[findings_idx]
+            headings[findings_idx] = (heading, f"{text}\n\n{dropped_text()}")
         body = "\n\n".join(f"### {heading}\n\n{text}" for heading, text in headings)
         return RenderedReview(body=body, comments=comments)
     blocks = []
     for section in profile.review.template:
         if section in result.sections:
             text = result.sections[section].strip()
+            if section.lower() == "findings" and dropped:
+                text = f"{text}\n\n{dropped_text()}" if text else dropped_text()
         elif section.lower() in builtin:
             text = builtin[section.lower()]()
         else:

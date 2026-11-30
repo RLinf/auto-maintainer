@@ -221,6 +221,7 @@ class DraftEditor(Protocol):
         edited_payload: dict[str, Any],
         *,
         person: bool = True,
+        head_sha: str | None = None,
     ) -> Any: ...
 
     async def supersede_review_drafts(

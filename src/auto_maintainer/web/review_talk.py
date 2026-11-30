@@ -61,7 +61,7 @@ from ..domain.actions import (
 from ..domain.agents import AgentTask, TaskKind
 from ..domain.diffs import commentable
 from ..domain.events import Event, EventKind
-from ..domain.ids import new_id
+from ..domain.ids import new_id, same_commit
 from ..domain.labs import first_usable
 from ..domain.memory import SignalKind
 from ..domain.profile import RepoProfile, Route
@@ -194,30 +194,45 @@ async def _checkout(
     thread: ChatThread,
     record: ActionRecord,
     pr: PrSnapshot,
+    head: str,
     *,
     resume_work: bool = True,
 ) -> tuple[Path, str]:
-    """The conversation's checkout of the reviewed commit, kept for the whole
-    conversation so a session can resume there, and the default branch."""
+    """The conversation's checkout of ``head``, kept across turns while ``head``
+    stays the same so a session can resume there, and the default branch."""
     info = await service.a.forge.get_repo(pr.repo)
+    same_as_draft = same_commit(record.action.head_sha, head)
     if thread.workdir and Path(thread.workdir).is_dir():
-        return Path(thread.workdir), info.default_branch
+        kept_sha = thread.workdir_sha or (
+            record.action.head_sha if same_as_draft else None
+        )
+        if same_commit(kept_sha, head):
+            if thread.workdir_sha != head:
+                thread.workdir_sha = head
+                await service.store.save_thread(thread)
+            return Path(thread.workdir), info.default_branch
+        await service.a.workspace.release(thread.workdir)
+        thread.workdir = None
+        thread.workdir_sha = None
+        thread.session = None
     # The first checkout goes where the review's was, so its agent's session
-    # resumes with everything it read.
+    # resumes with everything it read, unless the PR has moved to a newer commit.
+    can_resume = resume_work and same_as_draft
     kept = (
         await work_session(service, thread)
-        if resume_work and not thread.workdir
+        if can_resume and not thread.workdir
         else None
     )
     path = await service.a.workspace.prepare(
         pr.repo,
         pr.number,
-        record.action.head_sha or pr.head_sha,
+        head,
         info.default_branch,
         at=Path(kept["workdir"]) if kept else None,
     )
     thread.workdir = str(path)
-    if resume_work:
+    thread.workdir_sha = head
+    if can_resume:
         take_up_work(service, thread, kept, path)
     else:
         thread.session = None
@@ -796,6 +811,14 @@ async def _turn(
     )
     payload = ReviewPostPayload.model_validate(record.action.payload)
     posted = _posted(record)
+    pending_proposal = (
+        await service.store.proposal_for_action(record.action.id)
+        if posted is None
+        else None
+    )
+    is_pending = (
+        pending_proposal is not None and pending_proposal.state == ProposalState.PENDING
+    )
     revision = await _revision(service, record) if posted else None
     if revision is not None:
         # The review as it stands is the revision waiting to be posted.
@@ -837,12 +860,12 @@ async def _turn(
             message_id=message.id,
         )
     history = await service.store.list_messages(thread.id)
-    head = record.action.head_sha or pr.head_sha
+    head = pr.head_sha if is_pending else (record.action.head_sha or pr.head_sha)
     resume_work = agent is None or (
         explicit_default and default_agent == payload.runtime
     )
     workdir, default_branch = await _checkout(
-        service, thread, record, pr, resume_work=resume_work
+        service, thread, record, pr, head, resume_work=resume_work
     )
     diff = await service.a.workspace.diff(workdir, f"origin/{default_branch}", head)
     own_format = owns_format(kind, profile, workdir)
@@ -886,6 +909,7 @@ async def _turn(
                 head=head,
                 default_branch=default_branch,
                 payload=payload,
+                draft_head=record.action.head_sha,
                 reviewer=notes_block(
                     await load_notes(service.store, record.action.draft_for),
                     "reviews",
@@ -985,7 +1009,12 @@ async def _turn(
         proposal = await service.store.proposal_for_action(record.action.id)
         if proposal is not None and proposal.state == ProposalState.PENDING:
             try:
-                await service.pipeline.save_edits(proposal.id, user.login, new_payload)
+                await service.pipeline.save_edits(
+                    proposal.id,
+                    user.login,
+                    new_payload,
+                    head_sha=head if is_pending else None,
+                )
                 revised.append(record.action.id)
             except ValueError as e:
                 notes.append(f"The revision could not be saved on the draft: {e}")

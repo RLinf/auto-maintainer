@@ -573,11 +573,14 @@ class ActionPipeline:
         edited_payload: dict[str, Any],
         *,
         person: bool = True,
+        head_sha: str | None = None,
     ) -> Proposal:
         """Keep a person's edits to a pending draft without deciding it, so they can
         come back to it; approving later posts what was saved. With ``person=False``
         the service revises its own draft (a reproduction's results added to a review):
-        it is not marked edited and leaves no signal to learn from."""
+        it is not marked edited and leaves no signal to learn from. ``head_sha``, when
+        given for a pending ``review.post`` draft, advances the commit the draft covers
+        to match the diff its revision was rendered against."""
         proposal = await self.store.get_proposal(proposal_id)
         if proposal is None:
             raise ApprovalError(f"proposal {proposal_id} does not exist")
@@ -588,7 +591,7 @@ class ActionPipeline:
         record = await self.store.get_action(proposal.action_id)
         assert record is not None, f"proposal {proposal_id} points at a missing action"
         if await self._apply_edits(
-            proposal, record, login, edited_payload, person=person
+            proposal, record, login, edited_payload, person=person, head_sha=head_sha
         ):
             # The leak check reads the text as it now is.
             proposal.warnings = await self._warnings(
@@ -606,6 +609,7 @@ class ActionPipeline:
         edited_payload: dict[str, Any],
         *,
         person: bool = True,
+        head_sha: str | None = None,
     ) -> bool:
         """Validate ``edited_payload`` against the action's payload model and put it
         in place; returns whether it changed anything."""
@@ -616,30 +620,42 @@ class ActionPipeline:
             # Which review is edited, and by whom, stay as drafted; the text changes.
             for key in ("target", "target_id", "kind", "revises", "author"):
                 new_payload[key] = action.payload.get(key, new_payload[key])
-        if new_payload == action.payload:
+        new_head = (
+            head_sha
+            if head_sha
+            and action.kind == ActionKind.REVIEW_POST
+            and not same_commit(action.head_sha, head_sha)
+            else None
+        )
+        if new_payload == action.payload and new_head is None:
             return False
         if not person:
             action.payload = new_payload
+            if new_head is not None:
+                action.head_sha = new_head
             record.action = action
             return True
-        await self.store.add_signal(
-            Signal(
-                kind=SignalKind.DRAFT_EDITED,
-                repo=action.repo,
-                number=action.number,
-                source=login,
-                payload={
-                    "action_kind": action.kind,
-                    "diff": _payload_diff(action.payload, new_payload),
-                },
+        if new_payload != action.payload:
+            await self.store.add_signal(
+                Signal(
+                    kind=SignalKind.DRAFT_EDITED,
+                    repo=action.repo,
+                    number=action.number,
+                    source=login,
+                    payload={
+                        "action_kind": action.kind,
+                        "diff": _payload_diff(action.payload, new_payload),
+                    },
+                )
             )
-        )
-        if action.kind == ActionKind.LABEL_APPLY:
-            removed = set(action.payload.get("labels") or []) - set(
-                new_payload.get("labels") or []
-            )
-            proposal.declined = sorted(set(proposal.declined) | removed)
+            if action.kind == ActionKind.LABEL_APPLY:
+                removed = set(action.payload.get("labels") or []) - set(
+                    new_payload.get("labels") or []
+                )
+                proposal.declined = sorted(set(proposal.declined) | removed)
         action.payload = new_payload
+        if new_head is not None:
+            action.head_sha = new_head
         record.action = action
         proposal.edited = True
         return True
