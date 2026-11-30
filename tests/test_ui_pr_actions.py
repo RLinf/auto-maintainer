@@ -64,6 +64,7 @@ import {{
   isDocsBuildPage,
   prMenuItems,
   resolveAgentChoices,
+  serviceNeedsPoll,
 }} from {module_url!r};
 
 assert.equal(agentName("claude-code"), "Claude Code");
@@ -335,6 +336,34 @@ assert.equal(
   describeServicePrMerge({{ conflicting: true, ci_status: "passed", ready_to_merge: false }}).ready,
   false,
 );
+
+// Service status auto-polls while any self-improvement PR has running CI or pending mergeable status.
+assert.equal(serviceNeedsPoll(undefined), false);
+assert.equal(serviceNeedsPoll([]), false);
+assert.equal(
+  serviceNeedsPoll([{{ self_improvement: true, ci_status: "passed", mergeable: "MERGEABLE" }}]),
+  false,
+);
+assert.equal(
+  serviceNeedsPoll([{{ self_improvement: true, ci_status: "failed", mergeable: "CONFLICTING" }}]),
+  false,
+);
+assert.equal(
+  serviceNeedsPoll([{{ self_improvement: true, ci_status: "pending", mergeable: "MERGEABLE" }}]),
+  true,
+);
+assert.equal(
+  serviceNeedsPoll([{{ self_improvement: true, ci_status: "unknown", ci_running: ["Tests"], mergeable: "MERGEABLE" }}]),
+  true,
+);
+assert.equal(
+  serviceNeedsPoll([{{ self_improvement: true, ci_status: "passed", mergeable: "UNKNOWN" }}]),
+  true,
+);
+assert.equal(
+  serviceNeedsPoll([{{ self_improvement: false, ci_status: "pending", mergeable: "UNKNOWN" }}]),
+  false,
+);
 """
     proc = subprocess.run([*argv, "-e", script], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr or proc.stdout
@@ -362,6 +391,11 @@ def test_pr_page_translations_cover_every_literal_key() -> None:
         "CI checks failed",
         "CI checks are still running",
         "Waiting for CI checks to pass",
+        "Refresh",
+        "Refreshing…",
+        "Read the service repository's PRs and commits from GitHub now",
+        "Service status refreshed",
+        "Could not refresh service status",
     ):
         assert required in zh_keys
 

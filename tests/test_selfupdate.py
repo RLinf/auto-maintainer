@@ -300,6 +300,11 @@ async def test_an_old_fetch_shows_at_once_while_the_branch_is_fetched_again(
     updater._fetched_at -= module.STATUS_STALE_SECONDS + 1
     third = _push_change(other, "v4\n")
     assert (await updater.status()).upstream_sha == third, "too old: waited for"
+    fourth = _push_change(other, "v5\n")
+    assert (await updater.status()).upstream_sha == third, "recent fetch reused"
+    assert (await updater.status(refresh=True)).upstream_sha == fourth, (
+        "explicit refresh fetches immediately"
+    )
 
 
 async def test_deploy_syncs_through_pypi_mirror_without_modifying_lockfile(
