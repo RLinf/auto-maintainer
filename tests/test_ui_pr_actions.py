@@ -56,6 +56,7 @@ import assert from "node:assert/strict";
 import {{
   activePrActionPanel,
   agentName,
+  canFixServicePrCi,
   describeRunCi,
   describeServicePrMerge,
   docsCheckLink,
@@ -336,6 +337,22 @@ assert.equal(
   describeServicePrMerge({{ conflicting: true, ci_status: "passed", ready_to_merge: false }}).ready,
   false,
 );
+assert.equal(
+  canFixServicePrCi(describeServicePrMerge({{ conflicting: false, ci_status: "failed", ci_failed: ["Tests and Ruff"], ready_to_merge: false }})),
+  true,
+);
+assert.equal(
+  canFixServicePrCi(describeServicePrMerge({{ conflicting: false, ci_status: "passed", ready_to_merge: true }})),
+  false,
+);
+assert.equal(
+  canFixServicePrCi(describeServicePrMerge({{ conflicting: false, ci_status: "pending", ci_running: ["Tests and Ruff"], ready_to_merge: false }})),
+  false,
+);
+assert.equal(
+  canFixServicePrCi(describeServicePrMerge({{ conflicting: false, ci_status: "failed", ci_failed: [], ready_to_merge: false }})),
+  false,
+);
 
 // Service status auto-polls while any self-improvement PR has running CI or pending mergeable status.
 assert.equal(serviceNeedsPoll(undefined), false);
@@ -391,6 +408,9 @@ def test_pr_page_translations_cover_every_literal_key() -> None:
         "CI checks failed",
         "CI checks are still running",
         "Waiting for CI checks to pass",
+        "Push the fix",
+        "Pushes a fix onto the PR's branch",
+        "Service PR updates to approve",
         "Refresh",
         "Refreshing…",
         "Read the service repository's PRs and commits from GitHub now",

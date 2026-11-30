@@ -516,15 +516,17 @@ class CodePrPayload(_Payload):
 
 
 class CodeUpdatePayload(_Payload):
-    """Bring the base branch into a self-improvement PR on ``code_repo``: through the
-    forge when clean, or by pushing ``merge_sha`` with ``resolved`` (and any
-    ``deleted`` files) after approval."""
+    """Update a self-improvement PR on ``code_repo``: bring the base branch in through
+    the forge when clean, push ``merge_sha`` with ``resolved`` (and any ``deleted``
+    files) for a conflict resolution, or apply and push ``patch`` onto its
+    ``am/self/*`` branch after owner approval."""
 
     base_ref: str = "main"
     title: str = ""
     body: str = ""
     patch: str = ""
-    """The resolution diff of ``files``, shown to the owner before pushing."""
+    """The change diff of ``files`` (a conflict resolution or CI fix), shown to the
+    owner before pushing."""
     base_sha: str = ""
     merge_ref: str | None = None
     merge_sha: str | None = None

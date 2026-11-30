@@ -13,8 +13,8 @@ import { useT } from "../i18n";
 import { Icon } from "../icons";
 import { DataTable, useList, type Column } from "../list";
 import { openJob } from "../openJob";
-import { describeServicePrMerge } from "../prActions";
-import { ProposalCard, ServiceMergeBaseButton } from "../proposal";
+import { canFixServicePrCi, describeServicePrMerge } from "../prActions";
+import { ProposalCard, ServiceFixCiButton, ServiceMergeBaseButton } from "../proposal";
 import { Skeleton, useToast } from "../ui";
 
 const KEYS = [["service"], ["audit"]];
@@ -220,6 +220,9 @@ export default function ServicePage() {
                       <Status value={state.ciPill} label={t(state.ciLabel)} />
                       {v.can_approve && (
                         <>
+                          {canFixServicePrCi(state) && (
+                            <ServiceFixCiButton number={p.number} failed={state.checkNames} size="sm" prominent={!state.conflicting} />
+                          )}
                           <ServiceMergeBaseButton number={p.number} base={base} conflicting={state.conflicting} size="sm" />
                           <button
                             className={state.ready ? "sm primary" : "sm"}
@@ -240,7 +243,7 @@ export default function ServicePage() {
         </Section>
       </div>
       {drafts.length > 0 && (
-        <Section title={t("Merge resolutions to approve")}>
+        <Section title={t("Service PR updates to approve")}>
           <div className="stack" style={{ gap: 10 }}>
             {drafts.map((d) => (
               <ProposalCard key={d.id} proposal={d} />

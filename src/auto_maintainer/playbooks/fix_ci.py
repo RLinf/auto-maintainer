@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A fix for a PR's failing CI, tested on a test machine (design 5.5).
+"""A fix for a PR's failing CI, tested on a test machine or on ``code_repo`` (design 5.5).
 
 A person asks for it on the PR page (``dashboard.command`` with ``command: fix_ci``),
 optionally with a test machine. Their press approves the machine's session too: the
@@ -24,6 +24,13 @@ its checkout to the machine (``lab --sync``) and runs the failing steps there
 or it knows why not. It never commits, pushes, or posts. The playbook closes the
 session and proposes the diff as a ``pr.fix`` drafted for that person, who pushes it as
 themselves, as for a review's findings.
+
+For an open self-improvement PR (``am/self/*``) on ``code_repo``, the service owner
+asks from the Service or Home page (``service_pr: true``). An agent diagnoses and
+fixes the failing CI jobs in a checkout of the PR's head, the playbook verifies the
+fix with the service's own checks (``self_improve._run_checks``, with up to
+``MAX_REPAIRS`` repair turns), and a passing fix is proposed as a ``code.update``
+action for the owner to review and push onto the ``am/self/*`` branch.
 
 The merge schedule asks too (``schedule: true``), on a scheduled PR's turn, for the
 maintainer who scheduled it, when every failed job's root cause is a static check's
@@ -44,6 +51,7 @@ from ..domain import forges
 from ..domain.actions import (
     ActionKind,
     ActionStatus,
+    CodeUpdatePayload,
     FixPrPayload,
     Provenance,
     make_action,
@@ -54,7 +62,9 @@ from ..domain.ids import same_commit, short_sha
 from ..domain.merge_schedule import fix_key
 from ..domain.profile import RepoProfile
 from ..domain.records import ActionRecord, CiObservation
-from ..domain.snapshot import PrSnapshot, PrState
+from ..domain.run_ci import latest_checks
+from ..domain.settings import effective_pypi_mirror, pypi_env
+from ..domain.snapshot import FAILED_CONCLUSIONS, CheckRun, PrSnapshot, PrState
 from .answers import checkout_paths, clip
 from .base import (
     Playbook,
@@ -64,15 +74,26 @@ from .base import (
     keeps_session,
     may_succeed_later,
 )
-from .ci_doctor import OUTSIDE_LOGS, failing_checks, outside_logs
+from .ci_doctor import OUTSIDE_LOGS, excerpt, failing_checks, outside_logs
 from .fix import DESCRIBE, FixResult
 from .prompts import (
     forge_note,
+    pr_block,
     schema_hint,
     untrusted,
     work_lessons_block,
 )
 from .review_session import earlier_work
+from .self_improve import (
+    MAX_REPAIRS,
+    _check,
+    _failed,
+    _failures,
+    _repair_prompt,
+    _run_checks,
+    _sync_with_mirror,
+    _title,
+)
 
 
 def _read_log(repo: str) -> str:
@@ -108,8 +129,46 @@ SCHEDULED_FIX = """- This fix is for the merge schedule, which pushes it onto th
 
 SCHEDULED_FIX_ALL = """- This fix is for the merge schedule, which pushes it onto the PR's branch as {who} without showing it to anyone first. Fix every failed job below with the smallest sound change that makes CI pass and keeps the PR author's approach. Never ask anything: nobody waits on this."""
 
+SERVICE_FIX_CI = """You are fixing failing CI checks on a self-improvement pull request for auto-maintainer itself (`{repo}` #{number}, branch `{branch}`), for {who}. This worktree is a checkout of the PR's head commit.
+- Read `AGENTS.md` first and follow it.
+- Find why each failed job below fails: {read_log}, and read any log excerpts included below.
+- Fix every failed job below with the smallest sound change that keeps the PR's intent and follows `AGENTS.md`.
+- Run `uv run --frozen ruff format .`, `uv run --frozen ruff check .`, and the tests of what you changed (`uv run --frozen pytest -q tests/<file>`), and fix what fails. If a dashboard build check failed or you changed files under `ui/`, also run the dashboard build under `ui/` when its dependencies are present. After you finish, the service runs the full test suite, Ruff, and the format check, and sends you anything that fails.
+- Do not commit, push, or post, and never ask whether to: the service shows your diff to {who}, who decides whether to push it onto `{branch}`.
+- When something blocks a sound fix (the intended behavior is unclear, two fixes are equally plausible), ask {who} with your tool for asking the user.
+- Wait for every command you start to finish and read its result; do not end while one still runs.
+- End with a short message: the cause of each failed job, what you changed for it, what you ran to check it and what came out, and what you could not fix and why."""
+
 SESSION_GRACE_SECONDS = 600
 """How much longer than its session the agent's run may take, to finish its account."""
+
+
+def _service_failed_checks(
+    pr: PrSnapshot, chosen: set[str] | None = None
+) -> list[CheckRun]:
+    """The newest head-commit checks on ``code_repo`` that failed, filtered to
+    ``chosen`` when provided."""
+    return [
+        c
+        for c in latest_checks(pr.checks)
+        if c.conclusion in FAILED_CONCLUSIONS and (not chosen or c.name in chosen)
+    ]
+
+
+async def _service_pr_logs(
+    ctx: PlaybookContext, pr: PrSnapshot, checks: list[CheckRun]
+) -> str:
+    """Excerpts of the failed checks' logs on ``code_repo``, read by the service."""
+    out: list[str] = []
+    for c in checks:
+        try:
+            log = await ctx.ci.log_of(pr.repo, c)
+        except Exception:
+            log = None
+        text = excerpt(log) if log else (c.summary or "").strip()
+        if text:
+            out.append(f"{c.name}:\n{text[-15_000:]}")
+    return "\n\n".join(out)
 
 
 def failed_jobs(
@@ -173,20 +232,25 @@ class FixCiPlaybook(Playbook):
     name = "fix_ci"
     triggers = (EventKind.DASHBOARD_COMMAND,)
     pool = "agent"
+    needs_profile = False
 
     def accepts(self, event, profile) -> bool:  # type: ignore[no-untyped-def]
-        return (
-            event.payload.get("command") == "fix_ci"
-            and bool(event.payload.get("by"))
-            and event.number is not None
-        )
+        if (
+            event.payload.get("command") != "fix_ci"
+            or not event.payload.get("by")
+            or event.number is None
+        ):
+            return False
+        return profile is not None or bool(event.payload.get("service_pr"))
 
     def key(self, event: Event) -> str:
         return f"fix_ci:{event.repo}#{event.number}:req:{event.id}"
 
     async def run(self, ctx: PlaybookContext, event: Event) -> PlaybookResult:
-        profile = ctx.require_profile()
         request = _request(ctx, event)
+        if request.payload.get("service_pr"):
+            return await self._for_service_pr(ctx, request)
+        profile = ctx.require_profile()
         assert request.repo and request.number
         by = str(request.payload["by"])
         ctx.requested_by = by
@@ -514,6 +578,235 @@ class FixCiPlaybook(Playbook):
             actions=[action],
             events=[self._wake(pr)] if scheduled else [],
             result=outcome,
+        )
+
+    async def _for_service_pr(
+        self, ctx: PlaybookContext, request: Event
+    ) -> PlaybookResult:
+        """Diagnose and fix failing CI on a self-improvement PR (``am/self/*``) on
+        ``code_repo``, verify with the service's own checks, and draft a
+        ``code.update`` proposal for the owner to review and push."""
+        code_repo = ctx.service.code_repo
+        assert request.repo and request.number
+        if not code_repo or request.repo != code_repo:
+            return PlaybookResult(failed="not the service's code repository")
+        by = str(request.payload["by"])
+        ctx.requested_by = by
+        ctx.agent = request.payload.get("agent") or None
+        pr = await ctx.forge.get_pr(code_repo, request.number)
+        if pr is None or pr.state != PrState.OPEN:
+            return PlaybookResult(result={"skipped": "the PR is not open"})
+        if not pr.head_ref.startswith("am/self/") or pr.head_repo not in (
+            None,
+            "",
+            code_repo,
+        ):
+            return PlaybookResult(
+                failed=f"{pr.repo}#{pr.number} is not a self-improvement PR"
+            )
+        chosen = set(request.payload.get("jobs") or [])
+        failed = _service_failed_checks(pr, chosen)
+        if not failed:
+            return PlaybookResult(result={"skipped": "no CI job failed at its head"})
+        jobs = [
+            f"- {c.workflow + ' / ' if c.workflow else ''}{c.name}: {c.conclusion}"
+            + (f" (run {c.run_id})" if c.run_id else "")
+            for c in failed
+        ]
+        names = {c.name for c in failed}
+        logs = await _service_pr_logs(ctx, pr, failed)
+        ctx.trusted_input = True
+        default_branch = ctx.service.code_branch
+        mirror = effective_pypi_mirror(ctx.service.pypi_mirror)
+        task_env = pypi_env(mirror) if mirror else {}
+        note = str(request.payload.get("note") or "").strip()
+        workdir = await ctx.workspace.prepare(
+            pr.repo, pr.number, pr.head_sha, default_branch
+        )
+        try:
+            if mirror:
+                await _sync_with_mirror(ctx, workdir, mirror)
+            prompt = "\n\n".join(
+                part
+                for part in [
+                    SERVICE_FIX_CI.format(
+                        repo=pr.repo,
+                        number=pr.number,
+                        branch=pr.head_ref,
+                        who=by,
+                        read_log=_read_log(pr.repo),
+                    ),
+                    "Failed CI jobs at the PR's head "
+                    f"{short_sha(pr.head_sha)}:\n" + "\n".join(jobs),
+                    "Excerpts of the failed jobs' logs:\n"
+                    + untrusted("ci.logs", logs, 40_000)
+                    if logs
+                    else "",
+                    f"What {by} added: " + untrusted("maintainer.note", note, 2000)
+                    if note
+                    else "",
+                    pr_block(pr),
+                    forge_note(pr),
+                ]
+                if part
+            )
+            work = await ctx.ask(
+                AgentTask(
+                    kind=TaskKind.SELF_IMPROVE,
+                    prompt=prompt,
+                    workdir=workdir,
+                    mode="workspace_write",
+                    repo=pr.repo,
+                    pr=pr.number,
+                    env=task_env,
+                )
+            )
+            if not work.ok:
+                if may_succeed_later(work):
+                    raise RuntimeError(f"the CI fix agent failed: {work.error}")
+                return PlaybookResult(failed=f"the CI fix agent failed: {work.error}")
+            account = checkout_paths(work.text.strip(), workdir)
+            await ctx.keep_work_session(work, workdir)
+            changes = await ctx.workspace.changes(workdir)
+            if not changes.files or not changes.patch.strip():
+                return PlaybookResult(
+                    result={
+                        "skipped": "the agent changed nothing",
+                        "summary": clip(account, 2000),
+                    }
+                )
+            checks = await _run_checks(ctx, workdir, mirror=mirror)
+            repairs = 0
+            tried: set[str] = set()
+            repair_request = (
+                f"Fix the failing CI jobs on {pr.repo}#{pr.number}: "
+                + ", ".join(sorted(names))
+                + (f"\n\nAdditional note from {by}: {note}" if note else "")
+            )
+            while _failed(checks) and repairs < MAX_REPAIRS:
+                if repairs and _failures(checks) == tried:
+                    break
+                tried = _failures(checks)
+                repairs += 1
+                fixed = await ctx.ask(
+                    AgentTask(
+                        kind=TaskKind.SELF_IMPROVE,
+                        prompt=_repair_prompt(repair_request, checks),
+                        workdir=workdir,
+                        mode="workspace_write",
+                        repo=pr.repo,
+                        pr=pr.number,
+                        env=task_env,
+                    ),
+                    after=work,
+                )
+                if not fixed.ok:
+                    break
+                work = fixed
+                account = checkout_paths(fixed.text.strip(), workdir) or account
+                await ctx.keep_work_session(work, workdir)
+                checks = await _run_checks(ctx, workdir, mirror=mirror)
+            if _failed(checks):
+                changes = await ctx.workspace.changes(workdir)
+                failing = ", ".join(_failed(checks))
+                tries = f"{repairs + 1} {'tries' if repairs else 'try'}"
+                return PlaybookResult(
+                    failed=f"checks still fail after {tries}: {failing}",
+                    result={
+                        "files": changes.files,
+                        "failed": _failed(checks),
+                        "summary": clip(account, 2000),
+                    },
+                )
+            changes = await ctx.workspace.changes(workdir)
+            if not changes.files or not changes.patch.strip():
+                return PlaybookResult(
+                    result={
+                        "skipped": "the agent changed nothing",
+                        "summary": clip(account, 2000),
+                    }
+                )
+            described = await ctx.ask(
+                AgentTask(
+                    kind=TaskKind.SELF_IMPROVE,
+                    prompt="\n\n".join(
+                        [
+                            DESCRIBE.format(public_language="en"),
+                            "The agent was asked to fix these failed CI jobs; "
+                            "use each job's name as its id:\n" + "\n".join(jobs),
+                            *(
+                                [untrusted("agent.account", account, 12_000)]
+                                if account
+                                else []
+                            ),
+                            untrusted("fix.diff", changes.patch, 60_000),
+                            schema_hint(FixResult.model_json_schema()),
+                        ]
+                    ),
+                    workdir=workdir,
+                    mode="read_only",
+                    repo=pr.repo,
+                    pr=pr.number,
+                ),
+                FixResult,
+            )
+        finally:
+            await ctx.workspace.release(workdir)
+
+        if described.ok and described.structured is not None:
+            fix = FixResult.model_validate(described.structured)
+        else:
+            fix = FixResult(
+                title=f"fix(self): fix failing CI on #{pr.number}",
+                summary=clip(account, 8000) or "Fixes for the failing CI jobs.",
+            )
+        title = _title(
+            fix.title.strip() or f"fix(self): fix failing CI on #{pr.number}"
+        )
+        lines = [fix.summary, ""]
+        lines += [f"- {f.id}: {f.change}" for f in fix.fixed]
+        if fix.skipped:
+            lines += ["", "Not changed:"] + [
+                f"- {f.id}: {f.reason}" for f in fix.skipped
+            ]
+        lines += [
+            "",
+            "## Checks",
+            *(_check(name, " ".join(argv), result) for name, argv, result in checks),
+            "",
+            f"For #{pr.number}, from its CI at {short_sha(pr.head_sha)}.",
+        ]
+        action = make_action(
+            ActionKind.CODE_UPDATE,
+            pr.repo,
+            CodeUpdatePayload(
+                base_ref=pr.base_ref or default_branch,
+                title=title,
+                body="\n".join(lines).strip(),
+                patch=changes.patch,
+                base_sha=pr.head_sha,
+                files=changes.files,
+                runtime=work.runtime,
+                requested_by=by,
+            ),
+            number=pr.number,
+            head_sha=pr.head_sha,
+            discriminator=f"fix-ci:{request.id}",
+            rationale=(
+                f"fixes failing CI ({', '.join(sorted(names))}) on #{pr.number}, "
+                f"asked by {by}"
+            ),
+            draft_for=by,
+            provenance=Provenance(requested_by=by),
+        )
+        return PlaybookResult(
+            actions=[action],
+            result={
+                "files": changes.files,
+                "fixed": [f.id for f in fix.fixed],
+                "repairs": repairs,
+                "summary": clip(account, 2000),
+            },
         )
 
     @staticmethod
