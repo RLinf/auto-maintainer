@@ -1563,6 +1563,13 @@ class MergeBaseBody(BaseModel):
     """The agent that resolves conflicts, when there are any."""
 
 
+class ServiceFixCiBody(BaseModel):
+    jobs: list[str] = Field(default_factory=list, max_length=200)
+    """The failed jobs to fix, by name; empty for every one."""
+    agent: str | None = None
+    note: str = Field(default="", max_length=2000)
+
+
 class CiJobsBody(BaseModel):
     jobs: list[str] = Field(default_factory=list, max_length=200)
     """The failed jobs to act on, by name; empty for every one."""
@@ -4419,6 +4426,57 @@ def build_router() -> APIRouter:
         )
         await service.bus.publish(event)
         return {"run": "resolve", "event": event.id}
+
+    @r.post("/service/prs/{number}/fix-ci")
+    async def fix_service_pr_ci(
+        request: Request,
+        number: int,
+        body: ServiceFixCiBody | None = None,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Have an agent diagnose and fix failing CI checks on a self-improvement PR
+        (``am/self/*``) on ``code_repo``, verify the fix with the service's checks,
+        and draft a ``code.update`` proposal for the owner to review and push."""
+        service = service_of(request)
+        allowed, reason = await code_maintainer(service, user)
+        if not allowed:
+            raise HTTPException(403, reason)
+        repo = service.settings.code_repo
+        assert repo is not None
+        pr = await service.a.forge.get_pr(repo, number)
+        if pr is None or pr.state != PrState.OPEN:
+            raise HTTPException(404, f"{repo}#{number} is not an open PR")
+        if not pr.head_ref.startswith("am/self/") or pr.head_repo not in (
+            None,
+            "",
+            repo,
+        ):
+            raise HTTPException(409, f"{repo}#{number} is not a self-improvement PR")
+        ci = service_pr_ci(pr)
+        if not ci.failed:
+            raise HTTPException(409, "no CI job failed at this PR's head")
+        chosen = _chosen_jobs(body.jobs if body else [], set(ci.failed))
+        event = Event(
+            kind=EventKind.DASHBOARD_COMMAND,
+            repo=repo,
+            number=number,
+            payload={
+                "command": "fix_ci",
+                "service_pr": True,
+                "by": user.login,
+                **({"jobs": chosen} if chosen else {}),
+                **({"agent": body.agent} if body and body.agent else {}),
+                **({"note": body.note} if body and body.note else {}),
+            },
+            source="dashboard",
+        )
+        await service.bus.publish(event)
+        return {
+            "repo": repo,
+            "number": number,
+            "event": event.id,
+            "failed": chosen or ci.failed,
+        }
 
     @r.post("/service/prs/{number}/merge")
     async def merge_service_pr(

@@ -56,6 +56,7 @@ import assert from "node:assert/strict";
 import {{
   activePrActionPanel,
   agentName,
+  canFixServicePrCi,
   describeRunCi,
   describeServicePrMerge,
   docsCheckLink,
@@ -335,6 +336,22 @@ assert.equal(
   describeServicePrMerge({{ conflicting: true, ci_status: "passed", ready_to_merge: false }}).ready,
   false,
 );
+assert.equal(
+  canFixServicePrCi(describeServicePrMerge({{ conflicting: false, ci_status: "failed", ci_failed: ["Tests and Ruff"], ready_to_merge: false }})),
+  true,
+);
+assert.equal(
+  canFixServicePrCi(describeServicePrMerge({{ conflicting: false, ci_status: "passed", ready_to_merge: true }})),
+  false,
+);
+assert.equal(
+  canFixServicePrCi(describeServicePrMerge({{ conflicting: false, ci_status: "pending", ci_running: ["Tests and Ruff"], ready_to_merge: false }})),
+  false,
+);
+assert.equal(
+  canFixServicePrCi(describeServicePrMerge({{ conflicting: false, ci_status: "failed", ci_failed: [], ready_to_merge: false }})),
+  false,
+);
 """
     proc = subprocess.run([*argv, "-e", script], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr or proc.stdout
@@ -362,6 +379,9 @@ def test_pr_page_translations_cover_every_literal_key() -> None:
         "CI checks failed",
         "CI checks are still running",
         "Waiting for CI checks to pass",
+        "Push the fix",
+        "Pushes a fix onto the PR's branch",
+        "Service PR updates to approve",
     ):
         assert required in zh_keys
 

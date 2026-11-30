@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -1123,3 +1124,335 @@ async def test_self_improve_syncs_through_pypi_mirror_when_configured(
         TESTS in h.sandbox.runs and LINT in h.sandbox.runs and FORMAT in h.sandbox.runs
     )
     assert len(h.forge.writes_of("create_service_pr")) == 1
+
+
+def _failing_check(
+    name: str = "Tests and Ruff",
+    *,
+    check_id: int = 901,
+    run_id: int = 77,
+    workflow: str = "CI",
+):
+    from auto_maintainer.domain.snapshot import CheckConclusion, CheckRun, CheckStatus
+
+    return CheckRun(
+        id=check_id,
+        name=name,
+        workflow=workflow,
+        status=CheckStatus.COMPLETED,
+        conclusion=CheckConclusion.FAILURE,
+        run_id=run_id,
+    )
+
+
+def _passing_check(
+    name: str = "Tests and Ruff",
+    *,
+    check_id: int = 902,
+    run_id: int = 78,
+    workflow: str = "CI",
+):
+    from auto_maintainer.domain.snapshot import CheckConclusion, CheckRun, CheckStatus
+
+    return CheckRun(
+        id=check_id,
+        name=name,
+        workflow=workflow,
+        status=CheckStatus.COMPLETED,
+        conclusion=CheckConclusion.SUCCESS,
+        run_id=run_id,
+    )
+
+
+async def test_service_pr_fix_ci_fixes_verifies_and_pushes_after_owner_approval(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Only the owner can trigger one-click CI fixing on a failing ``am/self/*`` PR;
+    the playbook verifies the fix with the service's checks and drafts a ``code.update``
+    patch proposal that pushes onto the ``am/self/*`` branch only after owner approval."""
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=46,
+            head_ref="am/self/fix-46",
+            checks=[_failing_check("Tests and Ruff", check_id=901, run_id=77)],
+        )
+    )
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=47,
+            head_ref="am/self/clean-47",
+            checks=[_passing_check("Tests and Ruff")],
+        )
+    )
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=48,
+            head_ref="feature/other",
+            checks=[_failing_check("Tests and Ruff")],
+        )
+    )
+    h.forge.job_logs[901] = (
+        "FAILED tests/test_example.py::test_ping - AssertionError: expected 200\n"
+    )
+
+    def fix(task: AgentTask) -> Any:
+        if task.mode == "read_only":
+            return {
+                "title": "fix(self): make test_ping pass",
+                "summary": "Fixed the status code returned by ping.",
+                "fixed": [
+                    {
+                        "id": "Tests and Ruff",
+                        "change": "return 200 in ping handler",
+                    }
+                ],
+            }
+        assert task.repo == CODE and task.pr == 46
+        assert "Tests and Ruff: failure (run 77)" in task.prompt
+        assert "AssertionError: expected 200" in task.prompt
+        assert "focus on test_ping" in task.prompt
+        (Path(task.workdir) / "src" / "ping.py").parent.mkdir(
+            parents=True, exist_ok=True
+        )
+        (Path(task.workdir) / "src" / "ping.py").write_text("status = 200\n")
+        return AgentResult(
+            runtime="codex",
+            ok=True,
+            text="Fixed ping status code and verified pytest and ruff.",
+        )
+
+    h.runner.on("self_improve", fix)
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "walt") as walt:
+        assert (await walt.post("/api/service/prs/46/fix-ci")).status_code == 403
+    async with _client(app, "maria") as maria:
+        assert (await maria.post("/api/service/prs/999/fix-ci")).status_code == 404
+        assert (await maria.post("/api/service/prs/48/fix-ci")).status_code == 409
+        assert (await maria.post("/api/service/prs/47/fix-ci")).status_code == 409
+        assert (
+            await maria.post(
+                "/api/service/prs/46/fix-ci", json={"jobs": ["Dashboard build"]}
+            )
+        ).status_code == 409
+
+        started = await maria.post(
+            "/api/service/prs/46/fix-ci",
+            json={"agent": "codex", "note": "focus on test_ping"},
+        )
+        assert started.status_code == 200, started.text
+        out = started.json()
+        assert out["repo"] == CODE and out["number"] == 46
+        assert out["failed"] == ["Tests and Ruff"]
+        await h.settle()
+
+        work_jobs = (await maria.get("/api/work")).json()
+        [job] = [j for j in work_jobs if j["playbook"] == "fix_ci"]
+        assert (await maria.get(f"/api/jobs/{job['id']}/talk")).status_code == 404
+        assert (
+            TESTS in h.sandbox.runs
+            and LINT in h.sandbox.runs
+            and FORMAT in h.sandbox.runs
+        )
+        assert h.service.a.publisher.published == []  # type: ignore[union-attr]
+
+        [proposal] = [
+            p for p in (await maria.get("/api/proposals")).json() if p["repo"] == CODE
+        ]
+        assert proposal["can_decide"] is True
+        assert proposal["action"]["action"]["kind"] == "code.update"
+        payload = proposal["action"]["action"]["payload"]
+        assert payload["merge_sha"] is None
+        assert payload["files"] == ["src/ping.py"]
+        assert "status = 200" in payload["patch"]
+        assert payload["title"] == "fix(self): make test_ping pass"
+        assert "## Checks" in payload["body"]
+        assert payload["runtime"] == "codex"
+
+    async with _client(app, "walt") as walt:
+        [seen] = [
+            p for p in (await walt.get("/api/proposals")).json() if p["repo"] == CODE
+        ]
+        assert seen["can_decide"] is False
+        assert (
+            await walt.post(f"/api/proposals/{proposal['id']}/approve", json={})
+        ).status_code == 403
+
+    async with _client(app, "maria") as maria:
+        approved = await maria.post(f"/api/proposals/{proposal['id']}/approve", json={})
+        assert approved.status_code == 200, approved.text
+        await h.settle()
+        after = (await maria.get("/api/service")).json()
+
+    [pushed] = h.service.a.publisher.published  # type: ignore[union-attr]
+    assert pushed["repo"] == CODE and pushed["branch"] == "am/self/fix-46"
+    assert pushed["merge_sha"] is None
+    assert "status = 200" in pushed["patch"]
+    assert "Requested-by: maria" in pushed["message"]
+    assert "Signed-off-by:" not in pushed["message"]
+    assert any(
+        row["kind"] == "code.update" and row["status"] == "executed"
+        for row in after["history"]
+    )
+
+
+async def test_service_pr_fix_ci_repairs_failed_verification_then_drafts(
+    h: Harness, tmp_path: Path
+) -> None:
+    """When verification fails on the first pass, the agent gets a repair turn with
+    the failure output and drafts ``code.update`` once checks pass."""
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=49,
+            head_ref="am/self/fix-49",
+            checks=[_failing_check("Tests and Ruff")],
+        )
+    )
+    turns = 0
+
+    def fix(task: AgentTask) -> Any:
+        nonlocal turns
+        if task.mode == "read_only":
+            return {
+                "title": "fix(self): fix ruff formatting",
+                "summary": "Formatted and fixed tests.",
+                "fixed": [{"id": "Tests and Ruff", "change": "fixed lint"}],
+            }
+        turns += 1
+        if turns == 1:
+            (Path(task.workdir) / "src.py").write_text("x=1\n")
+            return AgentResult(runtime="scripted", ok=True, text="First attempt.")
+        assert "Would reformat" in task.prompt
+        (Path(task.workdir) / "src.py").write_text("x = 1\n")
+        return AgentResult(runtime="scripted", ok=True, text="Reformatted src.py.")
+
+    h.runner.on("self_improve", fix)
+    h.sandbox.results = [
+        CommandResult(exit_code=0),  # tests pass
+        CommandResult(exit_code=0),  # lint pass
+        _failing("Would reformat: src.py"),  # format fails first
+        CommandResult(exit_code=0),  # tests pass
+        CommandResult(exit_code=0),  # lint pass
+        CommandResult(exit_code=0),  # format passes after repair
+    ]
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        res = await maria.post("/api/service/prs/49/fix-ci")
+        assert res.status_code == 200, res.text
+        await h.settle()
+        [proposal] = [
+            p for p in (await maria.get("/api/proposals")).json() if p["repo"] == CODE
+        ]
+    assert turns == 2
+    assert "x = 1" in proposal["action"]["action"]["payload"]["patch"]
+
+
+async def test_service_pr_fix_ci_fails_without_draft_when_checks_keep_failing(
+    h: Harness, tmp_path: Path
+) -> None:
+    """If verification checks keep failing, no ``code.update`` proposal is drafted."""
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=50,
+            head_ref="am/self/fix-50",
+            checks=[_failing_check("Tests and Ruff")],
+        )
+    )
+
+    def fix(task: AgentTask) -> AgentResult:
+        (Path(task.workdir) / "src.py").write_text("broken = True\n")
+        return AgentResult(runtime="scripted", ok=True, text="Tried fixing.")
+
+    h.runner.on("self_improve", fix)
+    h.sandbox.results = [
+        _failing("FAILED tests/test_x.py::test_a"),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        _failing("FAILED tests/test_x.py::test_a"),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+    ]
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        res = await maria.post("/api/service/prs/50/fix-ci")
+        assert res.status_code == 200, res.text
+        await h.settle()
+        assert [
+            p for p in (await maria.get("/api/proposals")).json() if p["repo"] == CODE
+        ] == []
+    [job] = [j for j in await h.store.list_jobs(limit=20) if j.playbook == "fix_ci"]
+    assert job.status == "failed" and "tests" in (job.error or "")
+
+
+async def test_service_pr_fix_ci_skips_when_agent_changes_nothing(
+    h: Harness, tmp_path: Path
+) -> None:
+    h.forge.put_pr(
+        make_pr(
+            repo=CODE,
+            number=51,
+            head_ref="am/self/fix-51",
+            checks=[_failing_check("Tests and Ruff")],
+        )
+    )
+    h.runner.on(
+        "self_improve",
+        lambda task: AgentResult(
+            runtime="scripted", ok=True, text="Transient runner outage; no code change."
+        ),
+    )
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        res = await maria.post("/api/service/prs/51/fix-ci")
+        assert res.status_code == 200, res.text
+        await h.settle()
+        assert [
+            p for p in (await maria.get("/api/proposals")).json() if p["repo"] == CODE
+        ] == []
+    [job] = [j for j in await h.store.list_jobs(limit=20) if j.playbook == "fix_ci"]
+    assert job.result and job.result["skipped"] == "the agent changed nothing"
+
+
+async def test_service_pr_fix_ci_proposal_supersedes_when_head_moves(
+    h: Harness, tmp_path: Path
+) -> None:
+    """If the ``am/self/*`` PR moves to a new head before approval, approving the
+    ``code.update`` patch proposal marks it superseded and pushes nothing."""
+    pr = make_pr(
+        repo=CODE,
+        number=52,
+        sha="1" * 40,
+        head_ref="am/self/fix-52",
+        checks=[_failing_check("Tests and Ruff")],
+    )
+    h.forge.put_pr(pr)
+
+    def fix(task: AgentTask) -> Any:
+        if task.mode == "read_only":
+            return {
+                "title": "fix(self): patch check",
+                "summary": "Fixed the check.",
+                "fixed": [{"id": "Tests and Ruff", "change": "fixed"}],
+            }
+        (Path(task.workdir) / "src.py").write_text("ok = True\n")
+        return AgentResult(runtime="scripted", ok=True, text="Fixed.")
+
+    h.runner.on("self_improve", fix)
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        assert (await maria.post("/api/service/prs/52/fix-ci")).status_code == 200
+        await h.settle()
+        [proposal] = [
+            p for p in (await maria.get("/api/proposals")).json() if p["repo"] == CODE
+        ]
+        h.forge.put_pr(pr.model_copy(update={"head_sha": "2" * 40}))
+        approved = await maria.post(f"/api/proposals/{proposal['id']}/approve", json={})
+        assert approved.status_code == 200, approved.text
+        await h.settle()
+    assert h.service.a.publisher.published == []  # type: ignore[union-attr]
+    [record] = await h.store.list_actions(repo=CODE, kinds=[ActionKind.CODE_UPDATE])
+    assert record.status == ActionStatus.SUPERSEDED

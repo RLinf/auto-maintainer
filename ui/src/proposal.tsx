@@ -282,7 +282,9 @@ export function ProposalCard({
         ? t("Open the draft PR as me")
         : t("Open the PR as me")
     : kind === "code.update"
-      ? t("Push the merge")
+      ? str(payload.merge_sha) || !str(payload.patch)
+        ? t("Push the merge")
+        : t("Push the fix")
       : kind === "lab.reproduce"
         ? `${t("Run on")} ${str(payload.lab)}`
         : kind === "review.post"
@@ -602,11 +604,14 @@ function KindBody({
   if (kind === "code.update") {
     const changed = list(payload.files);
     const merge = str(payload.merge_ref || payload.base_ref);
+    const isPatch = !str(payload.merge_sha) && !!str(payload.patch);
     parts.push(
       <div key="code-update" className="small muted">
-        {merge && str(payload.merge_sha)
-          ? `${t("Merges")} ${merge} (${str(payload.merge_sha).slice(0, 7)}) ${t("into the PR's branch")} · ${changed.length} ${t("conflicted files resolved")}`
-          : `${t("Merges")} ${merge} ${t("into the PR's branch")}`}
+        {isPatch
+          ? `${t("Pushes a fix onto the PR's branch")} · ${changed.length} ${t("files changed")}`
+          : merge && str(payload.merge_sha)
+            ? `${t("Merges")} ${merge} (${str(payload.merge_sha).slice(0, 7)}) ${t("into the PR's branch")} · ${changed.length} ${t("conflicted files resolved")}`
+            : `${t("Merges")} ${merge} ${t("into the PR's branch")}`}
         {str(payload.runtime) ? ` · ${str(payload.runtime)}` : ""}
       </div>,
       str(payload.title) ? (
@@ -1003,6 +1008,94 @@ export function ServiceMergeBaseButton({
             </button>
           </div>
           <ErrorBox error={merge.error} />
+        </div>
+      )}
+    </Popover>
+  );
+}
+
+/** Diagnose and fix failing CI checks on a self-improvement PR on ``code_repo``:
+ *  the agent fixes the failing checks, the playbook verifies with tests and Ruff,
+ *  and drafts a ``code.update`` proposal for the owner to review and push. */
+export function ServiceFixCiButton({
+  number,
+  failed,
+  size,
+  prominent = true,
+}: {
+  number: number;
+  failed: string[];
+  size?: "sm";
+  prominent?: boolean;
+}) {
+  const t = useT();
+  const toast = useToast();
+  const [agent, setAgent] = useAgentChoice("self_improve");
+  const [note, setNote] = useState("");
+  const fix = useAct(
+    () =>
+      api.post<{ repo: string; number: number; event: string; failed: string[] }>(
+        `/api/service/prs/${number}/fix-ci`,
+        { jobs: failed, agent: agent || null, note },
+      ),
+    [["service"], ["proposals"], ["work"], ["audit"]],
+  );
+  if (!failed.length) return null;
+  const tone = prominent ? "primary" : "";
+  return (
+    <Popover
+      align="right"
+      label={t("Fix CI")}
+      trigger={(open, toggle) => (
+        <button
+          className={[tone, size, open ? "on" : ""].filter(Boolean).join(" ")}
+          onClick={toggle}
+          aria-expanded={open}
+          title={`${t("Have an agent fix the failing CI jobs:")} ${failed.join(", ")}`}
+        >
+          <Icon name="activity" size={14} />
+          {t("Fix CI")}
+        </button>
+      )}
+    >
+      {(close) => (
+        <div className="stack" style={{ gap: 10, padding: 6, width: "min(340px, calc(100vw - 24px))" }}>
+          <span className="small muted">
+            {t("An agent diagnoses why these checks fail, fixes the code, runs the tests and Ruff, and drafts a diff for you to approve and push:")}{" "}
+            <strong>{failed.join(", ")}</strong>.
+          </span>
+          <textarea
+            className="prose"
+            rows={2}
+            style={{ minHeight: 0, padding: "6px 10px" }}
+            placeholder={t("Anything the agent should know? (optional)")}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+          />
+          <div className="row">
+            <AgentPicker value={agent} onChange={setAgent} task="self_improve" />
+            <button
+              className="primary right"
+              disabled={fix.isPending}
+              onClick={() =>
+                fix.mutate(undefined, {
+                  onSuccess: (out) => {
+                    close();
+                    setNote("");
+                    toast({
+                      title: t("Fixing the CI"),
+                      body: t("The fix comes back as a draft for you to approve and push."),
+                      icon: "activity",
+                      action: out.event ? { label: t("Watch"), onClick: () => openJob(out.event) } : undefined,
+                    });
+                  },
+                })
+              }
+            >
+              {fix.isPending ? t("Starting…") : t("Start fixing")}
+            </button>
+          </div>
+          <ErrorBox error={fix.error} />
         </div>
       )}
     </Popover>

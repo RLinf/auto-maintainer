@@ -1087,8 +1087,9 @@ async def _code_update(
     pr: PrSnapshot | None,
     approver: str | None,
 ) -> dict[str, Any]:
-    """Bring the base branch into a self-improvement PR on ``code_repo``: through the
-    forge when clean, or by pushing the approved merge resolution onto ``am/self/*``."""
+    """Update a self-improvement PR on ``code_repo``: bring the base branch in through
+    the forge when clean, push an approved merge resolution (``merge_sha``), or apply
+    and push an approved patch (``patch``) onto its ``am/self/*`` branch."""
     assert pr is not None
     if not x.code_repo or action.repo != x.code_repo:
         raise RuntimeError("no code repo is configured")
@@ -1102,7 +1103,7 @@ async def _code_update(
         )
     p = CodeUpdatePayload.model_validate(action.payload)
     by = approver or p.approved_by or p.requested_by
-    if p.merge_sha:
+    if p.merge_sha or p.patch:
         if x.publisher is None:
             raise RuntimeError("no branch publisher is configured")
         if not same_commit(pr.head_sha, p.base_sha):
@@ -1110,20 +1111,23 @@ async def _code_update(
                 f"the PR moved from {p.base_sha[:7]} to {pr.head_sha[:7]} since this "
                 "was drafted; ask for it again"
             )
-        title = (
-            p.title
-            or f"chore(self): merge {p.merge_ref or pr.base_ref} into #{pr.number}"
-        )
+        if p.merge_sha:
+            title = (
+                p.title
+                or f"chore(self): merge {p.merge_ref or pr.base_ref} into #{pr.number}"
+            )
+        else:
+            title = p.title or f"fix(self): fix failing CI on #{pr.number}"
         body = f"\n\n{p.body.strip()}" if p.body.strip() else ""
         trailers = f"\n\nRequested-by: {by}" if by else ""
         sha = await x.publisher.publish(
             x.code_repo,
             p.base_sha,
-            "",
+            "" if p.merge_sha else p.patch,
             pr.head_ref,
             f"{title}{body}{trailers}\n",
             merge_sha=p.merge_sha,
-            resolved=p.resolved,
+            resolved=p.resolved if p.merge_sha else None,
         )
         return {"pushed": f"{x.code_repo}:{pr.head_ref}", "sha": sha, "approved_by": by}
     await x.writer.update_branch(x.code_repo, pr.number, pr.head_sha)
