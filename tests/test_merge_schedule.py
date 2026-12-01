@@ -4209,3 +4209,175 @@ async def test_resolve_all_switch_toggled_through_config_gate(
             f"/api/merge-schedule/{REPO}/settings", json={"resolve_all": True}
         )
         assert proposed.status_code == 200 and not proposed.json()["applied"]
+
+
+async def test_updating_waits_for_new_head_when_behind_base_reads_false(
+    harness: Harness,
+) -> None:
+    """An asynchronous ``pr.update_branch`` (HTTP 202) stays in ``updating`` until
+    the new head lands, even if ``behind_base`` temporarily reads false before the
+    head moves (whether CI needs to start or already passed at the old head)."""
+    h = harness
+    h.forge.put_pr(_ready(42, "a" * 40, [], labels=[], behind_base=True))
+    update = h.forge.update_branch
+
+    async def async_update_clears_behind(repo, number, *args, **kwargs):  # type: ignore[no-untyped-def]
+        out = await update(repo, number, *args, **kwargs)
+        pr = await h.forge.get_pr(repo, number)
+        assert pr is not None
+        h.forge.put_pr(pr.model_copy(update={"behind_base": False}))
+        return out
+
+    h.forge.update_branch = async_update_clears_behind  # type: ignore[method-assign]
+    await _schedule(h, 42)
+    await h.settle()
+    assert [w["number"] for w in h.forge.writes_of("update_branch")] == [42]
+    assert not h.forge.writes_of("add_labels"), "must not start CI at the old head"
+    assert (await _phase(h, 42)).phase == "updating"
+
+    # Even if checks already passed at the old head while behind_base is false,
+    # it must not merge at the old head while the base merge is still landing.
+    pr = await h.forge.get_pr(REPO, 42)
+    assert pr is not None
+    h.forge.put_pr(pr.model_copy(update={"checks": _ci(42, "success")}))
+    await h.emit(Event(kind=EventKind.CHECKS_COMPLETED, repo=REPO, number=42))
+    await h.settle()
+    assert not h.forge.writes_of("merge"), "must not merge at the old head"
+    assert (await _phase(h, 42)).phase == "updating"
+
+    # Once the base merge lands, the schedule moves to the new head and starts CI.
+    pr = await h.forge.get_pr(REPO, 42)
+    assert pr is not None
+    merged_in = Commit(
+        sha="b" * 40, message="Merge branch 'main' into x", author_login="maria"
+    )
+    h.forge.put_pr(
+        pr.model_copy(
+            update={
+                "head_sha": "b" * 40,
+                "behind_base": False,
+                "commits": [*pr.commits, merged_in],
+                "checks": [],
+            }
+        )
+    )
+    await h.emit(
+        Event(kind=EventKind.PR_SYNCHRONIZED, repo=REPO, number=42, sha="b" * 40)
+    )
+    await h.settle()
+    [label] = [w for w in h.forge.writes_of("add_labels") if w["number"] == 42]
+    assert label["labels"] == ["run-ci"]
+    assert (await _phase(h, 42)).phase == "starting"
+    arm = await h.store.get_arm(REPO, 42)
+    assert arm is not None and arm.sha == "b" * 40 and not arm.unseen
+
+
+async def test_superseded_schedule_step_continues_on_new_head(
+    harness: Harness,
+) -> None:
+    """When the head moves before a scheduled step executes, the actuator marks it
+    ``superseded`` and emits ``action.failed``; merge scheduling does not send the
+    PR to the failure lane (or block it) and instead continues on the new head."""
+    h = harness
+    h.forge.put_pr(_ready(42, "a" * 40, [], labels=[]))
+    execute = h.service.actuator.execute
+    moved = False
+
+    async def move_head_before_label(action_id: str, approver: str | None = None):  # type: ignore[no-untyped-def]
+        nonlocal moved
+        rec = await h.store.get_action(action_id)
+        if (
+            not moved
+            and rec is not None
+            and rec.action.kind == ActionKind.LABEL_CI_GATE
+        ):
+            moved = True
+            pr = await h.forge.get_pr(REPO, 42)
+            assert pr is not None
+            h.forge.put_pr(
+                pr.model_copy(
+                    update={
+                        "head_sha": "b" * 40,
+                        "commits": [
+                            *pr.commits,
+                            Commit(
+                                sha="b" * 40,
+                                message="Merge branch 'main' into x",
+                                author_login="maria",
+                            ),
+                        ],
+                    }
+                )
+            )
+        return await execute(action_id, approver)
+
+    h.service.actuator.execute = move_head_before_label  # type: ignore[method-assign]
+    await _schedule(h, 42)
+    await h.settle()
+
+    labels = await h.store.list_actions(
+        repo=REPO, number=42, kinds=[ActionKind.LABEL_CI_GATE]
+    )
+    statuses = {(r.action.head_sha, r.status) for r in labels}
+    assert ("a" * 40, ActionStatus.SUPERSEDED) in statuses
+    assert ("b" * 40, ActionStatus.EXECUTED) in statuses
+    assert (await _phase(h, 42)).phase == "starting"
+    arm = await h.store.get_arm(REPO, 42)
+    assert arm is not None and arm.sha == "b" * 40
+    assert not any(
+        n.action.payload.get("event") == "merge.failed"
+        for n in await h.store.list_actions(
+            repo=REPO, number=42, kinds=[ActionKind.NOTIFY]
+        )
+    )
+
+
+async def test_superseded_merge_step_continues_on_new_head(
+    harness: Harness,
+) -> None:
+    """A ``pr.merge`` step superseded because the head moved continues on the new
+    head instead of marking the PR blocked."""
+    h = harness
+    execute = h.service.actuator.execute
+    h.forge.put_pr(_ready(43, "c" * 40, _ci(43, "success")))
+    moved_merge = False
+
+    async def move_head_before_merge(action_id: str, approver: str | None = None):  # type: ignore[no-untyped-def]
+        nonlocal moved_merge
+        rec = await h.store.get_action(action_id)
+        if (
+            not moved_merge
+            and rec is not None
+            and rec.action.number == 43
+            and rec.action.kind == ActionKind.PR_MERGE
+        ):
+            moved_merge = True
+            pr = await h.forge.get_pr(REPO, 43)
+            assert pr is not None
+            h.forge.put_pr(
+                pr.model_copy(
+                    update={
+                        "head_sha": "d" * 40,
+                        "labels": [],
+                        "checks": [],
+                        "commits": [
+                            *pr.commits,
+                            Commit(sha="d" * 40, message="fix", author_login="alice"),
+                        ],
+                    }
+                )
+            )
+        return await execute(action_id, approver)
+
+    h.service.actuator.execute = move_head_before_merge  # type: ignore[method-assign]
+    await _schedule(h, 43)
+    await h.settle()
+
+    [merge_rec] = await h.store.list_actions(
+        repo=REPO, number=43, kinds=[ActionKind.PR_MERGE]
+    )
+    assert merge_rec.status == ActionStatus.SUPERSEDED
+    assert (await _phase(h, 43)).phase == "starting"
+    arm_43 = await h.store.get_arm(REPO, 43)
+    assert arm_43 is not None and arm_43.sha == "d" * 40
+    assert [w for w in h.forge.writes_of("add_labels") if w["number"] == 43]

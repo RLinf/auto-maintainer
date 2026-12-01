@@ -533,6 +533,28 @@ class MergePlaybook(Playbook):
             action.provenance.requested_by = arm.armed_by
             return action
 
+        landing = (
+            state.since is not None
+            and (now - state.since).total_seconds() < LANDING_SECONDS
+        )
+        if (
+            state.phase == "updating"
+            and same_commit(state.updated_from, pr.head_sha)
+            and landing
+        ):
+            # The base merge was asked for and has not reached the PR yet; wait
+            # even if ``behind_base`` temporarily reads false or mergeability is
+            # still unknown before the new head lands.
+            return PlaybookResult(
+                wait=wait.model_copy(
+                    update={
+                        "seconds": LANDING_SECONDS,
+                        "reason": f"merging {pr.base_ref} in",
+                    }
+                ),
+                result={"phase": "updating"},
+            )
+
         if pr.mergeable == Mergeable.UNKNOWN and state.unknown_reads < UNKNOWN_READS:
             # GitHub works out whether a PR merges cleanly in the background, after
             # the base moves; a conflicting PR runs no CI, so CI is not started on a
@@ -659,26 +681,7 @@ class MergePlaybook(Playbook):
                 result={"phase": "merging"},
             )
 
-        landing = (
-            state.since is not None
-            and (now - state.since).total_seconds() < LANDING_SECONDS
-        )
         if one and pr.behind_base:
-            if (
-                state.phase == "updating"
-                and same_commit(state.updated_from, pr.head_sha)
-                and landing
-            ):
-                # The base merge was asked for and has not reached the PR yet.
-                return PlaybookResult(
-                    wait=wait.model_copy(
-                        update={
-                            "seconds": LANDING_SECONDS,
-                            "reason": f"merging {pr.base_ref} in",
-                        }
-                    ),
-                    result={"phase": "updating"},
-                )
             if (
                 pr.head_repo not in (None, "", pr.repo)
                 and pr.maintainer_can_modify is False
@@ -2348,9 +2351,16 @@ class MergePlaybook(Playbook):
     ) -> tuple[ActionKind, str, str] | None:
         """The kind of a step the schedule took for this PR that failed, why, and
         whose sign-in lacked a scope the forge asked for (``service``, ``person``,
-        or empty); ``None`` when the failed action was not one of the schedule's."""
+        or empty); ``None`` when the failed action was not one of the schedule's
+        or was superseded because the PR moved on."""
+        if event.payload.get("status") == ActionStatus.SUPERSEDED:
+            return None
         record_ = await ctx.store.get_action(str(event.payload.get("action_id") or ""))
-        if record_ is None or record_.action.provenance.scheduled_by != arm.armed_by:
+        if (
+            record_ is None
+            or record_.status == ActionStatus.SUPERSEDED
+            or record_.action.provenance.scheduled_by != arm.armed_by
+        ):
             return None
         error = str(event.payload.get("error") or record_.error or "it failed")
         return self._explain_failure(record_, error)
@@ -2459,6 +2469,7 @@ class MergePlaybook(Playbook):
                 arm = await self._to_bottom(ctx, arm)
                 state.phase = "queued"
             state.updates = 0
+            state.updated_from = None
             state.cancelled = []
             state.cancel_to_rerun = []
             return arm
