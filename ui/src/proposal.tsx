@@ -5,7 +5,7 @@
 // job view.
 
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { unwatchAction, watchAction } from "./events";
 import { api, type AgentJob, type ProposalWithAction } from "./api";
@@ -132,6 +132,7 @@ export function ProposalCard({
   onToggleCollapse?: () => void;
 }) {
   const t = useT();
+  const toast = useToast();
   const me = useMe().data;
   const record = proposal.action;
   const action = record?.action;
@@ -200,24 +201,39 @@ export function ProposalCard({
           }
       : {}),
   });
+  const warningKey = proposal.warnings.join("\n");
+  const recordStamp = `${record?.updated_at ?? ""}\n${record?.error ?? ""}\n${warningKey}`;
+  const approvedStamp = useRef<string | null>(null);
   const approve = useAct(async (as?: boolean) => {
     const edited = editing || changedTarget || dropped.length ? editedPayload() : undefined;
     const mine = as ?? postAsMe;
+    approvedStamp.current = recordStamp;
     // The approval returns before the action runs; the page says how it went.
     watchAction(proposal.action_id, actionTitle(kind, action?.number, t));
     try {
       return await api.post(`/api/proposals/${proposal.id}/approve`, { ...(edited ? { payload: edited } : {}), ...(mine ? { as_me: true } : {}) });
     } catch (e) {
+      approvedStamp.current = null;
       unwatchAction(proposal.action_id);
       throw e;
     }
   }, PROPOSAL_KEYS);
+  // When an approved proposal fails before writing (e.g. leak guard or refused push)
+  // and returns to pending without unmounting this card, re-enable its controls.
+  useEffect(() => {
+    if (approve.isSuccess && proposal.state === "pending" && approvedStamp.current !== null && recordStamp !== approvedStamp.current) {
+      approvedStamp.current = null;
+      approve.reset();
+    }
+  }, [approve, proposal.state, recordStamp]);
   // Keeps the edits on the draft without posting it; posting later sends what was saved.
   const save = useAct(() => api.post(`/api/proposals/${proposal.id}/edit`, { payload: editedPayload() }), PROPOSAL_KEYS);
   const reject = useAct((reason: string) => api.post(`/api/proposals/${proposal.id}/reject`, { reason }), PROPOSAL_KEYS);
+  const reopen = useAct(() => api.post(`/api/proposals/${proposal.id}/reopen`, {}), PROPOSAL_KEYS);
 
   if (!action) return <div className="proposal muted">Action {proposal.action_id} is missing.</div>;
   const done = proposal.state !== "pending" || approve.isSuccess || reject.isSuccess;
+  const canRecover = proposal.state === "failed" && isFix && !reopen.isSuccess;
   // The repository's maintainers decide every proposal; a reviewer, the ones they asked for.
   const decides = proposal.can_decide !== false;
   const requester = proposal.requester ?? proposal.requested_by;
@@ -352,7 +368,7 @@ export function ProposalCard({
         )}
         {action.number == null && <span className="small muted">{action.repo}</span>}
         {action.head_sha && <span className="mono muted">{action.head_sha.slice(0, 7)}</span>}
-        <Status value={approve.isSuccess ? "approved" : reject.isSuccess ? "rejected" : proposal.state} />
+        <Status value={approve.isSuccess ? "approved" : reject.isSuccess ? "rejected" : reopen.isSuccess ? "pending" : proposal.state} />
         <span className="muted small right">
           {requester ? `${t("requested by")} ${requester === me?.login ? t("you") : requester} · ` : ""}
           <When at={proposal.created_at} />
@@ -361,6 +377,11 @@ export function ProposalCard({
       {!collapsed && (
         <>
           {action.rationale && <div className="small muted">{action.rationale}</div>}
+          {proposal.state === "failed" && record?.error && (
+            <div className="small" style={{ color: "var(--bad)" }}>
+              {record.error}
+            </div>
+          )}
           {proposal.warnings.length > 0 && (
             <ul className="small" style={{ margin: 0, paddingLeft: 18, color: "var(--warn)" }}>
               {proposal.warnings.map((w) => (
@@ -499,7 +520,39 @@ export function ProposalCard({
         </span>
       )}
       {!collapsed && proposal.edited && !editing && !done && <span className="small muted">{t("Edited; posting sends the saved version.")}</span>}
-      <ErrorBox error={approve.error || reject.error || save.error} />
+      {canRecover && !decides && (
+        <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <span className="small muted" style={{ flex: "1 1 12rem" }}>
+            {requester
+              ? `${t("A maintainer of the repository, or the person who asked for it, decides this:")} @${requester}.`
+              : t("A maintainer of the repository decides this.")}
+          </span>
+          {discuss}
+        </div>
+      )}
+      {canRecover && decides && (
+        <div className="row">
+          <button
+            className="primary"
+            disabled={reopen.isPending}
+            onClick={() =>
+              reopen.mutate(undefined, {
+                onSuccess: () =>
+                  toast({
+                    title: t("Draft recovered"),
+                    body: t("Returned to pending proposals to change how it is delivered, edit, or push again."),
+                    icon: "check",
+                  }),
+              })
+            }
+          >
+            <Icon name="refresh" size={14} />
+            {reopen.isPending ? t("Recovering…") : t("Recover draft")}
+          </button>
+          {discuss}
+        </div>
+      )}
+      <ErrorBox error={approve.error || reject.error || save.error || reopen.error} />
     </div>
   );
 }

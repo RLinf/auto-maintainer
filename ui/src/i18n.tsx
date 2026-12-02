@@ -3071,6 +3071,14 @@ const zh: Record<string, string> = {
   "Read the service repository's PRs and commits from GitHub now": "立即从 GitHub 读取服务仓库的 PR 和提交",
   "Service status refreshed": "已刷新服务状态",
   "Could not refresh service status": "无法刷新服务状态",
+  "Recover draft": "恢复草稿",
+  "Recovering…": "恢复中…",
+  "Draft recovered": "已恢复草稿",
+  "Returned to pending proposals to change how it is delivered, edit, or push again.": "已放回待审批，可切换交付方式、编辑或重新推送。",
+  "No failed fix drafts.": "没有推送失败的修复草稿。",
+  "Failed drafts": "失败的草稿",
+  "failed draft": "份失败的草稿",
+  "failed drafts": "份失败的草稿",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

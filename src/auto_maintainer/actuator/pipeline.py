@@ -114,6 +114,9 @@ not seen (an arm automatic scheduling made, or one that followed later commits,
 pushing an agent's code as someone. A base merge brings in only the base, so it runs
 for those too."""
 
+RECOVERABLE_KINDS = frozenset({ActionKind.PR_FIX})
+"""Action kinds whose failed proposals may be returned to pending for editing and retry."""
+
 
 class ApprovalError(ValueError):
     pass
@@ -549,6 +552,9 @@ class ActionPipeline:
         proposal.state = ProposalState.APPROVED
         proposal.decided_by = login
         proposal.decided_at = self.clock.now()
+        proposal.warnings = [
+            w for w in proposal.warnings if not w.startswith("not done: ")
+        ]
         await self.store.save_proposal(proposal)
         await self._redecide(record, login)
         await self.bus.publish(
@@ -701,6 +707,7 @@ class ActionPipeline:
         record.approver = login
         if decision.kind == DecisionKind.EXECUTE:
             record.status = ActionStatus.QUEUED
+            record.error = None
             await self.store.save_action(record)
             self.actuator.enqueue(action.id, action.repo, login, action.kind)
         else:
@@ -733,6 +740,65 @@ class ActionPipeline:
             f"not done: {why}",
         ]
         await self.store.save_proposal(proposal)
+
+    async def reopen(self, proposal_id: str, login: str) -> Proposal:
+        """Return a failed recoverable proposal (a ``pr.fix`` draft) to pending,
+        keeping the failure reason among its warnings, so a maintainer can switch
+        delivery mode, edit it, and approve it again."""
+        proposal = await self.store.get_proposal(proposal_id)
+        if proposal is None:
+            raise ApprovalError(f"proposal {proposal_id} does not exist")
+        if proposal.state != ProposalState.FAILED:
+            raise ApprovalError(
+                f"proposal {proposal_id} is {proposal.state}, not failed"
+            )
+        record = await self.store.get_action(proposal.action_id)
+        assert record is not None, f"proposal {proposal_id} points at a missing action"
+        action = record.action
+        if action.kind not in RECOVERABLE_KINDS:
+            raise ApprovalError(
+                f"{action.kind} proposals cannot be recovered after failure"
+            )
+        if record.status != ActionStatus.FAILED:
+            raise ApprovalError(f"action {action.id} is {record.status}, not failed")
+        proposal.state = ProposalState.PENDING
+        proposal.decided_by = proposal.decided_at = None
+        if record.error:
+            proposal.warnings = [
+                *(w for w in proposal.warnings if not w.startswith("not done: ")),
+                f"not done: {record.error}",
+            ]
+        record.status = ActionStatus.PROPOSED
+        record.approver = None
+        record.post_as = None
+        record.updated_at = self.clock.now()
+        await self.store.save_action(record)
+        await self.store.save_proposal(proposal)
+        await self.store.add_audit(
+            AuditEntry(
+                kind="proposal",
+                repo=action.repo,
+                number=action.number,
+                actor=login,
+                action_id=action.id,
+                summary="reopened after failure",
+            )
+        )
+        await self.bus.publish(
+            Event(
+                kind=EventKind.PROPOSAL_CREATED,
+                repo=action.repo,
+                number=action.number,
+                payload={
+                    "proposal": proposal.id,
+                    "action_id": action.id,
+                    "kind": action.kind,
+                    "reopened_by": login,
+                },
+                source="pipeline",
+            )
+        )
+        return proposal
 
     async def reject(self, proposal_id: str, login: str, reason: str = "") -> Proposal:
         clean = reason.strip()
