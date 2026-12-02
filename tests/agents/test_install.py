@@ -59,6 +59,8 @@ async def test_an_npm_package_is_installed_and_linked_from_the_data_bin(
     installer = AgentInstaller(data, npm=str(npm))
     assert installer.sources()["codex"] == "npm @openai/codex"
     # Every CLI the service runs comes from its publisher's own npm package or release.
+    assert installer.sources()["dsh"] == "npm @deepseek-ai/dsh"
+    assert installer.sources()["pi"] == "npm @earendil-works/pi-coding-agent"
     assert installer.sources()["opencode"] == "npm opencode-ai"
     assert installer.sources()["gemini"] == "npm @google/gemini-cli"
     lines: list[str] = []
