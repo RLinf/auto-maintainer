@@ -20,17 +20,19 @@ import { Skeleton, Tabs, useTab, useToast } from "../ui";
 export const CATEGORY_LABELS: Record<IssueCategory, string> = {
   bug: "Bug",
   performance: "Performance",
+  tracking: "Task tracker",
   feature: "Feature request",
   docs: "Docs",
   question: "Question",
   chore: "Chore",
 };
 
-export const CATEGORY_ORDER: IssueCategory[] = ["bug", "performance", "feature", "docs", "question", "chore"];
+export const CATEGORY_ORDER: IssueCategory[] = ["bug", "performance", "tracking", "feature", "docs", "question", "chore"];
 
 export const CATEGORY_TONE: Record<IssueCategory, string> = {
   bug: "status-bad",
   performance: "status-warn",
+  tracking: "status-info",
   feature: "status-info",
   docs: "",
   question: "",
@@ -114,6 +116,7 @@ export default function IssuesPage({ me: _me }: { me: Me }) {
   const views = [
     { id: "all", label: t("All open"), count: rows.length },
     { id: "bug", label: t("Bugs"), count: rows.filter((r) => r.category === "bug").length },
+    { id: "tracking", label: t("Task trackers"), count: rows.filter((r) => r.category === "tracking" || !!r.tracking).length },
     { id: "feature", label: t("Features"), count: rows.filter((r) => r.category === "feature").length },
     { id: "perf", label: t("Performance"), count: rows.filter((r) => r.category === "performance").length },
     { id: "support", label: t("Questions & Docs"), count: rows.filter((r) => r.category === "question" || r.category === "docs").length },
@@ -126,19 +129,21 @@ export default function IssuesPage({ me: _me }: { me: Me }) {
   const source =
     view === "bug"
       ? rows.filter((r) => r.category === "bug")
-      : view === "feature"
-        ? rows.filter((r) => r.category === "feature")
-        : view === "perf"
-          ? rows.filter((r) => r.category === "performance")
-          : view === "support"
-            ? rows.filter((r) => r.category === "question" || r.category === "docs")
-            : view === "unverified"
-              ? rows.filter((r) => !r.diagnosis)
-              : view === "verified"
-                ? rows.filter((r) => !!r.diagnosis)
-                : view === "drafts"
-                  ? rows.filter((r) => r.pending_drafts > 0)
-                  : rows;
+      : view === "tracking"
+        ? rows.filter((r) => r.category === "tracking" || !!r.tracking)
+        : view === "feature"
+          ? rows.filter((r) => r.category === "feature")
+          : view === "perf"
+            ? rows.filter((r) => r.category === "performance")
+            : view === "support"
+              ? rows.filter((r) => r.category === "question" || r.category === "docs")
+              : view === "unverified"
+                ? rows.filter((r) => !r.diagnosis)
+                : view === "verified"
+                  ? rows.filter((r) => !!r.diagnosis)
+                  : view === "drafts"
+                    ? rows.filter((r) => r.pending_drafts > 0)
+                    : rows;
 
   const list = useList<IssueRow>({
     rows: source,
@@ -283,10 +288,52 @@ export default function IssuesPage({ me: _me }: { me: Me }) {
             {r.comments_count > 0 ? ` · ${r.comments_count} ${t("comments")}` : ""}
             {!scope ? ` · ${r.repo}` : ""}
           </div>
-          {(r.diagnosis?.summary || r.summary) && (
-            <div className="small muted truncate hide-narrow" style={{ maxWidth: 560 }} title={r.diagnosis?.summary || r.summary}>
-              {r.diagnosis?.summary || r.summary}
+          {r.tracking && r.tracking.total > 0 ? (
+            <div className="row small muted" style={{ gap: 8, marginTop: 4, alignItems: "center", flexWrap: "wrap" }}>
+              <span
+                style={{
+                  display: "inline-flex",
+                  width: 84,
+                  height: 6,
+                  borderRadius: 99,
+                  background: "var(--surface-2)",
+                  overflow: "hidden",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                <span
+                  style={{
+                    width: `${Math.round(((r.tracking.done + r.tracking.pr_merged) / r.tracking.total) * 100)}%`,
+                    background: "var(--ok)",
+                  }}
+                />
+                <span
+                  style={{
+                    width: `${Math.round(((r.tracking.pr_open + r.tracking.in_progress) / r.tracking.total) * 100)}%`,
+                    background: "var(--accent)",
+                  }}
+                />
+              </span>
+              <span className="num">
+                {r.tracking.done}/{r.tracking.total} {t("done")}
+              </span>
+              {r.tracking.pr_open + r.tracking.in_progress > 0 && (
+                <span>
+                  · {r.tracking.pr_open + r.tracking.in_progress} {t("in progress")}
+                </span>
+              )}
+              {r.tracking.merged_to_close_count > 0 && (
+                <span className="pill status-ok">
+                  {r.tracking.merged_to_close_count} {t("PR merged")}
+                </span>
+              )}
             </div>
+          ) : (
+            (r.diagnosis?.summary || r.summary) && (
+              <div className="small muted truncate hide-narrow" style={{ maxWidth: 560 }} title={r.diagnosis?.summary || r.summary}>
+                {r.diagnosis?.summary || r.summary}
+              </div>
+            )
           )}
         </div>
       ),
@@ -312,6 +359,27 @@ export default function IssuesPage({ me: _me }: { me: Me }) {
             </button>
           ) : r.diagnosis ? (
             <VerdictPill verdict={r.diagnosis.verdict} confidence={r.diagnosis.confidence} />
+          ) : r.tracking ? (
+            <div className="stack" style={{ gap: 3, alignItems: "flex-start" }}>
+              {r.tracking.pending_comments > 0 && (
+                <span className="pill status-warn">
+                  {r.tracking.pending_comments} {t("pending replies")}
+                </span>
+              )}
+              {r.tracking.drift_count > 0 && (
+                <span className="pill status-info">
+                  {r.tracking.drift_count} {t("body sync")}
+                </span>
+              )}
+              {r.tracking.stale_count > 0 && (
+                <span className="pill status-bad">
+                  {r.tracking.stale_count} {t("stale")}
+                </span>
+              )}
+              {r.tracking.pending_comments === 0 && r.tracking.drift_count === 0 && r.tracking.stale_count === 0 && (
+                <span className="pill status-ok">{t("Up to date")}</span>
+              )}
+            </div>
           ) : (
             <span className="small muted">{t("Not verified")}</span>
           )}

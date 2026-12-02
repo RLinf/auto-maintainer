@@ -541,6 +541,25 @@ class FakeForge:
         )
         self._update_pr(repo, number, title=self._text(title), body=self._text(body))
 
+    async def update_issue(
+        self, repo: str, number: int, title: PublicText, body: PublicText
+    ) -> None:
+        t = self._text(title)
+        b = self._text(body)
+        self._record(
+            "update_issue",
+            repo=repo,
+            number=number,
+            title=t,
+            body=b,
+            author=self.login,
+        )
+        iss = self.issues.get((repo, number))
+        if iss is not None:
+            self.issues[(repo, number)] = iss.model_copy(
+                update={"title": t, "body": b, "updated_at": utc_now()}
+            )
+
     async def convert_to_draft(self, repo: str, number: int) -> None:
         self._record("convert_to_draft", repo=repo, number=number)
         self._update_pr(repo, number, is_draft=True)

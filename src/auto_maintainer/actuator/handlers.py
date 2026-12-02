@@ -36,6 +36,7 @@ from ..domain.actions import (
     FixPrPayload,
     InlineComment,
     IssueCommentPayload,
+    IssueEditPayload,
     IssueLabelPayload,
     LabelPayload,
     LabReproducePayload,
@@ -656,6 +657,28 @@ async def _issue_label(
     return {"added": labels}
 
 
+def _issue_participants(issue: Any) -> set[str]:
+    """Logins already participating in an issue (author, commenters, linked PR
+    authors, and @mentions in the issue text), allowed past the leak guard."""
+    also: set[str] = set()
+    if issue is None:
+        return also
+    if issue.author:
+        also.add(issue.author.lower())
+    for c in issue.comments:
+        if c.author:
+            also.add(c.author.lower())
+    for lp in getattr(issue, "linked_prs", ()):
+        if lp.author:
+            also.add(lp.author.lower())
+    also |= mentioned(
+        "\n".join(
+            [issue.title, issue.body, *(c.body for c in issue.comments if c.body)]
+        )
+    )
+    return also
+
+
 async def _issue_comment(
     x: ExecContext,
     action: Action,
@@ -665,16 +688,8 @@ async def _issue_comment(
 ) -> dict[str, Any]:
     assert profile is not None and action.number is not None
     p = IssueCommentPayload.model_validate(action.payload)
-    also: set[str] = set()
     issue = await x.reader.get_issue(action.repo, action.number)
-    if issue is not None:
-        if issue.author:
-            also.add(issue.author.lower())
-        also |= mentioned(
-            "\n".join(
-                [issue.title, issue.body, *(c.body for c in issue.comments if c.body)]
-            )
-        )
+    also = _issue_participants(issue)
     body = await x.public(
         action,
         profile,
@@ -686,6 +701,47 @@ async def _issue_comment(
     )
     ref = await x.writer.create_comment(action.repo, action.number, body)
     return {"comment_id": ref.id}
+
+
+async def _issue_edit(
+    x: ExecContext,
+    action: Action,
+    profile: RepoProfile | None,
+    pr: PrSnapshot | None,
+    approver: str | None,
+) -> dict[str, Any]:
+    """Set an issue's title and description, as the person who approved it."""
+    assert profile is not None and action.number is not None
+    p = IssueEditPayload.model_validate(action.payload)
+    issue = await x.reader.get_issue(action.repo, action.number)
+    if issue is not None and p.title == issue.title and p.body == issue.body:
+        raise Noop("the issue title and description are already these")
+    also = _issue_participants(issue)
+    title_pub = await x.public(
+        action,
+        profile,
+        p.title,
+        marker_kind="issue-edit",
+        pr=None,
+        bare=True,
+        also_mention=also,
+    )
+    body_pub = await x.public(
+        action,
+        profile,
+        p.body or " ",
+        marker_kind="issue-edit",
+        pr=None,
+        bare=True,
+        also_mention=also,
+    )
+    await x.writer.update_issue(action.repo, action.number, title_pub, body_pub)
+    stored = await x.store.get_issue_snapshot(action.repo, action.number)
+    if stored is not None:
+        await x.store.save_issue_snapshot(
+            stored.model_copy(update={"title": p.title, "body": p.body})
+        )
+    return {"title": p.title}
 
 
 async def _lab_run(
@@ -1313,6 +1369,7 @@ HANDLERS: dict[ActionKind, HandlerSpec] = {
     ActionKind.PR_EDIT: HandlerSpec(_pr_edit, needs_pr=True),
     ActionKind.ISSUE_LABEL: HandlerSpec(_issue_label),
     ActionKind.ISSUE_COMMENT: HandlerSpec(_issue_comment),
+    ActionKind.ISSUE_EDIT: HandlerSpec(_issue_edit),
     ActionKind.LAB_RUN: HandlerSpec(_lab_run, needs_pr=True, needs_current_head=True),
     ActionKind.LAB_REPRODUCE: HandlerSpec(
         _lab_reproduce, needs_pr=True, needs_current_head=True

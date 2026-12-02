@@ -25,7 +25,7 @@ import { ConnectGitHub } from "./connectGitHub";
 export const PROPOSAL_KEYS = [["proposals"], ["service"], ["pr"], ["prs"], ["issue"], ["issues"], ["repos"], ["audit"], ["work"], ["job"]];
 
 /** Kinds a maintainer may approve as themselves, with their own GitHub account. */
-const AS_ME = new Set(["review.post", "pr.fix", "issue.comment", "issue.label"]);
+const AS_ME = new Set(["review.post", "pr.fix", "issue.comment", "issue.label", "issue.edit"]);
 
 /** Kinds whose ``body`` is Markdown posted on GitHub. */
 const POSTED_BODY = new Set([
@@ -37,6 +37,7 @@ const POSTED_BODY = new Set([
   "pr.convert_to_draft",
   "pr.close",
   "issue.comment",
+  "issue.edit",
   "pr.merge",
   "pr.fix",
   "pr.edit",
@@ -76,6 +77,7 @@ const KIND_LABELS: Record<string, string> = {
   "pr.edit": "Edit the PR",
   "issue.label": "Label an issue",
   "issue.comment": "Comment on an issue",
+  "issue.edit": "Edit the issue",
   "lab.run": "Run a lab test",
   "lab.reproduce": "Reproduce on a test machine",
   "lab.review": "Test during reviews on a test machine",
@@ -98,6 +100,58 @@ function str(v: unknown): string {
 
 function list(v: unknown): string[] {
   return Array.isArray(v) ? v.map(String) : [];
+}
+
+/** Compact line-based diff for issue.edit previews (shows only changed lines + 1 context line). */
+function simpleLineDiff(before: string, after: string): string {
+  const a = before.split(/\r?\n/);
+  const b = after.split(/\r?\n/);
+  const out: string[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) {
+      i++;
+      j++;
+      continue;
+    }
+    // Look ahead for the next matching line (insertion / deletion / replacement)
+    let matched = false;
+    for (let look = 1; look <= 4 && !matched; look++) {
+      if (j + look < b.length && i < a.length && a[i] === b[j + look]) {
+        if (i > 0) out.push(` ${a[i - 1]}`);
+        for (let k = 0; k < look; k++) out.push(`+${b[j + k]}`);
+        if (i < a.length) out.push(` ${a[i]}`);
+        out.push("---");
+        j += look;
+        matched = true;
+      } else if (i + look < a.length && j < b.length && a[i + look] === b[j]) {
+        if (i > 0) out.push(` ${a[i - 1]}`);
+        for (let k = 0; k < look; k++) out.push(`-${a[i + k]}`);
+        if (j < b.length) out.push(` ${b[j]}`);
+        out.push("---");
+        i += look;
+        matched = true;
+      }
+    }
+    if (!matched) {
+      if (i > 0 && (out.length === 0 || out[out.length - 1] === "---")) out.push(` ${a[i - 1]}`);
+      if (i < a.length) {
+        out.push(`-${a[i]}`);
+        i++;
+      }
+      if (j < b.length) {
+        out.push(`+${b[j]}`);
+        j++;
+      }
+      if (i < a.length && j < b.length && a[i] === b[j]) {
+        out.push(` ${a[i]}`);
+        out.push("---");
+      }
+    }
+  }
+  if (out[out.length - 1] === "---") out.pop();
+  return out.length ? `@@ issue body diff @@\n${out.join("\n")}` : "";
 }
 
 function readAsMe(): boolean {
@@ -163,8 +217,8 @@ export function ProposalCard({
   const isFix = kind === "pr.fix";
   const isNewPr = isFix && action?.number == null;
   const isDraftPr = isFix && payload.draft === true;
-  // A PR's new title and description are set only by a person, as themselves.
-  const isEdit = kind === "pr.edit";
+  // A PR's or issue's new title and description are set only by a person, as themselves.
+  const isEdit = kind === "pr.edit" || kind === "issue.edit";
   // A fork's held workflows are approved only by a person too, as themselves.
   const onlyAsMe = isEdit || kind === "ci.approve_run";
   // A fix, or a merge of the base branch, goes onto the PR's branch or as a PR into
@@ -303,11 +357,13 @@ export function ProposalCard({
         : t("Push the fix")
       : kind === "lab.reproduce"
         ? `${t("Run on")} ${str(payload.lab)}`
-        : kind === "review.post"
+        : kind === "review.post" || kind === "issue.comment"
           ? postAsMe
             ? t("Post as me")
             : t("Post")
-          : kind === "review.update" && payload.revises
+          : kind === "issue.edit"
+            ? t("Update issue as me")
+            : kind === "review.update" && payload.revises
             ? reviewAuthor
               ? t("Update the review as me")
               : t("Update the posted review")
@@ -621,11 +677,26 @@ function KindBody({
       <Markdown key="md" text={text} className="posted" />
     );
 
-  if (kind === "pr.edit") {
+  if (kind === "pr.edit" || kind === "issue.edit") {
+    const isIssueEdit = kind === "issue.edit";
+    const baseBody = isIssueEdit ? str(payload.base_body) : "";
+    const diffText =
+      isIssueEdit && baseBody && !editing && !raw
+        ? simpleLineDiff(baseBody, str(payload.body))
+        : "";
     parts.push(
       <div key="pr-edit" className="stack" style={{ gap: 6 }}>
-        <span className="small muted">{t("Sets the PR's title and description, as you:")}</span>
-        {editing ? <input key="title" value={title} onChange={(e) => setTitle(e.target.value)} aria-label={t("PR title")} /> : <strong>{str(payload.title)}</strong>}
+        <span className="small muted">
+          {isIssueEdit
+            ? t("Updates the issue's title and description, as you:")
+            : t("Sets the PR's title and description, as you:")}
+        </span>
+        {editing ? (
+          <input key="title" value={title} onChange={(e) => setTitle(e.target.value)} aria-label={isIssueEdit ? t("Issue title") : t("PR title")} />
+        ) : (
+          <strong>{str(payload.title)}</strong>
+        )}
+        {diffText && <Diff text={diffText} />}
       </div>,
     );
   }
@@ -699,13 +770,16 @@ function KindBody({
     );
   }
   if (typeof payload.body === "string") {
-    parts.push(
-      editing ? (
-        <textarea key="body" className="prose editor" value={body} onChange={(e) => setBody(e.target.value)} rows={Math.max(16, Math.min(60, body.split("\n").length + 4))} />
-      ) : (
-        posted(str(payload.body))
-      ),
-    );
+    const showDiffInstead = kind === "issue.edit" && !!str(payload.base_body) && !editing && !raw;
+    if (!showDiffInstead) {
+      parts.push(
+        editing ? (
+          <textarea key="body" className="prose editor" value={body} onChange={(e) => setBody(e.target.value)} rows={Math.max(16, Math.min(60, body.split("\n").length + 4))} />
+        ) : (
+          posted(str(payload.body))
+        ),
+      );
+    }
   }
   if (comments.length > 0) {
     parts.push(

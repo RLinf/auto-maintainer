@@ -18,24 +18,30 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 
 from auto_maintainer.domain.actions import ActionKind, ProposalState
+from auto_maintainer.domain.issue_tasks import (
+    TaskUpdateOp,
+    apply_task_updates,
+    parse_tracking_issue,
+)
 from auto_maintainer.domain.issues import (
     BASE_CATEGORY_SCORES,
     classify_issue_heuristic,
     heuristic_issue_evaluation,
+    is_tracking_issue,
     issue_priority_key,
     recompute_issue_priority,
 )
 from auto_maintainer.domain.permissions import Permission
 from auto_maintainer.domain.ports import UserToken
 from auto_maintainer.domain.scoring import StageGoal
-from auto_maintainer.domain.snapshot import IssueComment, IssueSnapshot
+from auto_maintainer.domain.snapshot import IssueComment, IssueSnapshot, LinkedPr
 from auto_maintainer.testing.harness import Harness
 from auto_maintainer.web.app import create_app
 
@@ -328,3 +334,347 @@ async def test_manual_issue_reply_draft_and_access_control(
         assert res.json()["proposal_id"] is not None
         detail = (await maria.get(f"/api/issues/{REPO}/102")).json()
         assert len(detail["proposals"]) == 1
+
+
+_TRACKING_BODY = """\
+Community contribution tasks tracker.
+
+### How to Contribute
+1. Comment to claim a task.
+2. Minimal PR checklist:
+   - [ ] Self-contained code
+   - [ ] README with launch command
+   - [ ] Tests included
+
+### 1. Algorithms
+
+#### Core RL
+- [ ] `[Easy]` **Dr. GRPO** — Unbiased GRPO【🚀contributing in acme/widget-hub#4, thanks @quincy 】
+- [ ] `[Easy]` **CISPO** — Clipped IS policy optimization【🚀contributing, thanks @sharon 】
+- [ ] `[Medium]` **FQL** — Flow Q-Learning【🚀contributing, thanks @dormant 】
+- [ ] `[Easy]` **GSPO** — Sequence-level policy optimization
+
+### 2. Environments
+
+#### Benchmarks
+- [x] `[Easy]` **SmolEnv** — Lightweight benchmark【🎉done in [acme/widget-hub#2](https://github.com/acme/widget-hub/pull/2), thanks @asaka 】
+- [ ] `[Medium]` **VLABench** — Long-horizon benchmark
+- [ ] `[Medium]` **LocoBench** — Locomotion benchmark
+"""
+
+
+def _tracking_issue() -> IssueSnapshot:
+    now = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    return IssueSnapshot(
+        repo=REPO,
+        number=200,
+        title="v0.5 Community Contribution Tasks",
+        body=_TRACKING_BODY,
+        author="maria",
+        created_at=now - timedelta(days=25),
+        updated_at=now,
+        url=f"https://github.com/{REPO}/issues/200",
+        comments_count=6,
+        comments=[
+            IssueComment(
+                id=1,
+                author="dormant",
+                body="I'd like to claim FQL!",
+                created_at=now - timedelta(days=20),
+            ),
+            IssueComment(
+                id=2,
+                author="maria",
+                body="> I'd like to claim FQL!\n\nWelcome @dormant! Marked FQL in progress.",
+                created_at=now - timedelta(days=19),
+            ),
+            IssueComment(
+                id=3,
+                author="sharon",
+                body="I opened acme/widget-hub#10 for CISPO! All tests passed.",
+                created_at=now - timedelta(days=1),
+            ),
+            IssueComment(
+                id=4,
+                author="cyan",
+                body="I'd like to claim VLABench and check the observation parity.",
+                created_at=now - timedelta(hours=5),
+            ),
+            IssueComment(
+                id=5,
+                author="bob",
+                body="Hi, I'd like to claim CISPO as well if nobody is working on it.",
+                created_at=now - timedelta(hours=3),
+            ),
+            IssueComment(
+                id=6,
+                author="quincy",
+                body="Would you be open to adding **NewAlgo** as a new task under Algorithms?",
+                created_at=now - timedelta(hours=2),
+            ),
+        ],
+        linked_prs=[
+            LinkedPr(
+                repo="acme/widget-hub",
+                number=2,
+                title="feat: add SmolEnv",
+                state="MERGED",
+                author="asaka",
+                url="https://github.com/acme/widget-hub/pull/2",
+                merged_at=now - timedelta(days=10),
+            ),
+            LinkedPr(
+                repo="acme/widget-hub",
+                number=4,
+                title="feat: add Dr. GRPO",
+                state="MERGED",
+                author="quincy",
+                url="https://github.com/acme/widget-hub/pull/4",
+                merged_at=now - timedelta(hours=1),
+            ),
+            LinkedPr(
+                repo="acme/widget-hub",
+                number=10,
+                title="feat: add CISPO",
+                state="OPEN",
+                author="sharon",
+                url="https://github.com/acme/widget-hub/pull/10",
+                updated_at=now - timedelta(hours=4),
+            ),
+        ],
+    )
+
+
+def test_tracking_issue_parsing_drift_conflicts_stale_and_body_updates() -> None:
+    issue = _tracking_issue()
+    assert is_tracking_issue(issue)
+    assert classify_issue_heuristic(issue) == "tracking"
+
+    now = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    board = parse_tracking_issue(issue, maintainers={"maria"}, now=now, stale_days=14)
+
+    # Skipped meta checklist items under "How to Contribute"
+    titles = [t.title for t in board.tasks]
+    assert titles == [
+        "Dr. GRPO",
+        "CISPO",
+        "FQL",
+        "GSPO",
+        "SmolEnv",
+        "VLABench",
+        "LocoBench",
+    ]
+    by_title = {t.title: t for t in board.tasks}
+
+    # Dr. GRPO has a MERGED PR -> pr_merged + mark_done drift
+    assert by_title["Dr. GRPO"].status == "pr_merged"
+    assert by_title["Dr. GRPO"].drift is not None
+    assert by_title["Dr. GRPO"].drift.kind == "mark_done"
+
+    # CISPO has an OPEN cross-repo PR not yet in body -> pr_open + link_pr drift
+    assert by_title["CISPO"].status == "pr_open"
+    assert by_title["CISPO"].drift is not None
+    assert by_title["CISPO"].drift.kind == "link_pr"
+    assert "acme/widget-hub#10" in by_title["CISPO"].drift.prs
+
+    # FQL claimed 20 days ago with no PR -> stale
+    assert by_title["FQL"].status == "stale"
+    assert by_title["FQL"].is_stale is True
+    assert by_title["FQL"].days_inactive is not None
+    assert by_title["FQL"].days_inactive >= 19
+
+    # VLABench claimed in comment #4 -> in_progress + mark_claimed drift
+    assert by_title["VLABench"].status == "in_progress"
+    assert by_title["VLABench"].drift is not None
+    assert by_title["VLABench"].drift.kind == "mark_claimed"
+    assert by_title["VLABench"].drift.assignee == "cyan"
+
+    # SmolEnv is checked [x] -> done, no drift
+    assert by_title["SmolEnv"].status == "done"
+    assert by_title["SmolEnv"].drift is None
+
+    # Comment #1 was handled by #2; comments #3, #4, #5, #6 are pending
+    by_cid = {c.id: c for c in board.comments}
+    assert by_cid[1].handled is True
+    assert by_cid[3].handled is False
+    assert by_cid[4].handled is False
+    assert by_cid[5].handled is False
+    assert by_cid[5].conflicts and by_cid[5].conflicts[0].task_title == "CISPO"
+    assert by_cid[6].proposed_title == "NewAlgo"
+    assert board.summary.pending_comments == 4
+    assert board.summary.merged_to_close_count == 1
+    assert board.summary.stale_count == 1
+
+    # Apply batched updates: mark Dr. GRPO done, link CISPO PR, release FQL, add NewAlgo
+    preview = apply_task_updates(
+        issue.title,
+        issue.body,
+        [
+            TaskUpdateOp(
+                op="set_status",
+                line_index=by_title["Dr. GRPO"].line_index,
+                checked=True,
+                assignee="quincy",
+                prs=["acme/widget-hub#4"],
+                done=True,
+            ),
+            TaskUpdateOp(
+                op="set_status",
+                line_index=by_title["CISPO"].line_index,
+                checked=False,
+                assignee="sharon",
+                prs=["acme/widget-hub#10"],
+                done=False,
+            ),
+            TaskUpdateOp(op="release", line_index=by_title["FQL"].line_index),
+            TaskUpdateOp(
+                op="add_task",
+                section="1. Algorithms",
+                subsection="Core RL",
+                title="NewAlgo",
+                description="Fresh algorithm",
+                tags=["Easy"],
+                assignee="quincy",
+            ),
+        ],
+    )
+    assert "- [x] `[Easy]` **Dr. GRPO**" in preview.new_body
+    assert "🎉done in acme/widget-hub#4, thanks @quincy" in preview.new_body
+    assert "🚀contributing in acme/widget-hub#10, thanks @sharon" in preview.new_body
+    assert "- [ ] `[Medium]` **FQL** — Flow Q-Learning\n" in preview.new_body
+    assert (
+        "- [ ] `[Easy]` **NewAlgo** — Fresh algorithm【🚀contributing, thanks @quincy 】"
+        in preview.new_body
+    )
+    assert preview.changed_lines > 0
+    assert "@@" in preview.diff
+
+
+async def test_tracking_issue_api_apply_only_as_person_and_comment_reply(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Tracking issue API returns board state, previews diffs, enforces ONLY_AS_PERSON
+    on issue.edit, supports paired comment drafts, instant nudge drafts, and
+    comment-targeted codebase-aware agent replies."""
+    issue = _tracking_issue()
+    h.forge.issues[(REPO, 200)] = issue
+    await h.service.a.user_tokens.set("maria", UserToken(token="m"))  # type: ignore[union-attr]
+    h.runner.on(
+        "issue_diagnose",
+        lambda task: {
+            "summary": "Confirmed VLABench is unclaimed and gave EnvWorker pointer.",
+            "evidence": [
+                "`envs/base.py:EnvWorker` provides the chunked step interface."
+            ],
+            "draft_reply": (
+                "Welcome @cyan! There is no overlapping work on **VLABench**. "
+                "You can subclass `EnvWorker` in `envs/base.py` for the hub worker."
+            ),
+        },
+    )
+
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        await maria.post(f"/api/issues/sync?repo={REPO}")
+        listing = (await maria.get(f"/api/issues?repo={REPO}")).json()
+        row200 = next(r for r in listing if r["number"] == 200)
+        assert row200["category"] == "tracking"
+        assert row200["tracking"]["total"] == 7
+        assert row200["tracking"]["pending_comments"] == 4
+
+        detail = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        assert detail["tracking"] is not None
+        cispo = next(t for t in detail["tracking"]["tasks"] if t["title"] == "CISPO")
+
+        # 1. Preview diff
+        prev = (
+            await maria.post(
+                f"/api/issues/{REPO}/200/tasks/preview",
+                json={
+                    "operations": [
+                        {
+                            "op": "set_status",
+                            "line_index": cispo["line_index"],
+                            "checked": False,
+                            "assignee": "sharon",
+                            "prs": ["acme/widget-hub#10"],
+                            "done": False,
+                        }
+                    ]
+                },
+            )
+        ).json()
+        assert "acme/widget-hub#10" in prev["diff"]
+
+        # 2. Apply creates editable issue.edit + paired issue.comment proposals
+        applied = (
+            await maria.post(
+                f"/api/issues/{REPO}/200/tasks/apply",
+                json={
+                    "operations": [
+                        {
+                            "op": "set_status",
+                            "line_index": cispo["line_index"],
+                            "checked": False,
+                            "assignee": "sharon",
+                            "prs": ["acme/widget-hub#10"],
+                            "done": False,
+                        }
+                    ],
+                    "reply_body": "Thanks @sharon! Linked acme/widget-hub#10 in the tracker.",
+                },
+            )
+        ).json()
+        edit_prop_id = applied["edit_proposal_id"]
+        reply_prop_id = applied["reply_proposal_id"]
+        assert edit_prop_id and reply_prop_id
+
+        # Approving issue.edit WITHOUT as_me must be refused (ONLY_AS_PERSON)
+        refused = await maria.post(f"/api/proposals/{edit_prop_id}/approve", json={})
+        assert refused.status_code == 409
+
+        # Approving issue.edit WITH as_me executes update_issue as maria
+        ok_edit = await maria.post(
+            f"/api/proposals/{edit_prop_id}/approve", json={"as_me": True}
+        )
+        assert ok_edit.status_code == 200, ok_edit.text
+        ok_reply = await maria.post(
+            f"/api/proposals/{reply_prop_id}/approve", json={"as_me": True}
+        )
+        assert ok_reply.status_code == 200, ok_reply.text
+        await h.settle()
+
+        edits = h.forge.writes_of("update_issue")
+        assert len(edits) == 1
+        assert edits[0]["number"] == 200
+        assert "acme/widget-hub#10, thanks @sharon" in edits[0]["body"]
+
+        # 3. Comment-targeted codebase-aware AI reply draft
+        ai_res = await maria.post(
+            f"/api/issues/{REPO}/200/comments/4/draft-reply",
+            json={"instructions": "Point to EnvWorker"},
+        )
+        assert ai_res.status_code == 200
+        await h.settle()
+
+        # 4. Instant nudge draft (stale check-in)
+        nudge = await maria.post(
+            f"/api/issues/{REPO}/200/tasks/nudge-draft",
+            json={
+                "kind": "stale",
+                "task_title": "FQL",
+                "assignee": "dormant",
+                "days_inactive": 20,
+            },
+        )
+        assert nudge.status_code == 200
+        assert nudge.json()["proposal_id"] is not None
+
+        after_detail = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        pending_bodies = [
+            p["action"]["action"]["payload"]["body"]
+            for p in after_detail["proposals"]
+            if p["action"]["action"]["kind"] == ActionKind.ISSUE_COMMENT
+        ]
+        assert any("Welcome @cyan!" in b for b in pending_bodies)
+        assert any("@dormant" in b and "20 days" in b for b in pending_bodies)

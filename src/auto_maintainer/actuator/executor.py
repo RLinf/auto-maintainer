@@ -48,6 +48,7 @@ AS_PERSON = frozenset(
         ActionKind.THREAD_RESOLVE,
         ActionKind.ISSUE_COMMENT,
         ActionKind.ISSUE_LABEL,
+        ActionKind.ISSUE_EDIT,
         ActionKind.CODE_PR,
     }
 )
@@ -58,6 +59,7 @@ ONLY_AS_PERSON = frozenset(
         ActionKind.PR_FIX,
         ActionKind.PR_APPROVE,
         ActionKind.PR_EDIT,
+        ActionKind.ISSUE_EDIT,
         ActionKind.CI_APPROVE_RUN,
         ActionKind.THREAD_RESOLVE,
     }

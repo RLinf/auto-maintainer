@@ -30,10 +30,13 @@ from .clock import utc_now
 from .scoring import Dimension, StageGoal
 from .snapshot import IssueSnapshot
 
-IssueCategory = Literal["bug", "performance", "feature", "docs", "question", "chore"]
+IssueCategory = Literal[
+    "bug", "performance", "tracking", "feature", "docs", "question", "chore"
+]
 ISSUE_CATEGORIES: tuple[IssueCategory, ...] = (
     "bug",
     "performance",
+    "tracking",
     "feature",
     "docs",
     "question",
@@ -66,6 +69,7 @@ ISSUE_VERDICTS: tuple[IssueVerdict, ...] = (
 BASE_CATEGORY_SCORES: dict[IssueCategory, float] = {
     "bug": 80.0,
     "performance": 68.0,
+    "tracking": 62.0,
     "feature": 58.0,
     "docs": 45.0,
     "question": 40.0,
@@ -114,6 +118,18 @@ def tier_for_issue(total: float) -> str:
 _LABEL_HINTS: tuple[tuple[IssueCategory, tuple[str, ...]], ...] = (
     ("bug", ("bug", "defect", "regression", "crash", "error", "fix", "broken")),
     ("performance", ("perf", "performance", "speed", "memory", "oom", "latency")),
+    (
+        "tracking",
+        (
+            "tracking",
+            "tracker",
+            "roadmap",
+            "umbrella",
+            "epic",
+            "call for contribution",
+            "contribution tasks",
+        ),
+    ),
     (
         "feature",
         ("feature", "enhancement", "proposal", "rfc", "request", "new ", "support"),
@@ -211,12 +227,42 @@ _BODY_HINTS: tuple[tuple[IssueCategory, tuple[str, ...]], ...] = (
 )
 
 
+_CHECKLIST_LINE_RE = re.compile(r"^\s*[-*]\s+\[[ xX]\]\s+\S", re.MULTILINE)
+_TRACKING_HINT_RE = re.compile(
+    r"\b(?:tracker|tracking|roadmap|contribution\s+tasks?|call\s+for\s+contribution|"
+    r"claim\s+a\s+task|task\s+list|umbrella|epic|subtasks?)\b|认领|任务列表|任务追踪",
+    re.I,
+)
+
+
+def is_tracking_issue(issue: IssueSnapshot) -> bool:
+    """Whether ``issue`` looks like a multi-task tracking / contribution-assignment issue."""
+    labels_low = [lbl.strip().lower() for lbl in issue.labels if lbl.strip()]
+    if any(
+        any(
+            tok in lbl for tok in ("tracking", "tracker", "roadmap", "umbrella", "epic")
+        )
+        for lbl in labels_low
+    ):
+        return True
+    body = issue.body or ""
+    checklist_count = len(_CHECKLIST_LINE_RE.findall(body))
+    if checklist_count >= 5:
+        return True
+    return bool(
+        checklist_count >= 3
+        and _TRACKING_HINT_RE.search(f"{issue.title or ''}\n{body[:2500]}")
+    )
+
+
 def classify_issue_heuristic(issue: IssueSnapshot) -> IssueCategory:
-    """Best-effort category from labels, title prefixes, and body keywords."""
+    """Best-effort category from labels, title prefixes, checklist structure, and body keywords."""
     labels_low = [lbl.strip().lower() for lbl in issue.labels if lbl.strip()]
     for category, tokens in _LABEL_HINTS:
         if any(any(tok in lbl for tok in tokens) for lbl in labels_low):
             return category
+    if is_tracking_issue(issue):
+        return "tracking"
     title = issue.title or ""
     for category, pattern in _TITLE_PREFIX_HINTS:
         if pattern.search(title):

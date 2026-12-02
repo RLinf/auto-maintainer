@@ -26,6 +26,7 @@ policy:
   lab.review: {level: auto}           # a review tests the PR on a machine the repository turned on; writes nothing to it
   issue.label: {level: shadow}
   issue.comment: {level: shadow}
+  issue.edit: {level: shadow}         # a person updates an issue's title/body; only ever as them
   lab.run: {level: shadow}
   memory.commit: {level: auto}
   memory.change: {level: auto}

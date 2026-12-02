@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -26,11 +26,19 @@ from ..domain.access import Grant
 from ..domain.actions import (
     ActionKind,
     IssueCommentPayload,
+    IssueEditPayload,
     ProposalState,
     make_action,
 )
 from ..domain.events import Event, EventKind
 from ..domain.ids import new_id
+from ..domain.issue_tasks import (
+    TaskUpdateOp,
+    TrackingBoard,
+    apply_task_updates,
+    extract_pr_refs,
+    parse_tracking_issue,
+)
 from ..domain.issues import (
     BASE_CATEGORY_SCORES,
     ISSUE_CATEGORIES,
@@ -39,11 +47,12 @@ from ..domain.issues import (
     IssueDiagnosis,
     IssueEvaluation,
     heuristic_issue_evaluation,
+    is_tracking_issue,
     issue_priority_key,
     recompute_issue_priority,
 )
 from ..domain.records import AuditEntry, JobStatus
-from ..domain.snapshot import IssueSnapshot
+from ..domain.snapshot import IssueSnapshot, LinkedPr
 from ..playbooks.issue_evaluate import issue_haystack
 from ..service import Service
 from .api import (
@@ -83,6 +92,104 @@ class IssueDraftBody(BaseModel):
     body: str = Field(min_length=1, max_length=32_000)
 
 
+class TaskPreviewBody(BaseModel):
+    operations: list[TaskUpdateOp] = Field(default_factory=list, max_length=100)
+
+
+class TaskApplyBody(BaseModel):
+    operations: list[TaskUpdateOp] = Field(default_factory=list, max_length=100)
+    custom_body: str | None = Field(default=None, max_length=65_536)
+    reply_body: str = Field(default="", max_length=32_000)
+
+
+class CommentReplyBody(BaseModel):
+    agent: str | None = None
+    instructions: str = Field(default="", max_length=2000)
+    task_id: str | None = None
+
+
+class TaskNudgeDraftBody(BaseModel):
+    kind: Literal["congrats", "stale", "welcome"]
+    task_title: str = Field(min_length=1, max_length=200)
+    assignee: str = Field(min_length=1, max_length=100)
+    prs: list[str] = Field(default_factory=list, max_length=10)
+    days_inactive: int | None = None
+    scope: str = Field(default="", max_length=120)
+
+
+ISSUE_ACTION_KINDS = (
+    ActionKind.ISSUE_COMMENT,
+    ActionKind.ISSUE_LABEL,
+    ActionKind.ISSUE_EDIT,
+)
+
+
+async def _extra_prs_for_issue(
+    service: Service, issue: IssueSnapshot
+) -> list[LinkedPr]:
+    """Resolve PR snapshots already stored locally for any PRs mentioned in the
+    issue body or comments, so same-repo and monitored companion-repo PRs show
+    live status without extra forge requests."""
+    known = {pr.repo for pr in issue.linked_prs} | {issue.repo}
+    text = "\n".join([issue.body or "", *(c.body for c in issue.comments if c.body)])
+    refs = extract_pr_refs(
+        text, issue.repo, issue_number=issue.number, known_repos=known
+    )
+    out: list[LinkedPr] = []
+    seen: set[tuple[str, int]] = set()
+    for r, n in refs[:40]:
+        key = (r.lower(), n)
+        if key in seen:
+            continue
+        seen.add(key)
+        snap = await service.store.get_snapshot(r, n)
+        if snap is None:
+            continue
+        out.append(
+            LinkedPr(
+                repo=snap.repo,
+                number=snap.number,
+                title=snap.title,
+                state=snap.state.value.upper(),
+                is_draft=snap.is_draft,
+                author=snap.author,
+                url=snap.url or f"https://github.com/{snap.repo}/pull/{snap.number}",
+                updated_at=snap.updated_at,
+                merged_at=getattr(snap, "merged_at", None),
+            )
+        )
+    return out
+
+
+async def _build_tracking_board(
+    service: Service,
+    issue: IssueSnapshot,
+    ev: IssueEvaluation,
+    *,
+    include_local_prs: bool = True,
+) -> TrackingBoard | None:
+    if ev.effective_category != "tracking" and not is_tracking_issue(issue):
+        return None
+    maintainers: set[str] = set()
+    if issue.author:
+        maintainers.add(issue.author)
+    try:
+        people = await service.profiles.people(issue.repo)
+        if people is not None:
+            for role in people.roles.values():
+                if role.maintains:
+                    maintainers.update(role.members)
+    except Exception:
+        pass
+    extra_prs = await _extra_prs_for_issue(service, issue) if include_local_prs else []
+    return parse_tracking_issue(
+        issue,
+        maintainers=maintainers,
+        extra_prs=extra_prs,
+        now=service.a.clock.now(),
+    )
+
+
 async def sync_repo_issues(service: Service, repo: str) -> list[IssueSnapshot]:
     """Fetch open issues from the forge, save snapshots, mark vanished issues closed,
     and ensure each open issue has at least a baseline heuristic evaluation."""
@@ -101,14 +208,19 @@ async def sync_repo_issues(service: Service, repo: str) -> list[IssueSnapshot]:
     for issue in fresh:
         open_numbers.add(issue.number)
         stored = await service.store.get_issue_snapshot(repo, issue.number)
-        # Preserve already-fetched comments when list_open_issues omits them.
-        if (
-            stored is not None
-            and stored.comments
-            and not issue.comments
-            and stored.comments_count == issue.comments_count
-        ):
-            issue = issue.model_copy(update={"comments": stored.comments})
+        # Preserve already-fetched comments & linked_prs when list_open_issues omits them.
+        if stored is not None:
+            preserved: dict[str, Any] = {}
+            if (
+                stored.comments
+                and not issue.comments
+                and stored.comments_count == issue.comments_count
+            ):
+                preserved["comments"] = stored.comments
+            if stored.linked_prs and not issue.linked_prs:
+                preserved["linked_prs"] = stored.linked_prs
+            if preserved:
+                issue = issue.model_copy(update=preserved)
         await service.store.save_issue_snapshot(issue)
         ev = existing_evals.get(issue.number)
         if ev is None:
@@ -138,6 +250,7 @@ def _serialize_row(
     diag: IssueDiagnosis | None,
     pending_drafts: int,
     active_job: dict[str, Any] | None,
+    tracking_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "repo": issue.repo,
@@ -176,6 +289,7 @@ def _serialize_row(
         ),
         "pending_drafts": pending_drafts,
         "active_job": active_job,
+        "tracking": tracking_summary,
     }
 
 
@@ -241,8 +355,7 @@ def build_router() -> APIRouter:
                 if (
                     act is not None
                     and act.action.number is not None
-                    and act.action.kind
-                    in (ActionKind.ISSUE_COMMENT, ActionKind.ISSUE_LABEL)
+                    and act.action.kind in ISSUE_ACTION_KINDS
                 ):
                     draft_counts[act.action.number] = (
                         draft_counts.get(act.action.number, 0) + 1
@@ -258,12 +371,18 @@ def build_router() -> APIRouter:
                 ev = evals.get(issue.number) or heuristic_issue_evaluation(
                     issue, goals, now
                 )
+                board = await _build_tracking_board(
+                    service, issue, ev, include_local_prs=False
+                )
                 row = _serialize_row(
                     issue,
                     ev,
                     diags.get(issue.number),
                     draft_counts.get(issue.number, 0),
                     active_by_issue.get((rname, issue.number)),
+                    board.summary.model_dump(mode="json")
+                    if board is not None
+                    else None,
                 )
                 out.append((issue_priority_key(ev), row))
 
@@ -366,7 +485,17 @@ def build_router() -> APIRouter:
         await require_view(service, user, repo)
 
         issue = await service.store.get_issue_snapshot(repo, number)
-        if issue is None or (issue.comments_count > 0 and not issue.comments):
+        needs_fetch = (
+            issue is None
+            or (issue.comments_count > 0 and not issue.comments)
+            or (
+                is_tracking_issue(issue)
+                and not issue.linked_prs
+                and bool(issue.comments)
+                and any("/pull/" in c.body or "#" in c.body for c in issue.comments)
+            )
+        )
+        if needs_fetch:
             fresh = await service.a.forge.get_issue(repo, number)
             if fresh is not None:
                 await service.store.save_issue_snapshot(fresh)
@@ -384,12 +513,26 @@ def build_router() -> APIRouter:
         if ev is None:
             ev = heuristic_issue_evaluation(issue, goals, service.a.clock.now())
             await service.store.save_issue_evaluation(ev)
+        elif (
+            ev.evaluated_by == "heuristic"
+            and ev.category_override is None
+            and ev.category != "tracking"
+            and is_tracking_issue(issue)
+        ):
+            ev = recompute_issue_priority(
+                ev.model_copy(update={"category": "tracking"}),
+                goals,
+                issue_haystack(issue, ev),
+                service.a.clock.now(),
+            )
+            await service.store.save_issue_evaluation(ev)
         diag = await service.store.get_issue_diagnosis(repo, number)
+        tracking = await _build_tracking_board(service, issue, ev)
 
         actions = await service.store.list_actions(
             repo=repo,
             number=number,
-            kinds=[ActionKind.ISSUE_COMMENT, ActionKind.ISSUE_LABEL],
+            kinds=list(ISSUE_ACTION_KINDS),
             limit=50,
         )
         pending_props = await service.store.list_proposals(ProposalState.PENDING, repo)
@@ -399,8 +542,7 @@ def build_router() -> APIRouter:
             if (
                 act is not None
                 and act.action.number == number
-                and act.action.kind
-                in (ActionKind.ISSUE_COMMENT, ActionKind.ISSUE_LABEL)
+                and act.action.kind in ISSUE_ACTION_KINDS
             ):
                 proposals.append(
                     {
@@ -420,6 +562,9 @@ def build_router() -> APIRouter:
                 "effective_category": ev.effective_category,
             },
             "diagnosis": diag.model_dump(mode="json") if diag is not None else None,
+            "tracking": tracking.model_dump(mode="json")
+            if tracking is not None
+            else None,
             "proposals": proposals,
             "actions": [a.model_dump(mode="json") for a in actions],
             "base_category_scores": BASE_CATEGORY_SCORES,
@@ -608,6 +753,214 @@ def build_router() -> APIRouter:
             number=number,
             discriminator=f"manual:{new_id('reply')}",
             rationale=f"reply drafted by {user.login} for issue #{number}",
+            draft_for=user.login,
+        )
+        action.provenance.requested_by = user.login
+        record = await service.pipeline.submit(action, force_propose=True)
+        proposal = await service.store.proposal_for_action(record.action.id)
+        return {
+            "action_id": record.action.id,
+            "proposal_id": proposal.id if proposal else None,
+            "status": record.status.value,
+        }
+
+    @r.post("/{repo:path}/{number:int}/tasks/preview")
+    async def preview_task_updates(
+        request: Request,
+        repo: str,
+        number: int,
+        body: TaskPreviewBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Preview exact Markdown diff of staged task board edits without mutating anything."""
+        service = service_of(request)
+        repo = repo_param(repo)
+        await require_view(service, user, repo)
+        issue = await service.store.get_issue_snapshot(
+            repo, number
+        ) or await service.a.forge.get_issue(repo, number)
+        if issue is None:
+            raise HTTPException(404, f"{repo}#{number} not found")
+        preview = apply_task_updates(issue.title, issue.body, body.operations)
+        return preview.model_dump(mode="json")
+
+    @r.post("/{repo:path}/{number:int}/tasks/apply")
+    async def apply_task_board_updates(
+        request: Request,
+        repo: str,
+        number: int,
+        body: TaskApplyBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Create an editable ``issue.edit`` proposal (always run as the approving
+        maintainer) for staged task-board changes, plus an optional paired
+        ``issue.comment`` proposal."""
+        service = service_of(request)
+        repo = repo_param(repo)
+        await require_view(service, user, repo)
+        issue = await service.a.forge.get_issue(
+            repo, number
+        ) or await service.store.get_issue_snapshot(repo, number)
+        if issue is None:
+            raise HTTPException(404, f"{repo}#{number} not found")
+        await service.store.save_issue_snapshot(issue)
+
+        if body.custom_body is not None:
+            new_body = body.custom_body
+        else:
+            preview = apply_task_updates(issue.title, issue.body, body.operations)
+            new_body = preview.new_body
+
+        if new_body == issue.body and not body.reply_body.strip():
+            raise HTTPException(400, "no changes to apply")
+
+        edit_proposal_id: str | None = None
+        edit_action_id: str | None = None
+        if new_body != issue.body:
+            edit_action = make_action(
+                ActionKind.ISSUE_EDIT,
+                repo,
+                IssueEditPayload(
+                    title=issue.title,
+                    body=new_body,
+                    base_body=issue.body,
+                ),
+                number=number,
+                discriminator=f"tasks:{new_id('edit')}",
+                rationale=(
+                    f"sync {len(body.operations) or 1} task tracker update(s) on "
+                    f"issue #{number} by {user.login}"
+                ),
+                draft_for=user.login,
+            )
+            edit_action.provenance.requested_by = user.login
+            rec = await service.pipeline.submit(edit_action, force_propose=True)
+            prop = await service.store.proposal_for_action(rec.action.id)
+            edit_action_id = rec.action.id
+            edit_proposal_id = prop.id if prop else None
+
+        reply_proposal_id: str | None = None
+        reply_action_id: str | None = None
+        if body.reply_body.strip():
+            reply_action = make_action(
+                ActionKind.ISSUE_COMMENT,
+                repo,
+                IssueCommentPayload(body=body.reply_body.strip()),
+                number=number,
+                discriminator=f"tasks-reply:{new_id('reply')}",
+                rationale=f"paired reply drafted by {user.login} for issue #{number}",
+                draft_for=user.login,
+            )
+            reply_action.provenance.requested_by = user.login
+            rec_r = await service.pipeline.submit(reply_action, force_propose=True)
+            prop_r = await service.store.proposal_for_action(rec_r.action.id)
+            reply_action_id = rec_r.action.id
+            reply_proposal_id = prop_r.id if prop_r else None
+
+        return {
+            "edit_action_id": edit_action_id,
+            "edit_proposal_id": edit_proposal_id,
+            "reply_action_id": reply_action_id,
+            "reply_proposal_id": reply_proposal_id,
+        }
+
+    @r.post("/{repo:path}/{number:int}/comments/{comment_id:int}/draft-reply")
+    async def draft_comment_reply(
+        request: Request,
+        repo: str,
+        number: int,
+        comment_id: int,
+        body: CommentReplyBody | None = None,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Run a codebase-aware agent to draft a reply to one specific comment on an issue."""
+        service = service_of(request)
+        repo = repo_param(repo)
+        await require_grant(
+            service, user, repo, Grant.REVIEW_ANY, "draft codebase-aware issue replies"
+        )
+        agent = body.agent if body else None
+        instructions = body.instructions.strip() if body else ""
+        task_id = body.task_id.strip() if (body and body.task_id) else None
+        if agent:
+            check_agent(service, agent)
+        event = Event(
+            kind=EventKind.DASHBOARD_COMMAND,
+            repo=repo,
+            number=number,
+            payload={
+                "command": "issue_diagnose",
+                "by": user.login,
+                "comment_id": comment_id,
+                **({"task_id": task_id} if task_id else {}),
+                **({"agent": agent} if agent else {}),
+                **({"instructions": instructions} if instructions else {}),
+            },
+            source="dashboard",
+        )
+        await service.bus.publish(event)
+        return {
+            "repo": repo,
+            "number": number,
+            "comment_id": comment_id,
+            "run": "queued",
+            "event": event.id,
+        }
+
+    @r.post("/{repo:path}/{number:int}/tasks/nudge-draft")
+    async def create_task_nudge_draft(
+        request: Request,
+        repo: str,
+        number: int,
+        body: TaskNudgeDraftBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Instant zero-cost editable reply draft for common tracker workflows
+        (congrats on merged PR, stale-claim check-in, or quick claim welcome)."""
+        service = service_of(request)
+        repo = repo_param(repo)
+        await require_view(service, user, repo)
+        assignee = body.assignee.lstrip("@").strip()
+        label = (
+            f"**{body.scope.strip()}** ({body.task_title})"
+            if body.scope.strip()
+            else f"**{body.task_title}**"
+        )
+        pr_str = ", ".join(p.strip() for p in body.prs if p.strip())
+
+        if body.kind == "congrats":
+            pr_note = f"{pr_str} is now merged, and " if pr_str else ""
+            text = (
+                f"Congratulations @{assignee}, and thank you for the {label} integration! "
+                f"{pr_note}I've marked the task as done in the tracker.\n\n"
+                "Really appreciate the contribution — looking forward to seeing more from you!"
+            )
+        elif body.kind == "stale":
+            days_note = (
+                f" (~{body.days_inactive} days since the last update)"
+                if body.days_inactive
+                else ""
+            )
+            text = (
+                f"Hi @{assignee}, just checking in on {label}{days_note} — "
+                "are you still actively working on this, or have you run into any blockers we can help with?\n\n"
+                "No rush at all; just let us know if you'd like to keep it reserved or open it up for other contributors."
+            )
+        else:
+            pr_note = f" and linked {pr_str}" if pr_str else ""
+            text = (
+                f"Welcome @{assignee}, and thanks for claiming {label}! "
+                f"I've marked it as in progress in the tracker{pr_note}.\n\n"
+                "Feel free to drop any questions here if you hit blockers. Looking forward to your PR!"
+            )
+
+        action = make_action(
+            ActionKind.ISSUE_COMMENT,
+            repo,
+            IssueCommentPayload(body=text),
+            number=number,
+            discriminator=f"nudge:{body.kind}:{new_id('reply')}",
+            rationale=f"{body.kind} reply drafted by {user.login} for @{assignee} on #{number}",
             draft_for=user.login,
         )
         action.provenance.requested_by = user.login

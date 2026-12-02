@@ -416,7 +416,150 @@ export interface Evaluation {
   evaluated_by: string;
 }
 
-export type IssueCategory = "bug" | "performance" | "feature" | "docs" | "question" | "chore";
+export type IssueCategory = "bug" | "performance" | "tracking" | "feature" | "docs" | "question" | "chore";
+
+export interface LinkedPr {
+  repo: string;
+  number: number;
+  title: string;
+  state: string;
+  is_draft: boolean;
+  author: string;
+  url: string;
+  updated_at: string | null;
+  merged_at: string | null;
+}
+
+export interface TrackingSummary {
+  total: number;
+  done: number;
+  pr_merged: number;
+  pr_open: number;
+  in_progress: number;
+  stale: number;
+  open: number;
+  drift_count: number;
+  pending_comments: number;
+  stale_count: number;
+  merged_to_close_count: number;
+}
+
+export type TaskStatus = "done" | "pr_merged" | "pr_open" | "in_progress" | "stale" | "open";
+export type CommentIntent = "claim" | "proposal" | "pr_update" | "question" | "progress";
+
+export interface TaskClaim {
+  assignee: string;
+  prs: string[];
+  scope: string;
+  done: boolean;
+  source: "body" | "comment" | "pr";
+  comment_id: number | null;
+  claimed_at: string | null;
+}
+
+export interface TaskDrift {
+  kind: "mark_done" | "link_pr" | "mark_claimed";
+  summary: string;
+  assignee: string;
+  prs: string[];
+  scope: string;
+  done: boolean;
+}
+
+export interface TrackingTask {
+  id: string;
+  line_index: number;
+  section: string;
+  subsection: string;
+  title: string;
+  aliases: string[];
+  description: string;
+  tags: string[];
+  checked: boolean;
+  raw_line: string;
+  status_badge: string;
+  body_claims: TaskClaim[];
+  inferred_claims: TaskClaim[];
+  linked_prs: LinkedPr[];
+  status: TaskStatus;
+  assignees: string[];
+  claimed_at: string | null;
+  last_activity_at: string | null;
+  days_inactive: number | null;
+  is_stale: boolean;
+  drift: TaskDrift | null;
+}
+
+export interface AnalyzedComment {
+  id: number;
+  author: string;
+  body: string;
+  created_at: string | null;
+  updated_at: string | null;
+  is_maintainer: boolean;
+  handled: boolean;
+  handled_by: string | null;
+  handled_at: string | null;
+  intents: CommentIntent[];
+  matched_task_ids: string[];
+  matched_task_titles: string[];
+  mentioned_prs: LinkedPr[];
+  conflicts: { task_id: string; task_title: string; claimed_by: string[] }[];
+  proposed_title: string;
+  suggested_scope: string;
+}
+
+export interface ContributorSummary {
+  login: string;
+  done: number;
+  pr_merged: number;
+  pr_open: number;
+  in_progress: number;
+  stale: number;
+  total: number;
+  task_ids: string[];
+  task_titles: string[];
+  prs: LinkedPr[];
+}
+
+export interface TrackingBoard {
+  repo: string;
+  number: number;
+  sections: { section: string; subsections: string[] }[];
+  tasks: TrackingTask[];
+  comments: AnalyzedComment[];
+  contributors: ContributorSummary[];
+  linked_prs: LinkedPr[];
+  summary: TrackingSummary;
+  uses_cjk_badges: boolean;
+  stale_days: number;
+}
+
+export interface TaskUpdateOp {
+  op: "set_status" | "release" | "add_task";
+  line_index?: number | null;
+  checked?: boolean | null;
+  assignee?: string;
+  prs?: string[];
+  scope?: string;
+  done?: boolean;
+  append_claim?: boolean;
+  section?: string;
+  subsection?: string;
+  title?: string;
+  description?: string;
+  tags?: string[];
+  /** Client-side display label for the pending queue. */
+  _label?: string;
+}
+
+export interface BodyUpdatePreview {
+  title: string;
+  base_body: string;
+  new_body: string;
+  diff: string;
+  changed_lines: number;
+}
 
 export type IssueVerdict =
   | "confirmed"
@@ -467,6 +610,7 @@ export interface IssueRow {
     playbook: string;
     status: string;
   } | null;
+  tracking?: TrackingSummary | null;
 }
 
 export interface IssueEvaluation {
@@ -534,6 +678,7 @@ export interface IssueDetail {
   };
   evaluation: IssueEvaluation;
   diagnosis: IssueDiagnosis | null;
+  tracking?: TrackingBoard | null;
   proposals: ProposalWithAction[];
   actions: ActionRecord[];
   base_category_scores: Record<IssueCategory, number>;

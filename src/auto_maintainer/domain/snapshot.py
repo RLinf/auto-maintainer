@@ -351,6 +351,21 @@ class PrSnapshot(_Model):
         return [f.path for f in self.files]
 
 
+class LinkedPr(_Model):
+    """A pull request referenced from an issue's timeline, body, or comments
+    (in the same repository or a companion repository on the same forge)."""
+
+    repo: str
+    number: int
+    title: str = ""
+    state: str = "OPEN"
+    is_draft: bool = False
+    author: str = ""
+    url: str = ""
+    updated_at: datetime | None = None
+    merged_at: datetime | None = None
+
+
 class IssueSnapshot(_Model):
     repo: str
     number: int
@@ -365,6 +380,7 @@ class IssueSnapshot(_Model):
     url: str = ""
     comments_count: int = 0
     comments: list[IssueComment] = Field(default_factory=list)
+    linked_prs: list[LinkedPr] = Field(default_factory=list)
 
 
 class MergedPrSummary(_Model):

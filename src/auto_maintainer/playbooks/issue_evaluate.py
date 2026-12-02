@@ -38,7 +38,8 @@ class IssueEvalAnswer(BaseModel):
     category: IssueCategory = Field(
         description=(
             "Issue type: 'bug' (crash/wrong behavior/regression), 'performance' "
-            "(slow/OOM/scaling), 'feature' (new capability/enhancement), 'docs' "
+            "(slow/OOM/scaling), 'tracking' (multi-task roadmap/contribution tracker/"
+            "task-assignment checklist), 'feature' (new capability/enhancement), 'docs' "
             "(documentation/guide/typo), 'question' (usage/how-to/support), or "
             "'chore' (CI/build/refactor/maintenance)."
         )

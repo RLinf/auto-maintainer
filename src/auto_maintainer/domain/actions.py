@@ -62,6 +62,8 @@ class ActionKind(StrEnum):
     tests and reproduces the PR in it as it sees fit, while it reviews."""
     ISSUE_LABEL = "issue.label"
     ISSUE_COMMENT = "issue.comment"
+    ISSUE_EDIT = "issue.edit"
+    """Change an issue's title and description, as the person who approved it."""
     LAB_RUN = "lab.run"
     MEMORY_COMMIT = "memory.commit"
     MEMORY_CHANGE = "memory.change"
@@ -394,6 +396,16 @@ class IssueCommentPayload(_Payload):
     body: str
 
 
+class IssueEditPayload(_Payload):
+    """An issue's new title and description. It runs only with the sign-in of the
+    person who approves it (``ActionRecord.post_as``)."""
+
+    title: str = Field(min_length=1, max_length=256)
+    body: str = Field(default="", max_length=65_536)
+    base_body: str | None = Field(default=None, max_length=65_536)
+    """Original issue body when the edit was prepared, for diff preview only."""
+
+
 class LabRunPayload(_Payload):
     lab: str
     template: str
@@ -580,6 +592,7 @@ PAYLOADS: dict[ActionKind, type[BaseModel]] = {
     ActionKind.PR_EDIT: PrEditPayload,
     ActionKind.ISSUE_LABEL: IssueLabelPayload,
     ActionKind.ISSUE_COMMENT: IssueCommentPayload,
+    ActionKind.ISSUE_EDIT: IssueEditPayload,
     ActionKind.LAB_RUN: LabRunPayload,
     ActionKind.MEMORY_COMMIT: MemoryCommitPayload,
     ActionKind.MEMORY_CHANGE: MemoryChangePayload,
@@ -604,6 +617,7 @@ PUBLIC_TEXT_FIELDS: dict[ActionKind, tuple[str, ...]] = {
     ActionKind.PR_CLOSE: ("body",),
     ActionKind.PR_EDIT: ("title", "body"),
     ActionKind.ISSUE_COMMENT: ("body",),
+    ActionKind.ISSUE_EDIT: ("title", "body"),
     ActionKind.PR_FIX: ("title", "body", "pr_title", "pr_body"),
     ActionKind.PR_APPROVE: ("body",),
 }

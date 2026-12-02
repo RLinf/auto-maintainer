@@ -64,6 +64,7 @@ from ...domain.snapshot import (
     IssueComment,
     IssueSnapshot,
     IssueTimelineEntry,
+    LinkedPr,
     Mergeable,
     MergedPrSummary,
     PrFile,
@@ -947,6 +948,49 @@ class GitHubReader:
             for c in raw_comments
             if isinstance(c, dict) and c.get("id") is not None
         ]
+        linked_prs: list[LinkedPr] = []
+        seen_prs: set[tuple[str, int]] = set()
+        try:
+            timeline = await self._client.paginate(
+                f"/repos/{repo}/issues/{number}/timeline",
+                repo=repo,
+                max_pages=3,
+                allow_404=True,
+            )
+            for ev in timeline:
+                if not isinstance(ev, dict) or ev.get("event") not in (
+                    "cross-referenced",
+                    "connected",
+                ):
+                    continue
+                src = (ev.get("source") or {}).get("issue")
+                if not isinstance(src, dict) or not src.get("pull_request"):
+                    continue
+                pr_meta = src.get("pull_request") or {}
+                pr_repo = (src.get("repository") or {}).get("full_name") or repo
+                pr_num = int(src["number"])
+                key = (pr_repo.lower(), pr_num)
+                if key in seen_prs:
+                    continue
+                seen_prs.add(key)
+                merged_at = _dt(pr_meta.get("merged_at"))
+                raw_state = (src.get("state") or "open").upper()
+                state = "MERGED" if merged_at is not None else raw_state
+                linked_prs.append(
+                    LinkedPr(
+                        repo=pr_repo,
+                        number=pr_num,
+                        title=src.get("title") or "",
+                        state=state,
+                        is_draft=bool(src.get("draft")),
+                        author=_login(src.get("user")),
+                        url=src.get("html_url") or pr_meta.get("html_url") or "",
+                        updated_at=_dt(src.get("updated_at")),
+                        merged_at=merged_at,
+                    )
+                )
+        except Exception:
+            linked_prs = []
         return IssueSnapshot(
             repo=repo,
             number=int(data["number"]),
@@ -969,6 +1013,7 @@ class GitHubReader:
             url=data.get("html_url") or "",
             comments_count=int(data.get("comments") or len(comments)),
             comments=comments,
+            linked_prs=linked_prs,
         )
 
     async def list_merged_prs(

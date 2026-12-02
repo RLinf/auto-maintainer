@@ -17,6 +17,7 @@ import { openJob } from "../openJob";
 import { ProposalCard } from "../proposal";
 import { Skeleton, useToast } from "../ui";
 import { CATEGORY_LABELS, CategoryPill, VerdictPill } from "./Issues";
+import { IssueTracker } from "./IssueTracker";
 
 const DIMENSIONS: { key: string; label: string }[] = [
   { key: "severity", label: "Severity" },
@@ -220,7 +221,7 @@ export default function IssuePage({ me }: { me: Me }) {
           )}
 
           <Section
-            title={t("Editable reply drafts")}
+            title={d.tracking ? t("Editable drafts & body edits") : t("Editable reply drafts")}
             aside={
               <button className="ghost sm" onClick={() => setWritingDraft((v) => !v)}>
                 <Icon name="pencil" size={13} />
@@ -263,82 +264,97 @@ export default function IssuePage({ me }: { me: Me }) {
                 d.proposals.map((prop) => <ProposalCard key={prop.id} proposal={prop} />)
               ) : (
                 <div className="small muted">
-                  {t("No pending reply drafts yet. Click \"Verify & draft reply\" to inspect the codebase and generate one, or write a draft manually.")}
+                  {d.tracking
+                    ? t("No pending drafts or body edits yet. Stage updates from the task board or click \"AI draft reply\" on any comment below.")
+                    : t("No pending reply drafts yet. Click \"Verify & draft reply\" to inspect the codebase and generate one, or write a draft manually.")}
                 </div>
               )}
             </div>
           </Section>
 
-          <Section
-            title={t("Verification & diagnosis")}
-            aside={
-              diag && (
-                <span className="row" style={{ gap: 6 }}>
-                  <VerdictPill verdict={diag.verdict} confidence={diag.confidence} />
-                  <span className="small muted">
-                    <When at={diag.diagnosed_at} />
-                  </span>
-                </span>
-              )
-            }
-          >
-            {diag ? (
-              <div className="stack" style={{ gap: 10 }}>
-                <div style={{ fontWeight: 500 }}>{diag.summary}</div>
-                {diag.evidence.length > 0 && (
-                  <div className="stack" style={{ gap: 4 }}>
-                    <div className="small muted" style={{ fontWeight: 600 }}>
-                      {t("Evidence from codebase")}
-                    </div>
-                    <ul style={{ margin: 0, paddingLeft: 18 }}>
-                      {diag.evidence.map((item, i) => (
-                        <li key={i} className="small" style={{ marginBottom: 4 }}>
-                          <Markdown text={item} />
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-                {diag.suggested_labels.length > 0 && (
-                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                    <span className="small muted">{t("Suggested labels")}:</span>
-                    <Labels labels={diag.suggested_labels} />
-                  </div>
-                )}
-                <div className="small muted">
-                  {t("Confidence")}: {t(diag.confidence)} · {diag.diagnosed_by}
-                </div>
-              </div>
-            ) : (
-              <Empty icon="issue">
-                {t("Not verified yet. Click \"Verify & draft reply\" to check whether this issue is real or reasonable against the current codebase.")}
-              </Empty>
-            )}
-          </Section>
-
-          <Section title={t("Description")}>
-            {issue.body ? <Markdown text={issue.body} /> : <span className="small muted">{t("No description provided.")}</span>}
-          </Section>
-
-          <Section title={`${t("Comments")} (${issue.comments.length})`}>
-            {issue.comments.length === 0 ? (
-              <span className="small muted">{t("No comments yet.")}</span>
-            ) : (
-              <div className="stack" style={{ gap: 12 }}>
-                {issue.comments.map((c) => (
-                  <div key={c.id} className="stack" style={{ gap: 6, paddingBottom: 12, borderBottom: "1px solid var(--border)" }}>
-                    <div className="row small muted" style={{ gap: 8 }}>
-                      <Person login={c.author} />
-                      <span>
-                        <When at={c.created_at} />
+          {d.tracking && d.tracking.tasks.length > 0 ? (
+            <IssueTracker
+              board={d.tracking}
+              issueBody={issue.body}
+              issueComments={issue.comments}
+              base={base}
+              agent={agent}
+              keys={keys}
+            />
+          ) : (
+            <>
+              <Section
+                title={t("Verification & diagnosis")}
+                aside={
+                  diag && (
+                    <span className="row" style={{ gap: 6 }}>
+                      <VerdictPill verdict={diag.verdict} confidence={diag.confidence} />
+                      <span className="small muted">
+                        <When at={diag.diagnosed_at} />
                       </span>
+                    </span>
+                  )
+                }
+              >
+                {diag ? (
+                  <div className="stack" style={{ gap: 10 }}>
+                    <div style={{ fontWeight: 500 }}>{diag.summary}</div>
+                    {diag.evidence.length > 0 && (
+                      <div className="stack" style={{ gap: 4 }}>
+                        <div className="small muted" style={{ fontWeight: 600 }}>
+                          {t("Evidence from codebase")}
+                        </div>
+                        <ul style={{ margin: 0, paddingLeft: 18 }}>
+                          {diag.evidence.map((item, i) => (
+                            <li key={i} className="small" style={{ marginBottom: 4 }}>
+                              <Markdown text={item} />
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {diag.suggested_labels.length > 0 && (
+                      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                        <span className="small muted">{t("Suggested labels")}:</span>
+                        <Labels labels={diag.suggested_labels} />
+                      </div>
+                    )}
+                    <div className="small muted">
+                      {t("Confidence")}: {t(diag.confidence)} · {diag.diagnosed_by}
                     </div>
-                    <Markdown text={c.body} />
                   </div>
-                ))}
-              </div>
-            )}
-          </Section>
+                ) : (
+                  <Empty icon="issue">
+                    {t("Not verified yet. Click \"Verify & draft reply\" to check whether this issue is real or reasonable against the current codebase.")}
+                  </Empty>
+                )}
+              </Section>
+
+              <Section title={t("Description")}>
+                {issue.body ? <Markdown text={issue.body} /> : <span className="small muted">{t("No description provided.")}</span>}
+              </Section>
+
+              <Section title={`${t("Comments")} (${issue.comments.length})`}>
+                {issue.comments.length === 0 ? (
+                  <span className="small muted">{t("No comments yet.")}</span>
+                ) : (
+                  <div className="stack" style={{ gap: 12 }}>
+                    {issue.comments.map((c) => (
+                      <div key={c.id} className="stack" style={{ gap: 6, paddingBottom: 12, borderBottom: "1px solid var(--border)" }}>
+                        <div className="row small muted" style={{ gap: 8 }}>
+                          <Person login={c.author} />
+                          <span>
+                            <When at={c.created_at} />
+                          </span>
+                        </div>
+                        <Markdown text={c.body} />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Section>
+            </>
+          )}
         </div>
 
         <aside className="side">
@@ -350,7 +366,11 @@ export default function IssuePage({ me }: { me: Me }) {
                   <div key={a.action.id} className="list-row">
                     <span className="main">
                       <span className="t small">
-                        {a.action.kind === "issue.comment" ? t("Comment on an issue") : t("Label an issue")}
+                        {a.action.kind === "issue.comment"
+                          ? t("Comment on an issue")
+                          : a.action.kind === "issue.edit"
+                            ? t("Edit the issue")
+                            : t("Label an issue")}
                       </span>
                       <span className="meta">
                         <When at={a.updated_at} />
