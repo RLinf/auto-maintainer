@@ -405,6 +405,17 @@ class SystemSettings(BaseModel):
     """PyPI simple index URL (such as ``https://pypi.tuna.tsinghua.edu.cn/simple``)
     used when installing Python dependencies for checks, deploys, and agents; unset
     keeps the host's ``UV_DEFAULT_INDEX`` / ``PIP_INDEX_URL`` or official PyPI."""
+    self_improve_lab: str | None = None
+    """Optional test machine name (from ``labs``) used to run self-improvement
+    checks (pytest, ruff) on CPU instead of the service host's local sandbox."""
+
+    @field_validator("self_improve_lab")
+    @classmethod
+    def _self_improve_lab(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        return v or None
 
     @field_validator("pypi_mirror")
     @classmethod
@@ -822,6 +833,14 @@ def check_settings(
             )
     for name, machine in config.labs.items():
         problems += [f"labs.{name}: {p}" for p in machine_problems(name, machine)]
+    if (
+        config.system.self_improve_lab
+        and config.system.self_improve_lab not in config.labs
+    ):
+        problems.append(
+            "system.self_improve_lab: there is no test machine named "
+            f"{config.system.self_improve_lab!r}"
+        )
     for name, agent in agents.items():
         for i, command in enumerate(agent.approve_commands):
             problems += [

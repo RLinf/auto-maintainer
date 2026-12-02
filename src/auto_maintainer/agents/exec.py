@@ -133,11 +133,13 @@ _AUTH_RE = re.compile(
 )
 _QUOTA_RE = re.compile(
     r"rate.?limit|\b429\b|quota|usage limit|insufficient.?credit|credit balance|limit reached|"
-    r"too many requests|billing|exceeded your",
+    r"too many requests|billing|exceeded your|RESOURCE_EXHAUSTED",
     re.IGNORECASE,
 )
 _CRASH_RE = re.compile(
-    r"Traceback \(most recent call last\)|panic:|Segmentation fault|FATAL ERROR|Unhandled|core dumped",
+    r"Traceback \(most recent call last\)|panic:|Segmentation fault|FATAL ERROR|Unhandled|core dumped|"
+    r"agent executor error|CORTEX_STEP_STATUS_|NOT_FOUND \(code 404\)|INTERNAL \(code 500\)|"
+    r"UNAVAILABLE \(code 503\)|DEADLINE_EXCEEDED",
     re.IGNORECASE,
 )
 

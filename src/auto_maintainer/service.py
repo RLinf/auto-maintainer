@@ -596,6 +596,11 @@ class Service:
                 ),
             )
 
+        async def report_step(text: str) -> None:
+            await self.progress.note(job.id, job.repo, job.number, text)
+
+        lab_checks = getattr(self.a.lab_runner, "run_self_checks", None)
+
         return PlaybookContext(
             job=job,
             repo=job.repo,
@@ -621,6 +626,8 @@ class Service:
             drafts=self.pipeline,
             stopping=lambda: self.engine.stopping,
             refresh_pr=refresh_pr,
+            report_step=report_step,
+            run_lab_checks=lab_checks if callable(lab_checks) else None,
         )
 
     async def user_writer(self, login: str) -> ForgeWriter | None:
@@ -1287,6 +1294,7 @@ class Service:
         mirror = system.pypi_mirror or self.host_values["pypi_mirror"]
         self.settings.pypi_mirror = mirror
         self.info.pypi_mirror = mirror
+        self.info.self_improve_lab = system.self_improve_lab
         agent_box = getattr(self.a.agent_sandbox, "sandbox", None)
         if agent_box is not None and hasattr(agent_box, "pypi_mirror"):
             agent_box.pypi_mirror = mirror

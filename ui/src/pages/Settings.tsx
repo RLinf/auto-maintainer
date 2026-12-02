@@ -1677,6 +1677,58 @@ function PypiMirrorRow({ v, custom }: { v: SettingsView; custom: boolean }) {
   );
 }
 
+function SelfImproveLabRow({ v, custom }: { v: SettingsView; custom: boolean }) {
+  const t = useT();
+  const toast = useToast();
+  const current = v.system.self_improve_lab ?? "";
+  const machines = v.labs.map((m) => m.name);
+  const set = useAct(
+    (lab: string | null) => api.put<{ approved: boolean }>("/api/settings/self-improve-lab", { lab }),
+    [["settings"], ["memory"]],
+  );
+  return (
+    <Row
+      icon="server"
+      title={
+        <span className="row" style={{ gap: 6 }}>
+          {t("Self-improvement test machine")} <FromSettings on={custom} />
+        </span>
+      }
+      sub={t("Run self-improvement pytest & ruff checks on a shared test machine (CPU only, no credentials); falls back to the local sandbox when unavailable")}
+      value={
+        v.access.allowed ? (
+          <div className="stack" style={{ gap: 4, alignItems: "flex-end" }}>
+            <select
+              aria-label={t("Self-improvement test machine")}
+              value={current}
+              disabled={set.isPending}
+              onChange={(e) => {
+                const next = e.target.value || null;
+                set.mutate(next, {
+                  onSuccess: (r) => {
+                    toast({ title: r.approved ? t("Saved") : t("Change proposed"), icon: r.approved ? "check" : "inbox" });
+                  },
+                });
+              }}
+            >
+              <option value="">{t("Local sandbox (default)")}</option>
+              {machines.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+              {current && !machines.includes(current) && <option value={current}>{current}</option>}
+            </select>
+            <ErrorBox error={set.error} />
+          </div>
+        ) : (
+          <span>{current ? <code>{current}</code> : <span className="muted">{t("Local sandbox (default)")}</span>}</span>
+        )
+      }
+    />
+  );
+}
+
 function SystemTab({ v, ask }: { v: SettingsView; ask: (p: string, send?: boolean) => void }) {
   const t = useT();
   const custom = new Set(v.system.from_settings);
@@ -1723,6 +1775,7 @@ function SystemTab({ v, ask }: { v: SettingsView; ask: (p: string, send?: boolea
             value={<DeployChecksSelect />}
           />
           <PypiMirrorRow v={v} custom={custom.has("pypi_mirror")} />
+          <SelfImproveLabRow v={v} custom={custom.has("self_improve_lab")} />
         </div>
       </Section>
       <Section

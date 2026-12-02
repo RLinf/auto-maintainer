@@ -584,13 +584,17 @@ async def test_the_page_reads_reviewers_permissions_at_once(
     await h.poll()
     read = h.forge.get_permission
     running = most = 0
+    all_entered = asyncio.Event()
 
     async def slow(repo: str, login: str) -> Permission:
         nonlocal running, most
         if login in reviewers:
             running += 1
             most = max(most, running)
-            await asyncio.sleep(0.05)
+            if running == len(reviewers):
+                all_entered.set()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(all_entered.wait(), timeout=2.0)
             running -= 1
         return await read(repo, login)
 

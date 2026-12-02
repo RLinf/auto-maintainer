@@ -388,23 +388,52 @@ async def sync_with_mirror(
     return None
 
 
+async def _step(ctx: PlaybookContext, text: str) -> None:
+    if ctx.report_step is not None:
+        await ctx.report_step(text)
+
+
 async def run_checks(
     ctx: PlaybookContext, path: Any, *, mirror: str | None = None
 ) -> list[tuple[str, list[str], CommandResult]]:
-    """Run the code repository's Python checks (tests, lint, format) in ``path``."""
+    """Run the code repository's Python checks (tests, lint, format) in ``path``.
+
+    When ``system.self_improve_lab`` names a configured shared test machine, the
+    checks run there (CPU-only, archive-only, zero credentials) with live step
+    progress; if that machine is unavailable, execution falls back to the local
+    sandbox.
+    """
+    lab = ctx.service.self_improve_lab
+    if lab and ctx.run_lab_checks is not None:
+        await _step(ctx, f"Running checks on test machine {lab} (CPU only)…")
+        remote = await ctx.run_lab_checks(
+            lab,
+            path,
+            CHECKS,
+            mirror=mirror,
+            on_step=lambda msg: _step(ctx, msg),
+        )
+        if remote is not None:
+            return remote
+        await _step(
+            ctx,
+            f"Test machine {lab} unavailable for checks; falling back to local sandbox.",
+        )
+
     if mirror:
+        await _step(ctx, "Syncing Python environment in local sandbox…")
         failed = await sync_with_mirror(ctx, path, mirror)
         if failed is not None:
             argv, result = failed
             return [("sync", argv, result)]
-    return [
-        (
-            name,
-            argv,
-            await ctx.sandbox.run(argv, cwd=path, timeout=timeout, untrusted=True),
-        )
-        for name, argv, timeout in CHECKS
-    ]
+    results: list[tuple[str, list[str], CommandResult]] = []
+    for name, argv, timeout in CHECKS:
+        await _step(ctx, f"Running {name} in local sandbox (`{' '.join(argv)}`)…")
+        res = await ctx.sandbox.run(argv, cwd=path, timeout=timeout, untrusted=True)
+        status = "passed" if res.exit_code == 0 else f"failed (exit {res.exit_code})"
+        await _step(ctx, f"{name}: {status} ({res.duration_seconds:.1f}s)")
+        results.append((name, argv, res))
+    return results
 
 
 _DIGITS = re.compile(r"\d+(\.\d+)?")

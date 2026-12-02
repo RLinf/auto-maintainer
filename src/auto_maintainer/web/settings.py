@@ -85,6 +85,10 @@ class SandboxBody(BaseModel):
     memory: str = Field(default="8g", pattern=r"^\d+(\.\d+)?[kmgKMG]?$")
 
 
+class SelfImproveLabBody(BaseModel):
+    lab: str | None = None
+
+
 async def _require_maintainer(service: Service, user: User) -> None:
     decision = await service.service_gate(user.login)
     if not decision.allowed:
@@ -240,6 +244,7 @@ async def settings_view(service: Service, user: User) -> dict[str, Any]:
             "agent_slots": service.engine.slots("agent")["size"],
             "deploy_checks": system.deploy_checks or "local",
             "pypi_mirror": service.settings.pypi_mirror,
+            "self_improve_lab": system.self_improve_lab,
             "agent_slots_in_use": {
                 k: service.engine.slots("agent")[k] for k in ("people", "service")
             },
@@ -923,6 +928,38 @@ def build_router() -> APIRouter:
             DocumentBody(
                 yaml=yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
                 title="settings: PyPI mirror" if url else "settings: clear PyPI mirror",
+            ),
+            user,
+        )
+
+    @r.put("/self-improve-lab")
+    async def set_self_improve_lab(
+        request: Request, body: SelfImproveLabBody, user: User = Depends(current_user)
+    ) -> dict[str, Any]:
+        """Choose a configured shared test machine to run self-improvement Python
+        checks on CPU, or clear it to run checks in the local sandbox."""
+        service = service_of(request)
+        text, _ = await service.settings_text()
+        data = _settings_data(text)
+        system = dict(data.get("system") or {})
+        lab = (body.lab or "").strip() or None
+        if lab is None:
+            system.pop("self_improve_lab", None)
+        else:
+            system["self_improve_lab"] = lab
+        if system:
+            data["system"] = system
+        else:
+            data.pop("system", None)
+        return await save(
+            request,
+            DocumentBody(
+                yaml=yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
+                title=(
+                    f"settings: run self-improvement checks on {lab}"
+                    if lab
+                    else "settings: run self-improvement checks locally"
+                ),
             ),
             user,
         )

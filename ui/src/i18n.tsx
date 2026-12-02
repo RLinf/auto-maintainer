@@ -3271,6 +3271,9 @@ const zh: Record<string, string> = {
   "Description (optional, supports Markdown links)": "简介（可选，支持 Markdown 链接）",
   "Short summary + upstream repo/paper link": "一句话描述 + 上游仓库/论文链接",
   "Stage new task": "暂存新增任务",
+  "Self-improvement test machine": "自改进测试机",
+  "Run self-improvement pytest & ruff checks on a shared test machine (CPU only, no credentials); falls back to the local sandbox when unavailable": "在指定的共享测试机上运行自改进的 pytest 与 ruff 检查（仅用 CPU、不传任何凭证）；测试机不可用时自动回退到本机沙箱",
+  "Local sandbox (default)": "本机沙箱（默认）",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

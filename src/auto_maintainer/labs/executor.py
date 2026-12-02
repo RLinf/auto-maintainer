@@ -32,7 +32,7 @@ import shlex
 import tarfile
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -51,11 +51,17 @@ from ..domain.labs import (
     time_limit,
     unusable,
 )
-from ..domain.ports import GpuStatus, LabHost, Store
+from ..domain.ports import CommandResult, GpuStatus, LabHost, Store
 from ..domain.profile import LabBinding, RepoProfile
 from ..domain.records import JobStatus
 from ..domain.secrets import redact_secrets
-from ..domain.settings import LabMachine
+from ..domain.settings import (
+    UV_OFFLINE_SYNC,
+    LabMachine,
+    pypi_env,
+    uv_mirror_install,
+    uv_mirror_prep,
+)
 from ..domain.snapshot import PrState
 from ..subproc import run
 from .hosts import LocalLabHost, SshLabHost
@@ -1676,6 +1682,131 @@ class LabExecutor:
             if throwaway:
                 cleanup += f"; rm -rf {shlex.quote(throwaway)}"
             await host.run(cleanup, timeout=300)
+
+    async def run_self_checks(
+        self,
+        lab: str,
+        source: Path,
+        checks: Sequence[tuple[str, list[str], int]],
+        *,
+        mirror: str | None = None,
+        on_step: Callable[[str], Awaitable[None]] | None = None,
+    ) -> list[tuple[str, list[str], CommandResult]] | None:
+        """Run self-improvement Python checks on a configured shared lab machine
+        (CPU-only, archive-only with no credentials). Returns ``None`` when the
+        machine is missing, unreachable, or lacks ``uv``, so the caller can fall
+        back to the local sandbox."""
+        host = self.hosts.get(lab)
+        machine = self.machines.get(lab)
+        if host is None or machine is None or machine.owner is not None:
+            return None
+
+        async def tell(msg: str) -> None:
+            if on_step is not None:
+                with contextlib.suppress(Exception):
+                    await on_step(msg)
+
+        run_id = new_id("selfchk")
+        root = machine.workdir.rstrip("/") or "am-labs"
+        run_dir = f"{root}/self-check-{run_id}"
+        cache_dir = f"{root}/self-check-cache/uv"
+        path_prefix = 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"'
+
+        # Verify host reachability & uv availability before shipping the archive.
+        probe = await host.run(
+            f"{path_prefix} && command -v uv >/dev/null 2>&1 && mkdir -p {shlex.quote(run_dir)} {shlex.quote(cache_dir)}",
+            timeout=60,
+        )
+        if probe.exit_code != 0:
+            return None
+
+        env: dict[str, str] = {
+            RUN_TAG: run_id,
+            "CUDA_VISIBLE_DEVICES": "",
+            "UV_CACHE_DIR": cache_dir,
+        }
+        if mirror:
+            env.update(pypi_env(mirror))
+
+        try:
+            await tell(f"Copying self-improvement checkout to test machine {lab}…")
+            files, _ = await checkout_files(str(source))
+            if not files:
+                return None
+            archive = await asyncio.to_thread(tar_base64, str(source), files)
+            put = await host.run(
+                f"base64 -d | tar -xzf - -C {shlex.quote(run_dir)}",
+                timeout=300,
+                stdin=archive,
+            )
+            if put.exit_code != 0:
+                return None
+
+            def _shell_cmd(argv: list[str]) -> str:
+                return f"{path_prefix} && " + " ".join(shlex.quote(a) for a in argv)
+
+            # Populate .venv from mirror/cache before running checks.
+            await tell(f"Syncing Python environment on {lab}…")
+            offline = await host.run(
+                _shell_cmd(list(UV_OFFLINE_SYNC)),
+                cwd=run_dir,
+                env=env,
+                timeout=300,
+            )
+            if offline.exit_code != 0:
+                if mirror:
+                    for prep_argv in uv_mirror_prep():
+                        res = await host.run(
+                            _shell_cmd(prep_argv), cwd=run_dir, env=env, timeout=300
+                        )
+                        if res.exit_code != 0:
+                            return [("sync", prep_argv, res)]
+                    for off_argv, on_argv in uv_mirror_install(mirror):
+                        res = await host.run(
+                            _shell_cmd(off_argv), cwd=run_dir, env=env, timeout=600
+                        )
+                        if res.exit_code != 0:
+                            res = await host.run(
+                                _shell_cmd(on_argv), cwd=run_dir, env=env, timeout=600
+                            )
+                            if res.exit_code != 0:
+                                return [("sync", on_argv, res)]
+                else:
+                    sync_res = await host.run(
+                        _shell_cmd(["uv", "sync", "--frozen"]),
+                        cwd=run_dir,
+                        env=env,
+                        timeout=600,
+                    )
+                    if sync_res.exit_code != 0:
+                        return [("sync", ["uv", "sync", "--frozen"], sync_res)]
+
+            results: list[tuple[str, list[str], CommandResult]] = []
+            for name, argv, timeout in checks:
+                await tell(f"Running {name} on test machine {lab}…")
+                res = await host.run(
+                    _shell_cmd(argv),
+                    cwd=run_dir,
+                    env=env,
+                    timeout=timeout,
+                )
+                status = (
+                    "passed" if res.exit_code == 0 else f"failed (exit {res.exit_code})"
+                )
+                await tell(f"{name} on {lab}: {status} ({res.duration_seconds:.1f}s)")
+                results.append((name, argv, res))
+            return results
+        finally:
+            cleanup = (
+                STOP
+                % {
+                    "tag": shlex.quote(f"{RUN_TAG}={run_id}"),
+                    "dir": shlex.quote(run_dir),
+                }
+                + f"rm -rf {shlex.quote(run_dir)}"
+            )
+            with contextlib.suppress(Exception):
+                await host.run(cleanup, timeout=120)
 
 
 def _gpus(record: dict[str, Any]) -> list[int]:

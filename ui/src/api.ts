@@ -1526,6 +1526,8 @@ export interface SettingsView {
     deploy_checks?: "ci" | "local" | "none";
     /** PyPI simple index URL for Python dependencies, or null for the host default. */
     pypi_mirror?: string | null;
+    /** Optional shared test machine name used to run self-improvement Python checks on CPU. */
+    self_improve_lab?: string | null;
     from_settings: string[];
   };
   host: {

@@ -138,6 +138,37 @@ class JobProgress:
         else:
             self._throttled(task.job_id)
 
+    async def note(
+        self,
+        job_id: str,
+        repo: str | None,
+        number: int | None,
+        text: str,
+        *,
+        runtime: str = "service",
+    ) -> None:
+        """Record one live progress step for ``job_id`` outside an agent run (for
+        example, while ``self_improve`` runs the test suite or linter)."""
+        steps = self._live.get(job_id)
+        if steps is None:
+            steps = await self._saved(job_id)
+            self._live[job_id] = steps
+            while len(self._live) > 50:
+                self._live.popitem(last=False)
+        self._jobs[job_id] = (repo, number)
+        steps.append(
+            JobStep(
+                kind="message",
+                runtime=runtime,
+                text=_joined("", text),
+                at=self.clock.now(),
+            )
+        )
+        if len(steps) > MAX_STEPS:
+            del steps[10 : len(steps) - (MAX_STEPS - 10)]
+        await self._save(job_id, steps)
+        self.changed(job_id, repo, number)
+
     async def lab(
         self,
         job_id: str,

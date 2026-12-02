@@ -1861,3 +1861,128 @@ async def test_service_endpoint_avoids_stale_prs_and_supports_refresh(
         after_expiry = (await maria.get("/api/service")).json()
         assert after_expiry["prs"][0]["conflicting"] is True
         assert after_expiry["prs"][0]["ready_to_merge"] is False
+
+
+def test_acp_sentinel_errors_are_detected_and_classified() -> None:
+    from auto_maintainer.agents.acp import _sentinel_error
+    from auto_maintainer.agents.exec import classify_failure
+
+    exec_err = _sentinel_error(
+        "⚠ agent executor error: expected pending tool step at index 321, got status CORTEX_STEP_STATUS_RUNNING"
+    )
+    assert exec_err is not None
+    assert classify_failure(None, "", exec_err) == "crash"
+
+    not_found = _sentinel_error(
+        "⚠ NOT_FOUND (code 404): Requested entity was not found."
+    )
+    assert not_found is not None
+    assert classify_failure(None, "", not_found) == "crash"
+
+    quota = _sentinel_error("⚠ RESOURCE_EXHAUSTED: quota limit reached")
+    assert quota is not None
+    assert classify_failure(None, "", quota) == "quota"
+
+    assert _sentinel_error("All changes are complete and tests pass.") is None
+
+
+async def test_self_improve_checks_use_configured_lab_and_report_steps(
+    h: Harness, tmp_path: Path
+) -> None:
+    """When ``system.self_improve_lab`` is configured, ``run_checks`` dispatches to
+    the lab runner with live progress steps and falls back to the local sandbox when
+    the lab returns ``None``."""
+    from types import SimpleNamespace
+
+    from auto_maintainer.domain.ports import CommandResult
+    from auto_maintainer.playbooks.self_improve import CHECKS, run_checks
+
+    steps: list[str] = []
+    lab_calls: list[str] = []
+
+    async def fake_step(text: str) -> None:
+        steps.append(text)
+
+    async def fake_lab_ok(lab, path, checks, *, mirror=None, on_step=None):
+        lab_calls.append(lab)
+        if on_step:
+            await on_step(f"Running tests on {lab}")
+        return [
+            (n, argv, CommandResult(exit_code=0, duration_seconds=2.5))
+            for n, argv, _ in checks
+        ]
+
+    ctx = SimpleNamespace(
+        service=SimpleNamespace(self_improve_lab="cpu-box"),
+        report_step=fake_step,
+        run_lab_checks=fake_lab_ok,
+        sandbox=h.sandbox,
+    )
+    out = await run_checks(ctx, tmp_path)  # type: ignore[arg-type]
+    assert lab_calls == ["cpu-box"]
+    assert len(out) == len(CHECKS)
+    assert all(r.exit_code == 0 for _, _, r in out)
+    assert any("cpu-box" in s for s in steps)
+
+    # Fallback to local sandbox when lab runner returns None (unreachable / no uv)
+    steps.clear()
+
+    async def fake_lab_down(lab, path, checks, *, mirror=None, on_step=None):
+        return None
+
+    ctx.run_lab_checks = fake_lab_down
+    fallback_out = await run_checks(ctx, tmp_path)  # type: ignore[arg-type]
+    assert len(fallback_out) == len(CHECKS)
+    assert any("falling back to local sandbox" in s for s in steps)
+    assert any("Running tests in local sandbox" in s for s in steps)
+
+
+async def test_self_improve_lab_setting_endpoint_and_validation(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Owner can configure ``system.self_improve_lab`` via Settings API; unknown
+    machine names fail validation."""
+    from auto_maintainer.domain.settings import (
+        LabMachine,
+        ServiceConfig,
+        SystemSettings,
+        check_settings,
+    )
+
+    bad = check_settings(
+        ServiceConfig(system=SystemSettings(self_improve_lab="missing-box")),
+        {},
+    )
+    assert any("self_improve_lab" in p for p in bad)
+
+    good = check_settings(
+        ServiceConfig(
+            system=SystemSettings(self_improve_lab="cpu-box"),
+            labs={"cpu-box": LabMachine(host="cpu.internal")},
+        ),
+        {},
+    )
+    assert good == []
+
+    # Save a lab machine first, then select it as self_improve_lab via API
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        yaml_doc = "schema: 1\nlabs:\n  cpu-box:\n    host: cpu.internal\n"
+        put_doc = await maria.put(
+            "/api/settings", json={"yaml": yaml_doc, "title": "add cpu-box"}
+        )
+        assert put_doc.status_code == 200, put_doc.text
+
+        set_lab = await maria.put(
+            "/api/settings/self-improve-lab", json={"lab": "cpu-box"}
+        )
+        assert set_lab.status_code == 200, set_lab.text
+        view = (await maria.get("/api/settings")).json()
+        assert view["system"]["self_improve_lab"] == "cpu-box"
+        assert h.service.info.self_improve_lab == "cpu-box"
+
+        cleared = await maria.put("/api/settings/self-improve-lab", json={"lab": None})
+        assert cleared.status_code == 200
+        view2 = (await maria.get("/api/settings")).json()
+        assert view2["system"]["self_improve_lab"] is None
+        assert h.service.info.self_improve_lab is None

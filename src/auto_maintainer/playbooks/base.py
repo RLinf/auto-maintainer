@@ -190,6 +190,8 @@ class ServiceInfo:
     (``Service.can_post_as``): a step only they may take waits for that."""
     pypi_mirror: str | None = None
     """PyPI simple index URL for Python dependencies, when configured."""
+    self_improve_lab: str | None = None
+    """Optional test machine name used for running self-improvement checks on CPU."""
 
 
 class LabSessionControl(Protocol):
@@ -301,6 +303,10 @@ class PlaybookContext:
     refresh_pr: Callable[[str, int], Awaitable[PrSnapshot | None]] | None = None
     """Read a PR from the forge and update its stored snapshot under the poller's
     lock (``Poller.fetch_pr``), returning the fresh snapshot."""
+    report_step: Callable[[str], Awaitable[None]] | None = None
+    """Record a live progress step for this job outside an agent run."""
+    run_lab_checks: Callable[..., Awaitable[Any]] | None = None
+    """Run self-improvement checks on a configured shared lab machine (CPU only)."""
     _codeowners: list[OwnerRule] | None = None
 
     async def read_pr(self, repo: str, number: int) -> PrSnapshot | None:

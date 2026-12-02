@@ -751,6 +751,12 @@ class AcpConversation(Conversation):
             error = (
                 None if stop in _OK_STOPS else f"the agent stopped: {stop or 'unknown'}"
             )
+            error_kind: str | None = None
+            if error is None:
+                sentinel = _sentinel_error(self.last_message)
+                if sentinel is not None:
+                    error = sentinel
+                    error_kind = classify_failure(None, "", sentinel)
             return Step(
                 events=[
                     partial(
@@ -758,6 +764,7 @@ class AcpConversation(Conversation):
                         usage=usage_payload,
                         is_error=bool(error) or None,
                         error=error,
+                        error_kind=error_kind,
                     )
                 ],
                 done=True,
@@ -958,6 +965,23 @@ def _is_background_tool(update: dict[str, Any]) -> bool:
         if isinstance(args, dict) and args.get("action") not in (None, "add"):
             return False
     return True
+
+
+_SENTINEL_ERROR_RE = re.compile(
+    r"^\s*⚠\s*(?:agent executor error|NOT_FOUND\s*\(code\s*404\)|INTERNAL\s*\(code\s*500\)|"
+    r"UNAVAILABLE\s*\(code\s*503\)|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|CORTEX_STEP_STATUS_)",
+    re.IGNORECASE,
+)
+
+
+def _sentinel_error(text: str) -> str | None:
+    """Detect CLI/backend fatal error banners that an ACP agent emits as plain
+    text alongside ``stopReason: end_turn`` (such as Antigravity's
+    ``⚠ agent executor error: ...`` or ``⚠ NOT_FOUND (code 404): ...``)."""
+    stripped = text.strip()
+    if stripped and len(stripped) <= 1000 and _SENTINEL_ERROR_RE.match(stripped):
+        return stripped.lstrip("⚠").strip()
+    return None
 
 
 def _waiting_on_background(text: str) -> bool:

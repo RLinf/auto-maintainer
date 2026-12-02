@@ -1336,7 +1336,9 @@ async def _settings_block(service: Any, user: User) -> str:
             + "; ".join(f"{k}: {v}" for k, v in DEPLOY_CHECKS.items())
             + ">, pypi_mirror: <PyPI simple index URL for Python dependencies, such as "
             "https://pypi.tuna.tsinghua.edu.cn/simple; unset uses the host's "
-            "UV_DEFAULT_INDEX / PIP_INDEX_URL or official PyPI>}\n"
+            "UV_DEFAULT_INDEX / PIP_INDEX_URL or official PyPI>, "
+            "self_improve_lab: <optional shared test machine name from labs to run "
+            "self-improvement pytest/ruff checks on CPU instead of the local sandbox>}\n"
             "token_limits: {default: {daily_tokens, weekly_tokens, monthly_tokens}, "
             "people: {<login>: {...the same; {} is no limit}}}: tokens each person's "
             "requests may use on the service's agents and model APIs, rolling day, 7 "
