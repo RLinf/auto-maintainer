@@ -624,6 +624,7 @@ async def test_acp_choices_fall_back_to_known_and_flatten_groups(
         "medium",
         "high",
         "xhigh",
+        "max",
     ]
     assert DshRuntime("dsh").cached_choices().efforts == ["low", "high", "max"]
 

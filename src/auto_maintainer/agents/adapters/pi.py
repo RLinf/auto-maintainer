@@ -12,34 +12,41 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""pi (``@mariozechner/pi-coding-agent``, the ``pi`` command), checked against the
-README, ``src/main.ts``, ``src/modes/print-mode.ts``, ``docs/json.md``, and
-``docs/models.md`` of version 0.73.1; not run on this host.
+"""pi (``@earendil-works/pi-coding-agent``, the ``pi`` command), checked against
+``dist/cli/args.js``, ``dist/modes/print-mode.js``, ``dist/core/resolve-config-value.js``,
+``docs/json.md``, and ``docs/models.md`` of version 1.7.0 (with live smoke tests against
+a local mock provider).
 
 ``pi -p --mode json`` reads the prompt piped to standard input (``buildInitialMessage``
 puts it first in the opening message) and writes its events as JSON lines: tool calls
-start and end, and each message ends with ``message_end``, whose assistant message
-holds the text, the usage, and ``stopReason`` (``error`` or ``aborted`` fails the
-run, and pi exits 1). ``--no-session`` keeps nothing; ``--offline`` and
-``PI_TELEMETRY=0`` stop its update checks and install pings.
+start and end, each message ends with ``message_end`` (holding assistant text, usage,
+and ``stopReason``), and each run ends with ``agent_end`` (carrying ``willRetry`` and
+the run's messages). In JSON mode pi exits 0 even when an assistant turn ends with
+``stopReason`` ``error`` or ``aborted``, so ``parse_line`` marks the run failed on a
+final ``agent_end`` whose last assistant message failed, and ``finish`` catches a
+stream that reported an error with no answer. ``--no-session`` keeps nothing;
+``--offline`` and ``PI_OFFLINE=1`` / ``PI_SKIP_VERSION_CHECK=1`` stop startup network
+requests and version checks.
 
 pi cannot ask: its ``bash`` tool runs anything. Its interactive UI, where it signs in
 (``/login``), also runs any shell command typed after ``!``, so the service never
 shows it to anyone: the dashboard signs pi in to a subscription (``login_options``)
-through ``agents/pi_login.mjs``, which calls the sign-in that UI calls
-(``AuthStorage.login`` of pi's own package) and relays only the page to open and the
-code to paste, the way every CLI's sign-in is relayed (``agents/login.py``). Outside bypass mode a task therefore
-gets only the tools that cannot run code (``--tools``): read, grep, find, and ls, with
-edit and write for a task that may change its checkout. In a container the service
-runs it in bypass mode with every tool. It signs in with ``/login`` (kept in
-``~/.pi/agent``, mounted into containers) or a provider's API key in its usual
+through ``agents/pi_login.mjs``, which calls pi's own login (``ModelRuntime.login`` in
+1.7.0+, or ``AuthStorage.login`` in older ``@mariozechner/pi-coding-agent`` installs)
+and relays only the page to open, a device code, or a request to paste the code, the
+way every CLI's sign-in is relayed (``agents/login.py``). Outside bypass mode a task
+therefore gets only the tools that cannot run code (``--tools``): read, grep, find,
+and ls, with edit and write for a task that may change its checkout. In a container
+the service runs it in bypass mode with every tool. It signs in with ``/login`` (kept
+in ``~/.pi/agent``, mounted into containers) or a provider's API key in its usual
 environment variable; a model provider from the service settings goes into a
-``models.json`` of the run's own (``PI_CODING_AGENT_DIR``), whose ``apiKey`` names
-the environment variable ``AM_PROVIDER_API_KEY`` instead of holding the key (pi reads
-a value that names a set variable from it, ``core/resolve-config-value``), with what
-is known of the model: ``contextWindow``, ``maxTokens``, ``reasoning``, ``input``,
-and a ``thinkingLevelMap`` that hides the levels it does not accept
-(``docs/models.md``).
+``models.json`` of the run's own (``PI_CODING_AGENT_DIR``), whose ``apiKey`` uses
+``$AM_PROVIDER_API_KEY`` environment interpolation (or bare ``AM_PROVIDER_API_KEY``
+for an un-upgraded ``@mariozechner/pi-coding-agent`` install) instead of holding the
+key (``core/resolve-config-value``), with what is known of the model: ``contextWindow``,
+``maxTokens``, ``reasoning``, ``input``, and a ``thinkingLevelMap`` that hides
+unsupported default levels (``minimal`` through ``high``) and opts in to ``xhigh`` or
+``max`` when the model accepts them (``docs/models.md``).
 """
 
 from __future__ import annotations
@@ -57,7 +64,7 @@ from ...domain.agents import (
     Capabilities,
 )
 from ...domain.settings import ModelSpec
-from ..exec import ExecRuntime, Invocation, RunFiles, write_private
+from ..exec import ExecRuntime, Invocation, RunFiles, RunState, write_private
 from . import partial, short
 
 READ_TOOLS = "read,grep,find,ls"
@@ -69,7 +76,7 @@ _THINKING = {
     "medium": "medium",
     "high": "high",
     "xhigh": "xhigh",
-    "max": "xhigh",
+    "max": "max",
 }
 _API = {
     "openai": "openai-completions",
@@ -77,16 +84,21 @@ _API = {
     "anthropic": "anthropic-messages",
     "google": "google-generative-ai",
 }
-_LEVELS = ("minimal", "low", "medium", "high", "xhigh")
-"""pi's thinking levels above ``off``; the service's ``max`` is pi's ``xhigh``."""
+_DEFAULT_LEVELS = ("minimal", "low", "medium", "high")
+_OPT_IN_LEVELS = ("xhigh", "max")
+_LEVELS = (*_DEFAULT_LEVELS, *_OPT_IN_LEVELS)
+"""pi's thinking levels above ``off``; ``xhigh`` and ``max`` are opt-in in ``thinkingLevelMap``."""
 PROVIDER = "am"
 """The name of the service's model provider in a run's ``models.json``."""
 LOGIN_SCRIPT = Path(__file__).resolve().parent.parent / "pi_login.mjs"
-PACKAGE = "@mariozechner/pi-coding-agent"
+PACKAGE = "@earendil-works/pi-coding-agent"
+LEGACY_PACKAGE = "@mariozechner/pi-coding-agent"
+PACKAGES = (PACKAGE, LEGACY_PACKAGE)
 
 
-def package_of(binary: str) -> Path | None:
-    """pi's package folder, found from its command (a link to its ``dist/cli.js``)."""
+def _package_info(binary: str) -> tuple[Path, str] | None:
+    """pi's package folder and npm name, found from its command (a link to
+    ``dist/bundle/cli.js``, or ``dist/cli.js`` on legacy installs)."""
     for folder in Path(binary).resolve().parents:
         manifest = folder / "package.json"
         if manifest.is_file():
@@ -94,8 +106,15 @@ def package_of(binary: str) -> Path | None:
                 name = json.loads(manifest.read_text(encoding="utf-8")).get("name")
             except (OSError, ValueError, AttributeError):
                 return None
-            return folder if name == PACKAGE else None
+            return (folder, name) if name in PACKAGES else None
     return None
+
+
+def package_of(binary: str) -> Path | None:
+    """pi's package folder, found from its command (a link to ``dist/bundle/cli.js``
+    or ``dist/cli.js``)."""
+    info = _package_info(binary)
+    return info[0] if info is not None else None
 
 
 def model_entry(model: str, spec: ModelSpec | None) -> dict[str, Any]:
@@ -111,11 +130,16 @@ def model_entry(model: str, spec: ModelSpec | None) -> dict[str, Any]:
     if spec.images is not None:
         entry["input"] = ["text", "image"] if spec.images else ["text"]
     if spec.reasoning:
-        accepted = {"xhigh" if level == "max" else level for level in spec.reasoning}
+        accepted = set(spec.reasoning)
         entry["reasoning"] = True
-        hidden = {level: None for level in _LEVELS if level not in accepted}
-        if hidden:
-            entry["thinkingLevelMap"] = hidden
+        mapping: dict[str, str | None] = {
+            level: None for level in _DEFAULT_LEVELS if level not in accepted
+        }
+        for level in _OPT_IN_LEVELS:
+            if level in accepted:
+                mapping[level] = level
+        if mapping:
+            entry["thinkingLevelMap"] = mapping
     elif spec.tested_at:
         entry["reasoning"] = False
     return entry
@@ -181,7 +205,7 @@ class PiRuntime(ExecRuntime):
         return {"AM_PROVIDER_API_KEY": p.api_key} if p is not None and p.api_key else {}
 
     def task_env(self, task: AgentTask) -> dict[str, str]:
-        env = {"PI_OFFLINE": "1", "PI_TELEMETRY": "0", "PI_SKIP_VERSION_CHECK": "1"}
+        env = {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1"}
         agent_dir = self._agent_dirs.pop(task.id, None)
         if agent_dir:
             env["PI_CODING_AGENT_DIR"] = agent_dir
@@ -196,6 +220,8 @@ class PiRuntime(ExecRuntime):
             argv += ["--tools", tools]
         model = task.model or self.model
         p = self.provider
+        info = _package_info(binary)
+        legacy = info is not None and info[1] == LEGACY_PACKAGE
         if p is not None and p.base_url and model and p.protocol in _API:
             agent_dir = files.dir / "pi-agent"
             agent_dir.mkdir(parents=True, exist_ok=True)
@@ -207,7 +233,11 @@ class PiRuntime(ExecRuntime):
                             PROVIDER: {
                                 "baseUrl": p.base_url,
                                 "api": _API[p.protocol],
-                                "apiKey": "AM_PROVIDER_API_KEY",
+                                "apiKey": (
+                                    "AM_PROVIDER_API_KEY"
+                                    if legacy
+                                    else "$AM_PROVIDER_API_KEY"
+                                ),
                                 "models": [model_entry(model, p.spec(model))],
                             }
                         }
@@ -219,9 +249,17 @@ class PiRuntime(ExecRuntime):
         elif model:
             argv += ["--model", model]
         level = _THINKING.get(task.effort or "")
+        if legacy and level == "max":
+            level = "xhigh"
         if level:
             argv += ["--thinking", level]
         return Invocation(argv=[*argv, *self.extra_args], stdin=task.prompt)
+
+    def finish(
+        self, task: AgentTask, files: RunFiles, state: RunState, stderr: str
+    ) -> None:
+        if state.error and not state.text:
+            state.is_error = True
 
     def parse_line(self, line: str) -> list[AgentEvent]:
         try:
@@ -253,6 +291,17 @@ class PiRuntime(ExecRuntime):
                     data={"tool": event.get("toolName"), "error": event.get("isError")},
                 )
             ]
+        if kind == "agent_end":
+            if event.get("willRetry"):
+                return []
+            messages = event.get("messages") or []
+            for msg in reversed(messages):
+                if isinstance(msg, dict) and msg.get("role") == "assistant":
+                    if msg.get("stopReason") in ("error", "aborted"):
+                        err = str(msg.get("errorMessage") or msg.get("stopReason"))
+                        return [partial(is_error=True, error=err)]
+                    break
+            return []
         if kind != "message_end":
             return []
         message = event.get("message") or {}

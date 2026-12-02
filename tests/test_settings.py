@@ -608,8 +608,8 @@ def test_pi_reads_its_key_by_name_and_knows_the_model(tmp_path: Path) -> None:
     rt.build_invocation(_task(tmp_path), files, "pi")
     models = json.loads((files.dir / "pi-agent" / "models.json").read_text())
     provider = models["providers"]["am"]
-    assert provider["apiKey"] == "AM_PROVIDER_API_KEY", (
-        "pi reads a value that names a set variable from it, and sends any other as is"
+    assert provider["apiKey"] == "$AM_PROVIDER_API_KEY", (
+        "pi 1.7.0 interpolates $NAME environment references and treats bare strings as literals"
     )
     assert provider["api"] == "openai-completions"
     assert provider["models"] == [
@@ -619,7 +619,7 @@ def test_pi_reads_its_key_by_name_and_knows_the_model(tmp_path: Path) -> None:
             "maxTokens": 32_000,
             "input": ["text", "image"],
             "reasoning": True,
-            "thinkingLevelMap": {"minimal": None, "medium": None, "xhigh": None},
+            "thinkingLevelMap": {"minimal": None, "medium": None},
         }
     ]
     assert KEY not in json.dumps(models)
