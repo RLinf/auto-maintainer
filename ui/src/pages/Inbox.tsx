@@ -6,7 +6,7 @@ import { Fragment, useState } from "react";
 import { api, type Me, type PendingRequest, type ProposalWithAction } from "../api";
 import { RequestCard, useAgent } from "../agent";
 import { CaughtUp, ErrorBox, PageHead, timeOf, useAct } from "../components";
-import { useProposals } from "../data";
+import { useFailedFixProposals, useProposals } from "../data";
 import { useT } from "../i18n";
 import { Icon } from "../icons";
 import { BulkBar, ListToolbar, useList } from "../list";
@@ -22,23 +22,27 @@ export default function InboxPage({ me }: { me: Me }) {
   const toast = useToast();
   const agent = useAgent();
   const proposals = useProposals();
+  const failed = useFailedFixProposals();
   const rows = proposals.data ?? [];
+  const failedRows = failed.data ?? [];
   // What the bell counts: drafts for this person or asked by them, the service's own
-  // work, and its code changes for its owner; "All" adds what others asked for.
+  // work, and its code changes for its owner; "All" adds what others asked for, and
+  // "Failed" lists failed fix drafts that can be recovered to pending.
   const waiting = rows.filter((p) => p.waits_on_me ?? p.can_decide !== false);
   const tabs = [
     { id: "waiting", label: t("Waiting on me"), count: waiting.length },
     { id: "all", label: t("All"), count: rows.length },
+    { id: "failed", label: t("Failed"), count: failedRows.length },
   ];
   const [tab, setTab] = useTab(tabs);
-  const source = tab === "all" ? rows : waiting;
+  const source = tab === "failed" ? failedRows : tab === "all" ? rows : waiting;
   const me_ = me.login.toLowerCase();
   const askedBy = (p: ProposalWithAction) => (!p.requester ? t("The service") : p.requester.toLowerCase() === me_ ? t("Me") : p.requester);
   const list = useList<ProposalWithAction>({
     rows: source,
     key: (p) => p.id,
     search: (p) =>
-      `${p.repo} ${p.action?.action.kind ?? ""} ${kindLabel(p.action?.action.kind ?? "")} ${p.action?.action.rationale ?? ""} #${p.action?.action.number ?? ""} ${String(p.action?.action.payload.body ?? "")}`,
+      `${p.repo} ${p.action?.action.kind ?? ""} ${kindLabel(p.action?.action.kind ?? "")} ${p.action?.action.rationale ?? ""} #${p.action?.action.number ?? ""} ${String(p.action?.action.payload.body ?? "")} ${p.action?.error ?? ""}`,
     facets: [
       { id: "repo", label: t("Repository"), values: (p) => p.repo },
       { id: "by", label: t("Asked by"), values: askedBy },
@@ -107,14 +111,22 @@ export default function InboxPage({ me }: { me: Me }) {
           </>
         }
       />
-      <ErrorBox error={proposals.error || bulk.error} />
-      {proposals.isLoading ? (
+      <ErrorBox error={proposals.error || failed.error || bulk.error} />
+      {(tab === "failed" ? failed.isLoading : proposals.isLoading) ? (
         <div className="card">
           <Skeleton rows={6} />
         </div>
       ) : !list.count ? (
         <div className="card">
-          <CaughtUp>{list.filtering ? t("Nothing matches these filters.") : tab === "all" ? t("Nothing waits for a decision.") : t("No proposals wait for you.")}</CaughtUp>
+          <CaughtUp>
+            {list.filtering
+              ? t("Nothing matches these filters.")
+              : tab === "failed"
+                ? t("No failed fix drafts.")
+                : tab === "all"
+                  ? t("Nothing waits for a decision.")
+                  : t("No proposals wait for you.")}
+          </CaughtUp>
         </div>
       ) : (
         <div className="stack">
@@ -124,17 +136,19 @@ export default function InboxPage({ me }: { me: Me }) {
                 <div className="row" style={{ marginTop: 6 }}>
                   <h2>{group}</h2>
                   <span className="muted small">{items.length}</span>
-                  <button className="ghost sm right" onClick={() => list.selectAll(items)}>
-                    {t("Select all")}
-                  </button>
+                  {tab !== "failed" && (
+                    <button className="ghost sm right" onClick={() => list.selectAll(items)}>
+                      {t("Select all")}
+                    </button>
+                  )}
                 </div>
               )}
               {items.map((p) => (
                 <ProposalCard
                   key={p.id}
                   proposal={p}
-                  selected={list.isSelected(p)}
-                  onSelect={() => list.toggle(p)}
+                  selected={tab === "failed" ? false : list.isSelected(p)}
+                  onSelect={tab === "failed" ? undefined : () => list.toggle(p)}
                   collapsed={collapsed.has(p.id)}
                   onToggleCollapse={() => setCollapsed((c) => toggleProposalCollapsed(c, p.id))}
                 />
@@ -162,7 +176,7 @@ export default function InboxPage({ me }: { me: Me }) {
           disabled={bulk.isPending}
           onClick={() =>
             bulk.mutate(
-              list.selected.filter((p) => p.can_decide !== false).map((p) => p.id),
+              list.selected.filter((p) => p.state === "pending" && p.can_decide !== false).map((p) => p.id),
               {
                 onSuccess: (n) => {
                   list.clearSelection();

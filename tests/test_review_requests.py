@@ -1936,3 +1936,146 @@ async def test_requesting_a_review_on_the_dashboard_immediately_supersedes_older
         == ActionKind.REVIEW_POST
     ]
     assert {p.requested_by for p in both} == {"walt", "maria"}
+
+
+async def test_failed_fix_proposal_can_be_viewed_recovered_and_retried(demo) -> None:
+    """Already-failed ``pr.fix`` proposals show under ``?state=failed&kind=pr.fix``,
+    can be reopened to pending by a maintainer or requester (never by an unrelated
+    reviewer, and never for non-``pr.fix`` failures), and then switched to a PR
+    and pushed."""
+    from auto_maintainer.domain.actions import (
+        FixPrPayload,
+        Proposal,
+        ProposalState,
+    )
+
+    h, app = demo
+    await h.service.a.user_tokens.set("maria", UserToken(token="t"))
+    pr = h.forge.prs[(REPO, 42)]
+    h.forge.put_pr(
+        pr.model_copy(update={"head_repo": "fork/widget", "head_ref": "feat"})
+    )
+
+    # Seed an already-failed pr.fix proposal (as produced before NotWritten wrapping).
+    fix_action = make_action(
+        ActionKind.PR_FIX,
+        REPO,
+        FixPrPayload(
+            title="Fix fork issue",
+            body="Applies the fix.",
+            patch="diff --git a/env.py b/env.py\n",
+            base_sha=pr.head_sha,
+            target="branch",
+            requested_by="maria",
+        ),
+        number=42,
+        head_sha=pr.head_sha,
+        draft_for="maria",
+    )
+    error_text = (
+        "ProcError: git exited with 128: remote: Permission to fork/widget.git "
+        "denied to maria (HTTP 403)"
+    )
+    await h.store.add_action(
+        ActionRecord(
+            action=fix_action,
+            status=ActionStatus.FAILED,
+            error=error_text,
+            approver="maria",
+            post_as="maria",
+        )
+    )
+    fix_proposal = Proposal(
+        action_id=fix_action.id,
+        repo=REPO,
+        state=ProposalState.FAILED,
+        decided_by="maria",
+        decided_at=h.clock.now(),
+        requested_by="maria",
+    )
+    await h.store.add_proposal(fix_proposal)
+
+    # Seed a failed non-pr.fix proposal to verify filtering and reopen restriction.
+    review_action = make_action(
+        ActionKind.REVIEW_POST,
+        REPO,
+        ReviewPostPayload(body="A failed review."),
+        number=42,
+        head_sha=pr.head_sha,
+        draft_for="maria",
+    )
+    await h.store.add_action(
+        ActionRecord(
+            action=review_action,
+            status=ActionStatus.FAILED,
+            error="RuntimeError: boom",
+        )
+    )
+    review_proposal = Proposal(
+        action_id=review_action.id,
+        repo=REPO,
+        state=ProposalState.FAILED,
+        decided_by="maria",
+        decided_at=h.clock.now(),
+        requested_by="maria",
+    )
+    await h.store.add_proposal(review_proposal)
+
+    # Walt (non-maintainer who did not ask for maria's draft) cannot reopen it.
+    async with _as(app, "walt") as walt:
+        denied = await walt.post(f"/api/proposals/{fix_proposal.id}/reopen")
+        assert denied.status_code == 403
+
+    async with _as(app, "maria") as maria:
+        # Pending list excludes it; failed pr.fix list includes only the fix draft.
+        pending = (await maria.get("/api/proposals")).json()
+        assert fix_proposal.id not in {p["id"] for p in pending}
+
+        failed_fixes = (
+            await maria.get("/api/proposals?state=failed&kind=pr.fix")
+        ).json()
+        assert [p["id"] for p in failed_fixes] == [fix_proposal.id]
+        assert failed_fixes[0]["action"]["error"] == error_text
+        assert failed_fixes[0]["can_decide"] is True
+
+        # Non-pr.fix failed proposals cannot be reopened.
+        refused_kind = await maria.post(f"/api/proposals/{review_proposal.id}/reopen")
+        assert refused_kind.status_code == 409
+
+        # Reopen the failed fix draft.
+        reopened = await maria.post(f"/api/proposals/{fix_proposal.id}/reopen")
+        assert reopened.status_code == 200, reopened.text
+        body = reopened.json()
+        assert body["state"] == "pending"
+        assert body["decided_by"] is None
+        assert any(w == f"not done: {error_text}" for w in body["warnings"])
+        assert body["action"]["status"] == "proposed"
+        assert body["action"]["post_as"] is None
+        assert body["action"]["approver"] is None
+
+        # Reopening again when already pending fails with 409.
+        again = await maria.post(f"/api/proposals/{fix_proposal.id}/reopen")
+        assert again.status_code == 409
+
+        # Now it is back in pending proposals and gone from failed fixes.
+        assert fix_proposal.id in {
+            p["id"] for p in (await maria.get("/api/proposals")).json()
+        }
+        assert (await maria.get("/api/proposals?state=failed&kind=pr.fix")).json() == []
+
+        # Switch delivery mode to opening a fix PR and approve as maria.
+        approved = await maria.post(
+            f"/api/proposals/{fix_proposal.id}/approve",
+            json={"payload": {**fix_action.payload, "target": "pr"}, "as_me": True},
+        )
+        assert approved.status_code == 200, approved.text
+        await h.settle()
+
+    publisher = await h.service.a.publisher_for_user("maria", None)  # type: ignore[misc]
+    assert publisher is not None and len(publisher.published) == 1
+    assert publisher.published[0]["push_to"] == REPO
+    assert publisher.published[0]["branch"].startswith("am/fix-42-")
+    [created] = h.forge.writes_of("create_pr")
+    assert created["repo"] == "fork/widget"
+    done = await h.store.get_proposal(fix_proposal.id)
+    assert done is not None and done.state == ProposalState.EXECUTED

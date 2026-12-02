@@ -90,8 +90,9 @@ class Stale(Exception):
 
 
 class NotWritten(RuntimeError):
-    """The forge refused the action's only write, so nothing was written: the
-    proposal goes back to its reviewers with the reason, to change and approve again."""
+    """The action failed before writing remotely (for example, a 4xx forge refusal
+    or a rejected ``pr.fix`` push), so nothing was written: the proposal goes back
+    to its reviewers with the reason, to change and approve again."""
 
 
 REFUSED = (400, 404, 409, 422)
@@ -838,6 +839,23 @@ async def _close_replaced(x: ExecContext, old_id: str, new: MemoryChange) -> Non
     )
 
 
+async def _publish_fix(x: ExecContext, *args: Any, **kwargs: Any) -> str:
+    """Push a ``pr.fix`` commit, turning any failure before the remote accepted
+    the push into ``NotWritten`` so the draft returns to pending with the error.
+
+    A timed-out subprocess is re-raised as-is because the remote outcome is unknown.
+    """
+    assert x.publisher is not None
+    try:
+        return await x.publisher.publish(*args, **kwargs)
+    except (NotWritten, Stale, Noop):
+        raise
+    except Exception as e:
+        if getattr(getattr(e, "result", None), "timed_out", False):
+            raise
+        raise NotWritten(f"push failed: {e}") from e
+
+
 async def _pr_fix(
     x: ExecContext,
     action: Action,
@@ -891,7 +909,8 @@ async def _pr_fix(
             also_mention=allowed,
         )
         branch = f"am/pr-{action.id[-6:]}"
-        sha = await x.publisher.publish(
+        sha = await _publish_fix(
+            x,
             action.repo,
             p.base_sha,
             p.patch,
@@ -929,7 +948,8 @@ async def _pr_fix(
                 f"the PR moved from {p.base_sha[:7]} to {pr.head_sha[:7]} since this "
                 "was drafted; ask for it again"
             )
-        sha = await x.publisher.publish(
+        sha = await _publish_fix(
+            x,
             action.repo,
             p.base_sha,
             p.patch,
@@ -952,7 +972,8 @@ async def _pr_fix(
         action, profile, p.title, marker_kind="fix", pr=pr, bare=True
     )
     branch = f"am/{'merge' if p.merge_ref else 'fix'}-{pr.number}-{action.id[-6:]}"
-    sha = await x.publisher.publish(
+    sha = await _publish_fix(
+        x,
         action.repo,
         p.base_sha,
         p.patch,

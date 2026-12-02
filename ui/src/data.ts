@@ -81,6 +81,14 @@ export function useProposals(enabled = true) {
   });
 }
 
+export function useFailedFixProposals(enabled = true) {
+  return useQuery({
+    queryKey: ["proposals", "failed", "pr.fix"],
+    queryFn: () => api.get<ProposalWithAction[]>("/api/proposals?state=failed&kind=pr.fix"),
+    enabled,
+  });
+}
+
 export function useQuestions(state: "pending" | "answered" | "expired" | "cancelled" = "pending", enabled = true) {
   return useQuery({
     queryKey: ["questions", state],

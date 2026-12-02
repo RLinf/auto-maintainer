@@ -4112,6 +4112,7 @@ def build_router() -> APIRouter:
         request: Request,
         state: ProposalState | None = ProposalState.PENDING,
         repo: str | None = None,
+        kind: ActionKind | None = None,
         user: User = Depends(current_user),
     ) -> list[dict[str, Any]]:
         service = service_of(request)
@@ -4143,6 +4144,8 @@ def build_router() -> APIRouter:
                     continue
             if record is None:
                 record = await service.store.get_action(p.action_id)
+            if kind is not None and (record is None or record.action.kind != kind):
+                continue
             if record is not None and record.action.kind == ActionKind.CODE_UPDATE:
                 if code_allowed is None:
                     code_allowed = (await shows_owner(service, user.login)).allowed
@@ -4258,6 +4261,29 @@ def build_router() -> APIRouter:
         except ValueError as e:
             raise HTTPException(409, str(e)) from e
         return proposal.model_dump(mode="json")
+
+    @r.post("/proposals/{proposal_id}/reopen")
+    async def reopen_proposal(
+        request: Request,
+        proposal_id: str,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Return a failed ``pr.fix`` proposal to pending so a maintainer can
+        change how it is delivered, edit it, and approve it again."""
+        service = service_of(request)
+        proposal = await service.store.get_proposal(proposal_id)
+        if proposal is None:
+            raise HTTPException(404, "unknown proposal")
+        await require_decide(service, user, proposal)
+        try:
+            proposal = await service.pipeline.reopen(proposal_id, user.login)
+        except ValueError as e:
+            raise HTTPException(409, str(e)) from e
+        record = await service.store.get_action(proposal.action_id)
+        return {
+            **proposal.model_dump(mode="json"),
+            "action": record.model_dump(mode="json") if record else None,
+        }
 
     # -- the service's own code ---------------------------------------------------------
 

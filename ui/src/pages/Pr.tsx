@@ -965,7 +965,7 @@ function Timeline({ d }: { d: PrDetail }) {
       header: t("Proposal"),
       cell: (a) =>
         a.proposal ? (
-          <Link to="/inbox">
+          <Link to={a.proposal.state === "failed" && a.action.kind === "pr.fix" ? "/inbox?tab=failed" : "/inbox"}>
             <Status value={a.proposal.state} />
           </Link>
         ) : (

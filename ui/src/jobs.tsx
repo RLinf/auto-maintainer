@@ -9,7 +9,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ApiError, api, type AgentJob, type JobSlot, type JobStep } from "./api";
 import { agentName } from "./agentPicker";
 import { ErrorBox, FinalText, prPath, useAct, When } from "./components";
-import { useMe, useProposals, useQuestions } from "./data";
+import { useFailedFixProposals, useMe, useProposals, useQuestions } from "./data";
 import { FlatButton, ResizeEdge, usePanelLayout } from "./panelLayout";
 import { useT } from "./i18n";
 import { Icon, type IconName } from "./icons";
@@ -371,6 +371,7 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
   const job = useJob(id);
   const questions = useQuestions("pending");
   const proposals = useProposals();
+  const failedFixes = useFailedFixProposals();
   const stop = useAct(() => api.post<AgentJob>(`/api/jobs/${job.data?.id ?? id}/stop`), [["job"], ["work"], ["prs"]]);
   const body = useRef<HTMLDivElement>(null);
   const steps = job.data?.steps ?? [];
@@ -380,6 +381,7 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
   const pb = d ? (PLAYBOOK[d.playbook] ?? { label: d.playbook, icon: "activity" as IconName }) : null;
   const waiting = (questions.data ?? []).filter((q) => d && q.job_id === d.id);
   const produced = (proposals.data ?? []).filter((p) => d?.produced.some((x) => x.id === p.action_id));
+  const failedProduced = (failedFixes.data ?? []).filter((p) => d?.produced.some((x) => x.id === p.action_id));
   const active = !!d && ACTIVE.has(d.status);
   return (
     <>
@@ -468,6 +470,14 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
               <section className="stack" style={{ gap: 8 }}>
                 <span className="kind-chip">{t("Waiting for your decision")}</span>
                 {produced.map((p) => (
+                  <ProposalCard key={p.id} proposal={p} />
+                ))}
+              </section>
+            )}
+            {failedProduced.length > 0 && (
+              <section className="stack" style={{ gap: 8 }}>
+                <span className="kind-chip warn">{t("Failed drafts")}</span>
+                {failedProduced.map((p) => (
                   <ProposalCard key={p.id} proposal={p} />
                 ))}
               </section>
@@ -726,12 +736,14 @@ export function PrWork({ repo, number, me }: { repo: string; number: number; me:
   const t = useT();
   const work = usePrWork(repo, number);
   const proposals = useProposals();
+  const failedFixes = useFailedFixProposals();
   const [all, setAll] = useState(false);
   const jobs = work.data ?? [];
   const active = jobs.filter((j) => ACTIVE.has(j.status));
   const ended = jobs.filter((j) => !ACTIVE.has(j.status));
   const drafts = (proposals.data ?? []).filter((p) => p.action?.action.repo === repo && p.action?.action.number === number);
-  if (!jobs.length && !drafts.length) return null;
+  const failedDrafts = (failedFixes.data ?? []).filter((p) => p.action?.action.repo === repo && p.action?.action.number === number);
+  if (!jobs.length && !drafts.length && !failedDrafts.length) return null;
   const shownEnded = all ? ended : ended.slice(0, 3);
   return (
     <section className="card pr-work">
@@ -745,6 +757,11 @@ export function PrWork({ repo, number, me }: { repo: string; number: number; me:
         {drafts.length > 0 && (
           <span className="small muted">
             · {drafts.length} {t(drafts.length === 1 ? "draft waits for a decision" : "drafts wait for a decision")}
+          </span>
+        )}
+        {failedDrafts.length > 0 && (
+          <span className="small muted">
+            · {failedDrafts.length} {t(failedDrafts.length === 1 ? "failed draft" : "failed drafts")}
           </span>
         )}
       </div>
@@ -764,6 +781,14 @@ export function PrWork({ repo, number, me }: { repo: string; number: number; me:
         <div className="stack" style={{ gap: 10, marginTop: jobs.length ? 12 : 0 }}>
           <span className="kind-chip">{t("Waiting for a decision")}</span>
           {drafts.map((p) => (
+            <ProposalCard key={p.id} proposal={p} compact />
+          ))}
+        </div>
+      )}
+      {failedDrafts.length > 0 && (
+        <div className="stack" style={{ gap: 10, marginTop: jobs.length || drafts.length ? 12 : 0 }}>
+          <span className="kind-chip warn">{t("Failed drafts")}</span>
+          {failedDrafts.map((p) => (
             <ProposalCard key={p.id} proposal={p} compact />
           ))}
         </div>

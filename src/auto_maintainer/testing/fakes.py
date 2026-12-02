@@ -928,6 +928,7 @@ class FakePublisher:
 
     def __init__(self) -> None:
         self.published: list[dict[str, Any]] = []
+        self.fail_next: Exception | None = None
 
     async def publish(
         self,
@@ -943,6 +944,9 @@ class FakePublisher:
         deleted: list[str] | None = None,
         push_to: str | None = None,
     ) -> str:
+        if self.fail_next is not None:
+            err, self.fail_next = self.fail_next, None
+            raise err
         self.published.append(
             {
                 "repo": repo,

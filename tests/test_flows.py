@@ -1668,3 +1668,131 @@ async def test_a_rerun_approved_from_chat_runs_past_the_rerun_budget(
     assert harness.forge.writes_of("rerun_failed_jobs") == [
         {"repo": "acme/widget", "run_id": 99}
     ]
+
+
+async def test_a_refused_fix_push_returns_draft_to_pending_for_retry(
+    harness: Harness,
+) -> None:
+    """When ``pr.fix`` fails during git push before anything reaches the remote
+    (such as HTTP 403 on a contributor fork), the draft goes back to pending with
+    the error as a warning so the maintainer can switch delivery mode and retry."""
+    from auto_maintainer.domain.actions import ActionKind, FixPrPayload, make_action
+    from auto_maintainer.domain.settings import UserToken
+    from auto_maintainer.subproc import ProcError, ProcResult
+
+    await _auto(harness, pr_fix="propose")
+    harness.forge.put_pr(_pr(head_repo="fork/widget", head_ref="feat"))
+    await harness.service.a.user_tokens.set("maria", UserToken(token="t"))
+    publisher = await harness.service.a.publisher_for_user("maria", None)  # type: ignore[misc]
+    assert publisher is not None
+
+    action = make_action(
+        ActionKind.PR_FIX,
+        "acme/widget",
+        FixPrPayload(
+            title="Fix bug",
+            body="Fixes the issue.",
+            patch="diff --git a/a.py b/a.py\n",
+            base_sha="a" * 40,
+            target="branch",
+            requested_by="maria",
+        ),
+        number=42,
+        head_sha="a" * 40,
+        draft_for="maria",
+    )
+    await harness.service.pipeline.submit(action)
+    [proposal] = await harness.store.list_proposals(ProposalState.PENDING)
+
+    publisher.fail_next = ProcError(
+        ["git", "push", "https://github.com/fork/widget.git", "HEAD:refs/heads/feat"],
+        ProcResult(
+            exit_code=128,
+            stdout="",
+            stderr="remote: Permission to fork/widget.git denied to maria (HTTP 403)\n",
+            duration_seconds=0.1,
+        ),
+    )
+    await harness.service.pipeline.approve(proposal.id, "maria", post_as="maria")
+    await harness.settle()
+
+    assert publisher.published == []
+    back = await harness.store.get_proposal(proposal.id)
+    assert back is not None and back.state == ProposalState.PENDING
+    assert back.decided_by is None and back.decided_at is None
+    assert any(
+        w.startswith("not done: push failed:") and "HTTP 403" in w
+        for w in back.warnings
+    ), back.warnings
+    rec = await harness.store.get_action(action.id)
+    assert rec is not None and rec.status == ActionStatus.FAILED
+    assert rec.error and "HTTP 403" in rec.error
+
+    # Switch delivery mode to opening a fix PR and approve again.
+    await harness.service.pipeline.approve(
+        proposal.id,
+        "maria",
+        {**action.payload, "target": "pr"},
+        post_as="maria",
+    )
+    await harness.settle()
+
+    assert len(publisher.published) == 1
+    assert publisher.published[0]["push_to"] == "acme/widget"
+    assert publisher.published[0]["branch"].startswith("am/fix-42-")
+    [created] = harness.forge.writes_of("create_pr")
+    assert created["repo"] == "fork/widget"
+    done = await harness.store.get_proposal(proposal.id)
+    assert done is not None and done.state == ProposalState.EXECUTED
+    assert not any(w.startswith("not done: ") for w in done.warnings)
+    rec = await harness.store.get_action(action.id)
+    assert rec is not None and rec.status == ActionStatus.EXECUTED
+    assert rec.error is None
+
+
+async def test_a_timed_out_fix_push_stays_failed(harness: Harness) -> None:
+    """A timed-out git push may have reached the remote, so it marks the proposal
+    failed instead of silently returning it to pending."""
+    from auto_maintainer.domain.actions import ActionKind, FixPrPayload, make_action
+    from auto_maintainer.domain.settings import UserToken
+    from auto_maintainer.subproc import ProcError, ProcResult
+
+    await _auto(harness, pr_fix="propose")
+    harness.forge.put_pr(_pr())
+    await harness.service.a.user_tokens.set("maria", UserToken(token="t"))
+    publisher = await harness.service.a.publisher_for_user("maria", None)  # type: ignore[misc]
+    assert publisher is not None
+
+    action = make_action(
+        ActionKind.PR_FIX,
+        "acme/widget",
+        FixPrPayload(
+            title="Fix bug",
+            body="Fixes the issue.",
+            patch="diff --git a/a.py b/a.py\n",
+            base_sha="a" * 40,
+            target="branch",
+            requested_by="maria",
+        ),
+        number=42,
+        head_sha="a" * 40,
+        draft_for="maria",
+    )
+    await harness.service.pipeline.submit(action)
+    [proposal] = await harness.store.list_proposals(ProposalState.PENDING)
+
+    publisher.fail_next = ProcError(
+        ["git", "push"],
+        ProcResult(
+            exit_code=-1,
+            stdout="",
+            stderr="timed out",
+            duration_seconds=900.0,
+            timed_out=True,
+        ),
+    )
+    await harness.service.pipeline.approve(proposal.id, "maria", post_as="maria")
+    await harness.settle()
+
+    failed = await harness.store.get_proposal(proposal.id)
+    assert failed is not None and failed.state == ProposalState.FAILED
