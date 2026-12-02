@@ -10,7 +10,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { unwatchAction, watchAction } from "./events";
 import { api, type AgentJob, type ProposalWithAction } from "./api";
 import { AgentPicker, useAgentChoice } from "./agentPicker";
-import { Diff, ErrorBox, FinalText, prPath, RejectButton, Status, useAct, When } from "./components";
+import { Diff, ErrorBox, FinalText, issuePath, prPath, RejectButton, Status, useAct, When } from "./components";
 import { useMe } from "./data";
 import { CommentOnDiff, parseDiff, usePrDiff } from "./diffview";
 import { useT } from "./i18n";
@@ -22,10 +22,10 @@ import { MenuItem, Popover, useToast } from "./ui";
 import { TranslateReview } from "./translate";
 import { ConnectGitHub } from "./connectGitHub";
 
-export const PROPOSAL_KEYS = [["proposals"], ["service"], ["pr"], ["prs"], ["repos"], ["audit"], ["work"], ["job"]];
+export const PROPOSAL_KEYS = [["proposals"], ["service"], ["pr"], ["prs"], ["issue"], ["issues"], ["repos"], ["audit"], ["work"], ["job"]];
 
 /** Kinds a maintainer may approve as themselves, with their own GitHub account. */
-const AS_ME = new Set(["review.post", "pr.fix"]);
+const AS_ME = new Set(["review.post", "pr.fix", "issue.comment", "issue.label"]);
 
 /** Kinds whose ``body`` is Markdown posted on GitHub. */
 const POSTED_BODY = new Set([
@@ -362,7 +362,16 @@ export function ProposalCard({
         {onSelect && !done && decides && <input type="checkbox" aria-label={`Select ${kindLabel(kind)}`} checked={!!selected} onChange={onSelect} />}
         <strong>{isNewPr ? (isDraftPr ? t("Open a draft PR") : t("Open a PR")) : t(kindLabel(kind))}</strong>
         {action.number != null && (
-          <Link to={kind === "code.update" ? "/service" : prPath(action.repo, action.number)} className="small">
+          <Link
+            to={
+              kind === "code.update"
+                ? "/service"
+                : kind.startsWith("issue.")
+                  ? issuePath(action.repo, action.number)
+                  : prPath(action.repo, action.number)
+            }
+            className="small"
+          >
             {action.repo}#{action.number}
           </Link>
         )}

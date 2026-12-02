@@ -8,10 +8,10 @@ import { useEffect } from "react";
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 
 const INVALIDATES: Record<string, string[][]> = {
-  "proposal.created": [["proposals"], ["pr"], ["prs"], ["repos"]],
-  "proposal.decided": [["proposals"], ["pr"], ["repos"]],
-  "action.executed": [["pr"], ["prs"], ["proposals"], ["audit"], ["service"], ["settings"], ["memory"], ["lessons"]],
-  "action.failed": [["pr"], ["proposals"], ["audit"], ["service"]],
+  "proposal.created": [["proposals"], ["pr"], ["prs"], ["issues"], ["issue"], ["repos"]],
+  "proposal.decided": [["proposals"], ["pr"], ["issues"], ["issue"], ["repos"]],
+  "action.executed": [["pr"], ["prs"], ["issues"], ["issue"], ["proposals"], ["audit"], ["service"], ["settings"], ["memory"], ["lessons"]],
+  "action.failed": [["pr"], ["issues"], ["issue"], ["proposals"], ["audit"], ["service"]],
   "memory.changed": [["memory"], ["profile"], ["repos"], ["settings"], ["my-agents"], ["lessons"]],
   "pr.opened": [["prs"], ["repos"], ["merge-schedule"]],
   "pr.synchronized": [["prs"], ["pr"], ["merge-schedule"]],
@@ -59,8 +59,8 @@ const BROAD = new Set([
  * costly to reload and change with a job's status rather than with each step. */
 const SLOW: Record<string, string[][]> = {
   "job.progress": [["work"]],
-  // A finished job may have changed a PR's priority, review state, or score.
-  "job.finished": [["work"], ["prs"], ["pr"]],
+  // A finished job may have changed a PR's priority, review state, score, or issue diagnosis.
+  "job.finished": [["work"], ["prs"], ["pr"], ["issues"], ["issue"]],
 };
 const SLOW_MS = 3000;
 

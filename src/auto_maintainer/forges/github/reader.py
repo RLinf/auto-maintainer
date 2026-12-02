@@ -907,17 +907,69 @@ class GitHubReader:
                 title=i.get("title") or "",
                 body=i.get("body") or "",
                 author=_login(i.get("user")),
+                state=(i.get("state") or "open").upper(),
                 labels=[
                     label["name"]
                     for label in i.get("labels") or []
                     if isinstance(label, dict)
                 ],
+                assignees=[
+                    a["login"]
+                    for a in i.get("assignees") or []
+                    if isinstance(a, dict) and a.get("login")
+                ],
                 created_at=_dt(i.get("created_at")),
+                updated_at=_dt(i.get("updated_at")),
                 url=i.get("html_url") or "",
+                comments_count=int(i.get("comments") or 0),
             )
             for i in items
             if "pull_request" not in i
         ]
+
+    async def get_issue(self, repo: str, number: int) -> IssueSnapshot | None:
+        data = await self._client.get(
+            f"/repos/{repo}/issues/{number}", repo=repo, allow=(404,)
+        )
+        if not isinstance(data, dict) or "pull_request" in data:
+            return None
+        raw_comments = await self._client.paginate(
+            f"/repos/{repo}/issues/{number}/comments", repo=repo, max_pages=3
+        )
+        comments = [
+            IssueComment(
+                id=int(c["id"]),
+                author=_login(c.get("user")),
+                body=c.get("body") or "",
+                created_at=_dt(c.get("created_at")),
+                updated_at=_dt(c.get("updated_at")),
+            )
+            for c in raw_comments
+            if isinstance(c, dict) and c.get("id") is not None
+        ]
+        return IssueSnapshot(
+            repo=repo,
+            number=int(data["number"]),
+            title=data.get("title") or "",
+            body=data.get("body") or "",
+            author=_login(data.get("user")),
+            state=(data.get("state") or "open").upper(),
+            labels=[
+                label["name"]
+                for label in data.get("labels") or []
+                if isinstance(label, dict)
+            ],
+            assignees=[
+                a["login"]
+                for a in data.get("assignees") or []
+                if isinstance(a, dict) and a.get("login")
+            ],
+            created_at=_dt(data.get("created_at")),
+            updated_at=_dt(data.get("updated_at")),
+            url=data.get("html_url") or "",
+            comments_count=int(data.get("comments") or len(comments)),
+            comments=comments,
+        )
 
     async def list_merged_prs(
         self, repo: str, limit: int = 50

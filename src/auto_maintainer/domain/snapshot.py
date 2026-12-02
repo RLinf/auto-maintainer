@@ -357,9 +357,13 @@ class IssueSnapshot(_Model):
     title: str
     body: str = ""
     author: str
+    state: str = "OPEN"
     labels: list[str] = Field(default_factory=list)
+    assignees: list[str] = Field(default_factory=list)
     created_at: datetime | None = None
+    updated_at: datetime | None = None
     url: str = ""
+    comments_count: int = 0
     comments: list[IssueComment] = Field(default_factory=list)
 
 

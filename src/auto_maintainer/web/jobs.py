@@ -74,6 +74,8 @@ AGENT_PLAYBOOKS = {
     "fix_ci": "fix",
     "ci_doctor": "ci_diagnose",
     "ci_rules": "onboard",
+    "issue_evaluate": "issue_evaluate",
+    "issue_diagnose": "issue_diagnose",
 }
 """Playbooks whose work is an agent's, and the task kind of their main agent run:
 the Agents' work list shows their jobs, and a live view opened by the request that
@@ -259,6 +261,7 @@ async def job_view(
                 }
             )
     pr: PrSnapshot | None = None
+    issue_title: str | None = None
     if job.repo and job.number:
         key = (job.repo, job.number)
         if batch is not None and key in batch.snapshots:
@@ -267,6 +270,9 @@ async def job_view(
             pr = await service.store.get_snapshot(job.repo, job.number)
             if batch is not None:
                 batch.snapshots[key] = pr
+        if pr is None and job.playbook in ("issue_evaluate", "issue_diagnose"):
+            iss = await service.store.get_issue_snapshot(job.repo, job.number)
+            issue_title = iss.title if iss else None
     agent = payload.get("agent") or ran
     if not agent:
         agent_key = (job.repo, job.playbook, (by or "").lower() or None)
@@ -282,7 +288,7 @@ async def job_view(
         "status": job.status,
         "repo": job.repo,
         "number": job.number,
-        "title": pr.title if pr else None,
+        "title": pr.title if pr else issue_title,
         "by": by,
         "mine": bool(me and by and by.lower() == me.lower()),
         "agent": agent,

@@ -8,7 +8,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ApiError, api, type AgentJob, type JobSlot, type JobStep } from "./api";
 import { agentName } from "./agentPicker";
-import { ErrorBox, FinalText, prPath, useAct, When } from "./components";
+import { ErrorBox, FinalText, issuePath, prPath, useAct, When } from "./components";
 import { useFailedFixProposals, useMe, useProposals, useQuestions } from "./data";
 import { FlatButton, ResizeEdge, usePanelLayout } from "./panelLayout";
 import { useT } from "./i18n";
@@ -33,6 +33,8 @@ const PLAYBOOK: Record<string, { label: string; icon: IconName }> = {
   merge_base: { label: "Update with base branch", icon: "merge" },
   ci_doctor: { label: "CI diagnosis", icon: "activity" },
   evaluate: { label: "Priority evaluation", icon: "sort" },
+  issue_evaluate: { label: "Issue priority evaluation", icon: "issue" },
+  issue_diagnose: { label: "Issue verification", icon: "issue" },
   quality: { label: "Quality score", icon: "sparkles" },
   quick_quality: { label: "Quick quality score", icon: "sparkles" },
 };
@@ -395,7 +397,10 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
             {d?.number != null ? (
               <>
                 {" "}
-                <Link to={prPath(d.repo ?? "", d.number)} className="small">
+                <Link
+                  to={d.playbook === "issue_evaluate" || d.playbook === "issue_diagnose" ? issuePath(d.repo ?? "", d.number) : prPath(d.repo ?? "", d.number)}
+                  className="small"
+                >
                   {d.repo}#{d.number}
                 </Link>
               </>

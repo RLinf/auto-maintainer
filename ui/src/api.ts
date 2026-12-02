@@ -416,6 +416,132 @@ export interface Evaluation {
   evaluated_by: string;
 }
 
+export type IssueCategory = "bug" | "performance" | "feature" | "docs" | "question" | "chore";
+
+export type IssueVerdict =
+  | "confirmed"
+  | "reasonable"
+  | "already_fixed"
+  | "already_supported"
+  | "not_reproduced"
+  | "needs_info"
+  | "invalid"
+  | "not_planned"
+  | "answered";
+
+export interface IssueRow {
+  repo: string;
+  number: number;
+  title: string;
+  author: string;
+  state: string;
+  labels: string[];
+  assignees: string[];
+  created_at: string | null;
+  updated_at: string | null;
+  url: string;
+  comments_count: number;
+  category: IssueCategory;
+  detected_category: IssueCategory;
+  category_override: IssueCategory | null;
+  base_category: number;
+  dimension_score: number;
+  tier: string;
+  tier_override: string | null;
+  total: number;
+  summary: string;
+  rationale: string;
+  evaluated_by: "heuristic" | "agent" | "human";
+  evaluated_at: string | null;
+  diagnosis: {
+    verdict: IssueVerdict;
+    confidence: "high" | "medium" | "low";
+    summary: string;
+    diagnosed_at: string;
+    action_id: string | null;
+  } | null;
+  pending_drafts: number;
+  active_job: {
+    id: string;
+    event: string;
+    playbook: string;
+    status: string;
+  } | null;
+}
+
+export interface IssueEvaluation {
+  repo: string;
+  number: number;
+  title: string;
+  category: IssueCategory;
+  effective_category: IssueCategory;
+  category_override: IssueCategory | null;
+  scores: Record<string, number>;
+  summary: string;
+  rationale: string;
+  base_category: number;
+  dimension_score: number;
+  boost: number;
+  manual_boost: number;
+  total: number;
+  tier: string;
+  tier_override: string | null;
+  override_reason: string | null;
+  override_by: string | null;
+  override_at: string | null;
+  matched_goals: string[];
+  evaluated_at: string;
+  evaluated_by: "heuristic" | "agent" | "human";
+}
+
+export interface IssueDiagnosis {
+  repo: string;
+  number: number;
+  category: IssueCategory;
+  verdict: IssueVerdict;
+  confidence: "high" | "medium" | "low";
+  summary: string;
+  evidence: string[];
+  suggested_labels: string[];
+  draft_reply: string;
+  action_id: string | null;
+  diagnosed_at: string;
+  diagnosed_by: string;
+  requested_by: string | null;
+}
+
+export interface IssueDetail {
+  issue: {
+    repo: string;
+    number: number;
+    title: string;
+    body: string;
+    author: string;
+    state: string;
+    labels: string[];
+    assignees: string[];
+    created_at: string | null;
+    updated_at: string | null;
+    url: string;
+    comments_count: number;
+    comments: {
+      id: number;
+      author: string;
+      body: string;
+      created_at: string | null;
+      updated_at: string | null;
+    }[];
+  };
+  evaluation: IssueEvaluation;
+  diagnosis: IssueDiagnosis | null;
+  proposals: ProposalWithAction[];
+  actions: ActionRecord[];
+  base_category_scores: Record<IssueCategory, number>;
+  categories: IssueCategory[];
+  tiers: string[];
+  repo_labels: string[];
+}
+
 export interface GateItem {
   name: string;
   ok: boolean;

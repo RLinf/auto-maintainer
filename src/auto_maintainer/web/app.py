@@ -48,6 +48,7 @@ from . import (
     chat,
     forge_setup,
     governance,
+    issues,
     jobs,
     learning,
     lessons,
@@ -172,6 +173,7 @@ def create_app(
     app.include_router(merge_schedule.build_router())
     app.include_router(learning.build_router())
     app.include_router(governance.build_router())
+    app.include_router(issues.build_router())
     app.include_router(lessons.build_router())
     app.include_router(lessons_talk.build_router())
     app.include_router(people_talk.build_router())

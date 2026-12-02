@@ -490,12 +490,60 @@ class GitLabReader:
                 title=str(i.get("title") or ""),
                 body=str(i.get("description") or ""),
                 author=self._person(i.get("author")),
+                state="OPEN" if i.get("state") == "opened" else "CLOSED",
                 labels=[str(x) for x in i.get("labels") or []],
+                assignees=[
+                    self._person(a)
+                    for a in i.get("assignees") or []
+                    if isinstance(a, dict)
+                ],
                 created_at=_time(i.get("created_at")),
+                updated_at=_time(i.get("updated_at")),
                 url=str(i.get("web_url") or ""),
+                comments_count=int(i.get("user_notes_count") or 0),
             )
             for i in issues
         ]
+
+    async def get_issue(self, repo: str, number: int) -> IssueSnapshot | None:
+        data = await self._client.get(
+            f"/projects/{project_id(repo)}/issues/{number}", allow=OPTIONAL
+        )
+        if not isinstance(data, dict):
+            return None
+        notes = await self._client.paginate(
+            f"/projects/{project_id(repo)}/issues/{number}/notes", limit=200
+        )
+        comments = [
+            IssueComment(
+                id=int(n["id"]),
+                author=self._person(n.get("author")),
+                body=str(n.get("body") or ""),
+                created_at=_time(n.get("created_at")),
+                updated_at=_time(n.get("updated_at")),
+            )
+            for n in notes
+            if isinstance(n, dict) and not n.get("system")
+        ]
+        return IssueSnapshot(
+            repo=check_repo(repo),
+            number=int(data["iid"]),
+            title=str(data.get("title") or ""),
+            body=str(data.get("description") or ""),
+            author=self._person(data.get("author")),
+            state="OPEN" if data.get("state") == "opened" else "CLOSED",
+            labels=[str(x) for x in data.get("labels") or []],
+            assignees=[
+                self._person(a)
+                for a in data.get("assignees") or []
+                if isinstance(a, dict)
+            ],
+            created_at=_time(data.get("created_at")),
+            updated_at=_time(data.get("updated_at")),
+            url=str(data.get("web_url") or ""),
+            comments_count=int(data.get("user_notes_count") or len(comments)),
+            comments=comments,
+        )
 
     async def list_merged_prs(
         self, repo: str, limit: int = 50

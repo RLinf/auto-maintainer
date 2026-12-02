@@ -72,6 +72,37 @@ evaluations = Table(
     Column("data", Text, nullable=False),
 )
 
+issue_snapshots = Table(
+    "issue_snapshots",
+    metadata,
+    Column("repo", String, primary_key=True),
+    Column("number", Integer, primary_key=True),
+    Column("state", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+    Column("data", Text, nullable=False),
+)
+
+issue_evaluations = Table(
+    "issue_evaluations",
+    metadata,
+    Column("repo", String, primary_key=True),
+    Column("number", Integer, primary_key=True),
+    Column("category", String, nullable=False),
+    Column("tier", String, nullable=False),
+    Column("total", String, nullable=False),
+    Column("data", Text, nullable=False),
+)
+
+issue_diagnoses = Table(
+    "issue_diagnoses",
+    metadata,
+    Column("repo", String, primary_key=True),
+    Column("number", Integer, primary_key=True),
+    Column("verdict", String, nullable=False),
+    Column("diagnosed_at", String, nullable=False),
+    Column("data", Text, nullable=False),
+)
+
 jobs = Table(
     "jobs",
     metadata,

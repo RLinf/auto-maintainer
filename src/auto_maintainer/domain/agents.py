@@ -94,6 +94,10 @@ class TaskKind(StrEnum):
     FORM = "form"
     """A finished review's or follow-up's report put into the fields the service
     posts, by the agent that wrote it, continuing its session."""
+    ISSUE_EVALUATE = "issue_evaluate"
+    """Classify and score an issue's priority."""
+    ISSUE_DIAGNOSE = "issue_diagnose"
+    """Verify an issue against the codebase and draft a reply."""
 
 
 class Capabilities(BaseModel):

@@ -166,7 +166,14 @@ class FakeForge:
         return self.prs.get((repo, number))
 
     async def list_open_issues(self, repo: str) -> list[IssueSnapshot]:
-        return [i for (r, _), i in sorted(self.issues.items()) if r == repo]
+        return [
+            i
+            for (r, _), i in sorted(self.issues.items())
+            if r == repo and i.state.upper() == "OPEN"
+        ]
+
+    async def get_issue(self, repo: str, number: int) -> IssueSnapshot | None:
+        return self.issues.get((repo, number))
 
     async def list_merged_prs(
         self, repo: str, limit: int = 50

@@ -447,6 +447,10 @@ export function prPath(repo: string, number: number | null | undefined): string 
   return `/pr/${repo}/${number ?? ""}`;
 }
 
+export function issuePath(repo: string, number: number | null | undefined): string {
+  return `/issues/${repo}/${number ?? ""}`;
+}
+
 /** A reason prompt inline: the first click reveals the field, the second confirms. */
 export function RejectButton({
   onReject,

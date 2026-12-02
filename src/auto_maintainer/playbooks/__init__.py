@@ -31,6 +31,8 @@ from .followup import Followup
 from .governance import GovernancePlaybook
 from .housekeeping import Journal, LabTest, Stale
 from .hygiene import Hygiene
+from .issue_diagnose import IssueDiagnosePlaybook
+from .issue_evaluate import IssueEvaluatePlaybook
 from .learn import LearnFromRejection
 from .merge import MergePlaybook
 from .merge_base import MergeBasePlaybook
@@ -86,6 +88,8 @@ def all_playbooks() -> list[Playbook]:
         QualityScan(),
         LearnPersonNotes(),
         PersonNotesScan(),
+        IssueEvaluatePlaybook(),
+        IssueDiagnosePlaybook(),
     ]
 
 

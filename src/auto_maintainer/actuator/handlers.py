@@ -665,8 +665,24 @@ async def _issue_comment(
 ) -> dict[str, Any]:
     assert profile is not None and action.number is not None
     p = IssueCommentPayload.model_validate(action.payload)
+    also: set[str] = set()
+    issue = await x.reader.get_issue(action.repo, action.number)
+    if issue is not None:
+        if issue.author:
+            also.add(issue.author.lower())
+        also |= mentioned(
+            "\n".join(
+                [issue.title, issue.body, *(c.body for c in issue.comments if c.body)]
+            )
+        )
     body = await x.public(
-        action, profile, p.body, marker_kind="issue", pr=None, approver=approver
+        action,
+        profile,
+        p.body,
+        marker_kind="issue",
+        pr=None,
+        approver=approver,
+        also_mention=also,
     )
     ref = await x.writer.create_comment(action.repo, action.number, body)
     return {"comment_id": ref.id}

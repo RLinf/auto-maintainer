@@ -27,6 +27,7 @@ export const NAV: { to: string; label: string; icon: IconName; keys?: string; hi
   { to: "/", label: "Home", icon: "home", keys: "g h", hint: "Decisions waiting for you and the state of the service" },
   { to: "/merge", label: "Merge scheduling", icon: "merge", keys: "g e", hint: "Ready PRs, their merge order, CI runs, and failures" },
   { to: "/prs", label: "Pull requests", icon: "pr", keys: "g p", hint: "The review queue, ranked by priority" },
+  { to: "/issues", label: "Issues", icon: "issue", keys: "g u", hint: "Open issues, ranked by priority, with verification and reply drafts" },
   { to: "/ci", label: "CI health", icon: "activity", hint: "Diagnosed failures, flaky jobs, reruns" },
   { to: "/repos", label: "Repositories", icon: "repo", keys: "g r", hint: "Profiles, settings, and onboarding" },
   { to: "/inbox", label: "Approvals", icon: "inbox", keys: "g i", hint: "Actions waiting for approval" },

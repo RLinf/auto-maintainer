@@ -47,6 +47,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from ..domain.actions import ActionKind, Proposal, ProposalState
 from ..domain.agents import AgentQuestion, QuestionState
 from ..domain.clock import as_utc
+from ..domain.issues import IssueDiagnosis, IssueEvaluation
 from ..domain.memory import MemoryChange, MemoryChangeState, Signal
 from ..domain.merge_gate import MergeArm
 from ..domain.ports import UserRecord
@@ -66,7 +67,7 @@ from ..domain.records import (
     ReviewRecord,
 )
 from ..domain.scoring import Evaluation
-from ..domain.snapshot import PrSnapshot, PrState
+from ..domain.snapshot import IssueSnapshot, PrSnapshot, PrState
 from . import models as m
 
 M = TypeVar("M", bound=BaseModel)
@@ -332,6 +333,118 @@ class SqliteStore:
         return _many(
             Evaluation,
             await self._fetch(stmt.order_by(cast(m.evaluations.c.total, Float).desc())),
+        )
+
+    # -- issues ------------------------------------------------------------------
+
+    async def get_issue_snapshot(self, repo: str, number: int) -> IssueSnapshot | None:
+        stmt = select(m.issue_snapshots.c.data).where(
+            m.issue_snapshots.c.repo == repo, m.issue_snapshots.c.number == number
+        )
+        return _load(IssueSnapshot, await self._one(stmt))
+
+    async def save_issue_snapshot(self, issue: IssueSnapshot) -> None:
+        await self._upsert(
+            m.issue_snapshots,
+            {"repo": issue.repo, "number": issue.number},
+            {
+                "state": issue.state.upper(),
+                "updated_at": ts(issue.updated_at or issue.created_at)
+                if (issue.updated_at or issue.created_at)
+                else "",
+                "data": _dump(issue),
+            },
+        )
+
+    async def list_issue_snapshots(
+        self, repo: str | None = None, open_only: bool = True
+    ) -> list[IssueSnapshot]:
+        stmt = select(m.issue_snapshots.c.data)
+        if repo:
+            stmt = stmt.where(m.issue_snapshots.c.repo == repo)
+        if open_only:
+            stmt = stmt.where(m.issue_snapshots.c.state == "OPEN")
+        return _many(
+            IssueSnapshot,
+            await self._fetch(
+                stmt.order_by(
+                    m.issue_snapshots.c.repo, m.issue_snapshots.c.number.desc()
+                )
+            ),
+        )
+
+    async def mark_issues_closed(self, repo: str, open_numbers: set[int]) -> int:
+        existing = await self.list_issue_snapshots(repo, open_only=True)
+        closed = 0
+        for item in existing:
+            if item.number not in open_numbers:
+                await self.save_issue_snapshot(
+                    item.model_copy(update={"state": "CLOSED"})
+                )
+                closed += 1
+        return closed
+
+    async def get_issue_evaluation(
+        self, repo: str, number: int
+    ) -> IssueEvaluation | None:
+        stmt = select(m.issue_evaluations.c.data).where(
+            m.issue_evaluations.c.repo == repo, m.issue_evaluations.c.number == number
+        )
+        return _load(IssueEvaluation, await self._one(stmt))
+
+    async def save_issue_evaluation(self, evaluation: IssueEvaluation) -> None:
+        await self._upsert(
+            m.issue_evaluations,
+            {"repo": evaluation.repo, "number": evaluation.number},
+            {
+                "category": evaluation.effective_category,
+                "tier": evaluation.tier,
+                "total": f"{evaluation.total:06.1f}",
+                "data": _dump(evaluation),
+            },
+        )
+
+    async def list_issue_evaluations(
+        self, repo: str | None = None
+    ) -> list[IssueEvaluation]:
+        stmt = select(m.issue_evaluations.c.data)
+        if repo:
+            stmt = stmt.where(m.issue_evaluations.c.repo == repo)
+        return _many(
+            IssueEvaluation,
+            await self._fetch(
+                stmt.order_by(cast(m.issue_evaluations.c.total, Float).desc())
+            ),
+        )
+
+    async def get_issue_diagnosis(
+        self, repo: str, number: int
+    ) -> IssueDiagnosis | None:
+        stmt = select(m.issue_diagnoses.c.data).where(
+            m.issue_diagnoses.c.repo == repo, m.issue_diagnoses.c.number == number
+        )
+        return _load(IssueDiagnosis, await self._one(stmt))
+
+    async def save_issue_diagnosis(self, diagnosis: IssueDiagnosis) -> None:
+        await self._upsert(
+            m.issue_diagnoses,
+            {"repo": diagnosis.repo, "number": diagnosis.number},
+            {
+                "verdict": diagnosis.verdict,
+                "diagnosed_at": ts(diagnosis.diagnosed_at),
+                "data": _dump(diagnosis),
+            },
+        )
+
+    async def list_issue_diagnoses(
+        self, repo: str | None = None
+    ) -> list[IssueDiagnosis]:
+        stmt = select(m.issue_diagnoses.c.data)
+        if repo:
+            stmt = stmt.where(m.issue_diagnoses.c.repo == repo)
+        return _many(
+            IssueDiagnosis,
+            await self._fetch(stmt.order_by(m.issue_diagnoses.c.diagnosed_at.desc())),
         )
 
     # -- jobs --------------------------------------------------------------------

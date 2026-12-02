@@ -46,6 +46,8 @@ AS_PERSON = frozenset(
         ActionKind.PR_EDIT,
         ActionKind.CI_APPROVE_RUN,
         ActionKind.THREAD_RESOLVE,
+        ActionKind.ISSUE_COMMENT,
+        ActionKind.ISSUE_LABEL,
         ActionKind.CODE_PR,
     }
 )

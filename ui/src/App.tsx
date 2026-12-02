@@ -25,6 +25,8 @@ import GuidePage from "./pages/Guide";
 import CiPage from "./pages/Ci";
 import HomePage from "./pages/Home";
 import InboxPage from "./pages/Inbox";
+import IssuePage from "./pages/Issue";
+import IssuesPage from "./pages/Issues";
 import MemoryPage from "./pages/Memory";
 import MergePage from "./pages/Merge";
 import PrPage from "./pages/Pr";
@@ -373,6 +375,8 @@ function Shell({ me }: { me: Me }) {
           <Route path="/merge" element={<MergePage />} />
           <Route path="/prs" element={<QueuePage me={me} />} />
           <Route path="/pr/*" element={<PrPage me={me} />} />
+          <Route path="/issues" element={<IssuesPage me={me} />} />
+          <Route path="/issues/*" element={<IssuePage me={me} />} />
           <Route path="/inbox" element={<InboxPage me={me} />} />
           <Route path="/questions" element={<QuestionsPage />} />
           <Route path="/memory" element={<MemoryPage />} />
