@@ -75,9 +75,10 @@ class Wait(BaseModel):
 
 def may_succeed_later(result: AgentResult) -> bool:
     """Whether a failed agent run may succeed if the job runs again later: a timeout,
-    a quota, a crash, or every agent paused for now. The engine retries those with
-    backoff; other failures end the job (``PlaybookResult.failed``)."""
-    return result.error_kind in ("timeout", "quota", "crash") or (
+    a quota, a transient session/API error, a crash, or every agent paused for now.
+    The engine retries those with backoff; other failures end the job
+    (``PlaybookResult.failed``)."""
+    return result.error_kind in ("timeout", "quota", "transient", "crash") or (
         result.error or ""
     ).startswith("no runtime available")
 

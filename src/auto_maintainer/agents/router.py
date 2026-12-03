@@ -126,7 +126,13 @@ def reads_service_code(task: AgentTask) -> bool:
 
 _BREAKING_KINDS = frozenset({"auth", "quota", "crash"})
 """Failures that say the runtime itself is unusable: its breaker opens for every task.
-A timeout says the task took too long, so it pauses only that kind of task there."""
+A timeout says the task took too long, so it pauses only that kind of task there; a
+``transient`` error (per-session executor glitch or upstream 404/500/503) retries or
+falls back without opening a breaker."""
+
+SOLE_CRASH_COOLDOWN = timedelta(seconds=60)
+"""Short cool-down when a ``crash`` hits the sole usable runtime in a route, so one
+bad process never locks out the entire service for half an hour."""
 
 
 @dataclass
@@ -386,6 +392,15 @@ class AgentRouter:
                 if result.ok:
                     return result
             last = result
+            if result.error_kind == "crash" and not await self._has_other_usable(
+                name, names, whole, on_service
+            ):
+                bkey = await self._breaker_key(runtime, attempt)
+                breaker = self.breakers.get(bkey)
+                if breaker is not None and breaker.reason == "crash":
+                    breaker.open_until = self.clock.now() + min(
+                        self.cooldown, SOLE_CRASH_COOLDOWN
+                    )
             if result.error_kind == "timeout":
                 if await self._has_other_usable(name, names, whole, on_service):
                     self._open_timeout_breaker(
@@ -933,6 +948,7 @@ class AgentRouter:
 
     def _succeeded(self, name: str, kind: str = "") -> None:
         self.output_breakers.setdefault((name, kind), BreakerState()).invalid_streak = 0
+        self.breakers.pop(name, None)
 
     def _failed(
         self, name: str, result: AgentResult, streak: int = 1, kind: str = ""

@@ -328,7 +328,16 @@ class AgentResult(BaseModel):
     """The person whose own agent account ran it; ``None`` for the service's."""
     error: str | None = None
     error_kind: (
-        Literal["auth", "quota", "crash", "timeout", "invalid_output", "limit", "other"]
+        Literal[
+            "auth",
+            "quota",
+            "crash",
+            "transient",
+            "timeout",
+            "invalid_output",
+            "limit",
+            "other",
+        ]
         | None
     ) = None
     """``limit``: the person who asked reached a token limit of theirs on the

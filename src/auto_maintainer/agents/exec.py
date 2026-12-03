@@ -137,7 +137,10 @@ _QUOTA_RE = re.compile(
     re.IGNORECASE,
 )
 _CRASH_RE = re.compile(
-    r"Traceback \(most recent call last\)|panic:|Segmentation fault|FATAL ERROR|Unhandled|core dumped|"
+    r"Traceback \(most recent call last\)|panic:|Segmentation fault|FATAL ERROR|Unhandled|core dumped",
+    re.IGNORECASE,
+)
+_TRANSIENT_RE = re.compile(
     r"agent executor error|CORTEX_STEP_STATUS_|NOT_FOUND \(code 404\)|INTERNAL \(code 500\)|"
     r"UNAVAILABLE \(code 503\)|DEADLINE_EXCEEDED",
     re.IGNORECASE,
@@ -145,7 +148,7 @@ _CRASH_RE = re.compile(
 
 
 def classify_failure(exit_code: int | None, stderr: str, error_text: str = "") -> str:
-    """Classify a failed run as ``auth``, ``quota``, ``crash``, or ``other``.
+    """Classify a failed run as ``auth``, ``quota``, ``transient``, ``crash``, or ``other``.
 
     Args:
         exit_code: The process exit code; negative for a signal, ``None`` if unknown.
@@ -157,6 +160,8 @@ def classify_failure(exit_code: int | None, stderr: str, error_text: str = "") -
         return "auth"
     if _QUOTA_RE.search(text):
         return "quota"
+    if _TRANSIENT_RE.search(text):
+        return "transient"
     if (exit_code is not None and exit_code < 0) or _CRASH_RE.search(text):
         return "crash"
     return "other"

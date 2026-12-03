@@ -1887,13 +1887,13 @@ def test_acp_sentinel_errors_are_detected_and_classified() -> None:
         "⚠ agent executor error: expected pending tool step at index 321, got status CORTEX_STEP_STATUS_RUNNING"
     )
     assert exec_err is not None
-    assert classify_failure(None, "", exec_err) == "crash"
+    assert classify_failure(None, "", exec_err) == "transient"
 
     not_found = _sentinel_error(
         "⚠ NOT_FOUND (code 404): Requested entity was not found."
     )
     assert not_found is not None
-    assert classify_failure(None, "", not_found) == "crash"
+    assert classify_failure(None, "", not_found) == "transient"
 
     quota = _sentinel_error("⚠ RESOURCE_EXHAUSTED: quota limit reached")
     assert quota is not None

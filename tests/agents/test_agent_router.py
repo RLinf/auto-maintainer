@@ -279,6 +279,35 @@ async def test_breaking_failures_open_immediately(kind: str) -> None:
     assert not second.ok and "circuit open" in (second.error or "")
 
 
+async def test_transient_failure_falls_back_without_opening_breaker() -> None:
+    """A per-session / transient error (e.g. Antigravity executor state glitch)
+    falls back to other runtimes when available, but never opens a global circuit
+    breaker that would block unrelated conversations."""
+    a = ScriptedAgentRuntime("a", [_fail("transient")], default={"ok": True})
+    b = ScriptedAgentRuntime("b", default={"ok": True})
+    router, _ = _router(a, b)
+    first = await router.run(_task(), Route(primary="a", fallback=["b"]), Verdict)
+    assert first.ok and first.runtime == "b"
+    assert "a" not in router.breakers
+    # A subsequent unrelated task on `a` runs immediately instead of seeing circuit open.
+    second = await router.run(_task(), Route(primary="a"), Verdict)
+    assert second.ok and second.runtime == "a"
+
+
+async def test_sole_runtime_crash_uses_short_cooldown() -> None:
+    """When the sole usable runtime crashes, cap its circuit breaker to a short
+    cool-down (60s) instead of locking out the whole service for 30 minutes."""
+    clock = FixedClock()
+    a = ScriptedAgentRuntime("a", [_fail("crash")], default={"ok": True})
+    router, _ = _router(a, clock=clock, cooldown_seconds=1800)
+    await router.run(_task(), Route(primary="a"), Verdict)
+    immediate = await router.run(_task(), Route(primary="a"), Verdict)
+    assert not immediate.ok and "circuit open (crash)" in (immediate.error or "")
+    clock.advance(seconds=61)
+    recovered = await router.run(_task(), Route(primary="a"), Verdict)
+    assert recovered.ok and recovered.runtime == "a"
+
+
 async def test_a_timeout_pauses_only_its_kind_of_task() -> None:
     a = ScriptedAgentRuntime("a", [_fail("timeout")], default={"ok": True})
     b = ScriptedAgentRuntime("b", default={"ok": True})
