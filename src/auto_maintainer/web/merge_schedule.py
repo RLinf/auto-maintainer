@@ -58,6 +58,8 @@ from ..domain.merge_schedule import (
 )
 from ..domain.permissions import Permission
 from ..domain.profile import (
+    CiApproveCondition,
+    CiPriority,
     FlakeSignature,
     ReadyCondition,
     RepoProfile,
@@ -65,8 +67,13 @@ from ..domain.profile import (
     ScheduleFix,
 )
 from ..domain.records import CiObservation, JobStatus
-from ..domain.run_ci import ci_view, latest_checks, unfinished_runs
-from ..domain.snapshot import CheckStatus, Mergeable, PrSnapshot, PrState, RepoInfo
+from ..domain.run_ci import (
+    ci_view,
+    latest_checks,
+    unfinished_run_states,
+    unfinished_runs,
+)
+from ..domain.snapshot import Mergeable, PrSnapshot, PrState, RepoInfo
 from ..playbooks.auto_schedule import AUTO_COMMAND
 from ..playbooks.ci_rules import COMMAND as CI_RULES
 from ..playbooks.ci_rules import (
@@ -152,6 +159,13 @@ class MergingBody(BaseModel):
     resolve_all: bool | None = None
 
 
+class CiAutoApproveBody(BaseModel):
+    enabled: bool = False
+    when: list[CiApproveCondition] = Field(default_factory=list, max_length=10)
+    scheduled_only: bool = False
+    allow_workflow_changes: bool = False
+
+
 class CiStartBody(BaseModel):
     how: str = Field(default="", max_length=8_000)
     gate_label: str | None = Field(default=None, max_length=200)
@@ -164,6 +178,10 @@ class CiStartBody(BaseModel):
     """What a PR must meet to be scheduled; ``None`` leaves it as it is."""
     merge_notes: str | None = Field(default=None, max_length=8_000)
     approvals: int | None = Field(default=None, ge=0, le=20)
+    auto_approve: CiAutoApproveBody | None = None
+    """Automatic approval of held fork workflows; ``None`` leaves it as it is."""
+    priority: CiPriority | None = None
+    """Failed-CI runner priority and preemption; ``None`` leaves it as it is."""
 
 
 class DescribeBody(BaseModel):
@@ -348,9 +366,10 @@ async def _ci_now(
     for pr in prs:
         if pr.state != PrState.OPEN:
             continue
-        runs = unfinished_runs(pr.checks)
-        if not runs:
+        states_now = unfinished_run_states(pr.checks)
+        if not states_now:
             continue
+        runs = {rid: r.workflow for rid, r in states_now.items()}
         arm = armed.get(pr.number)
         phase = (await _state(service, repo, pr.number)).phase if arm else None
         started = [
@@ -367,10 +386,11 @@ async def _ci_now(
                 "workflows": sorted(set(runs.values())),
                 "runs": len(runs),
                 "jobs": sum(
-                    1
-                    for c in latest_checks(pr.checks)
-                    if c.run_id in runs and c.status != CheckStatus.COMPLETED
+                    len(r.running_jobs) + len(r.queued_jobs)
+                    for r in states_now.values()
                 ),
+                "running_jobs": sum(len(r.running_jobs) for r in states_now.values()),
+                "queued_jobs": sum(len(r.queued_jobs) for r in states_now.values()),
                 "since": min(started).isoformat() if started else None,
                 "scheduled": arm is not None,
                 "holds_turn": phase in ACTIVE,
@@ -904,6 +924,7 @@ def build_router() -> APIRouter:
                     "gate_label": profile.label_for("ci_gate"),
                     "reruns": profile.ci.rerun.max_per_sha,
                 },
+                "ci_priority": profile.ci.priority.model_dump(mode="json"),
                 "draft": {
                     **draft,
                     "draft": draft_of(draft, profile).model_dump(mode="json"),
@@ -1400,6 +1421,15 @@ def build_router() -> APIRouter:
         label = (body.gate_label or "").strip()
         if label and label not in info.labels:
             raise HTTPException(422, f"{repo} has no label {label!r}")
+        if (
+            body.auto_approve is not None
+            and body.auto_approve.enabled
+            and not body.auto_approve.when
+        ):
+            raise HTTPException(
+                422,
+                "auto_approve.when must name at least one condition when enabled",
+            )
 
         def change(layer: dict[str, Any]) -> None:
             start = _section(layer, "ci", "start")
@@ -1419,6 +1449,18 @@ def build_router() -> APIRouter:
                     ),
                 }
             )
+            if body.auto_approve is not None:
+                start["auto_approve"] = {
+                    "enabled": body.auto_approve.enabled,
+                    "by": user.login if body.auto_approve.enabled else None,
+                    "when": list(dict.fromkeys(body.auto_approve.when)),
+                    "scheduled_only": body.auto_approve.scheduled_only,
+                    "allow_workflow_changes": body.auto_approve.allow_workflow_changes,
+                }
+            if body.priority is not None:
+                _section(layer, "ci")["priority"] = body.priority.model_dump(
+                    mode="json"
+                )
             if body.ready is not None:
                 _section(layer, "merge", "schedule")["ready"] = list(
                     dict.fromkeys(body.ready)

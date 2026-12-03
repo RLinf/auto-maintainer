@@ -33,6 +33,7 @@ from ..domain.actions import (
     Action,
     ActionKind,
     ActionStatus,
+    Autonomy,
     Decision,
     DecisionKind,
     Proposal,
@@ -52,6 +53,7 @@ from ..policy.engine import (
     WRITE_CAP_RULE,
     PolicyFacts,
     decide,
+    level_for,
 )
 from ..policy.leak_guard import TIER_BLIND, check_text
 from ..profiles.knowledge import Knowledge
@@ -296,6 +298,36 @@ class ActionPipeline:
             and bool(self.signed_in and await self.signed_in(action.draft_for))
         )
 
+    async def _auto_approved_ci(
+        self, action: Action, profile: RepoProfile | None
+    ) -> bool:
+        """Whether ``ci.start.auto_approve`` approves ``action`` on creation as
+        the maintainer named in ``ci.start.auto_approve.by``.
+
+        Requires ``by`` to match both ``draft_for`` and ``requested_by``, to be
+        signed in, and ``policy[ci.approve_run]`` not to explicitly restrict to
+        ``propose`` (``off`` is already denied by ``decide``).
+        """
+        if (
+            self.standby
+            or profile is None
+            or action.kind != ActionKind.CI_APPROVE_RUN
+            or not action.payload.get("auto")
+            or not action.draft_for
+        ):
+            return False
+        cfg = profile.ci.start.auto_approve
+        if not cfg.enabled or not cfg.by:
+            return False
+        who = action.draft_for
+        req = action.provenance.requested_by or ""
+        if who.lower() != cfg.by.lower() or req.lower() != cfg.by.lower():
+            return False
+        facts = await self._facts(action, None, who)
+        if level_for(ActionKind.CI_APPROVE_RUN, profile, facts) == Autonomy.PROPOSE:
+            return False
+        return bool(self.signed_in and await self.signed_in(who))
+
     async def _profile_for(self, action: Action) -> RepoProfile | None:
         return await self.profiles.active(action.repo)
 
@@ -349,12 +381,18 @@ class ActionPipeline:
             )
         if (
             self.standby
-            and action.kind in SCHEDULED
-            and action.provenance.scheduled_by
+            and (
+                (action.kind in SCHEDULED and action.provenance.scheduled_by)
+                or (
+                    action.kind == ActionKind.CI_APPROVE_RUN
+                    and action.payload.get("auto")
+                )
+            )
             and decision.kind != DecisionKind.DENY
         ):
-            # The host serving the repositories runs their merge schedule; a standby
-            # copy of it records the steps it would take, or both would take them.
+            # The host serving the repositories runs their merge schedule and
+            # automatic CI approval; a standby copy of it records the steps it
+            # would take, or both would take them.
             decision = Decision(
                 kind=DecisionKind.SHADOW,
                 rule="standby records the merge schedule's steps",
@@ -448,6 +486,14 @@ class ActionPipeline:
                         action.draft_for,
                         post_as=action.draft_for if as_them else None,
                     )
+                return await self.store.get_action(action.id) or record
+            if await self._auto_approved_ci(action, profile):
+                assert action.draft_for
+                await self.approve(
+                    proposal.id,
+                    action.draft_for,
+                    post_as=action.draft_for,
+                )
                 return await self.store.get_action(action.id) or record
         elif decision.kind == DecisionKind.EXECUTE:
             self.actuator.enqueue(action.id, action.repo, kind=action.kind)

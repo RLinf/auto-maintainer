@@ -63,6 +63,7 @@ from ..domain.ids import same_commit
 from ..domain.labs import LabProgress
 from ..domain.markers import parse_markers
 from ..domain.memory import MemoryChange, MemoryChangeState
+from ..domain.merge_schedule import ScheduleState, state_key
 from ..domain.ports import ReviewCommentSpec
 from ..domain.profile import RepoProfile
 from ..domain.records import AuditEntry, ChatMessage, ReviewRecord
@@ -407,7 +408,28 @@ async def _cancel_runs(
     p = CancelRunsPayload.model_validate(action.payload)
     for run_id in p.run_ids:
         await x.ci.cancel_run(action.repo, run_id)
-    return {"cancelled": p.run_ids}
+    if (
+        p.run_ids
+        and pr is not None
+        and not action.provenance.scheduled_by
+        and await x.store.get_arm(action.repo, pr.number) is not None
+    ):
+        # Cancelled outside the PR's own merge job (for example by failed-CI
+        # priority preemption): record the runs so its own turn reruns them.
+        raw = await x.store.get_state(state_key(action.repo, pr.number))
+        state = (
+            ScheduleState.model_validate(raw)
+            if isinstance(raw, dict)
+            else ScheduleState()
+        )
+        state.cancelled = sorted({*state.cancelled, *p.run_ids})
+        await x.store.set_state(
+            state_key(action.repo, pr.number), state.model_dump(mode="json")
+        )
+    ref: dict[str, Any] = {"cancelled": p.run_ids}
+    if p.reason:
+        ref["reason"] = p.reason
+    return ref
 
 
 async def _request_reviewers(
@@ -453,7 +475,7 @@ async def _approve_runs(
     p = ApproveRunsPayload.model_validate(action.payload)
     for run_id in p.run_ids:
         await x.writer.approve_workflow_run(action.repo, run_id)
-    if p.run_ids and pr is not None and approver:
+    if p.run_ids and not p.auto and pr is not None and approver:
         arm = await x.store.get_arm(action.repo, pr.number)
         if (
             arm is not None
@@ -463,7 +485,12 @@ async def _approve_runs(
             and arm.armed_by.lower() == approver.lower()
         ):
             await x.store.save_arm(arm.model_copy(update={"unseen": False}))
-    return {"approved": p.run_ids}
+    ref: dict[str, Any] = {"approved": p.run_ids}
+    if p.auto:
+        ref["auto"] = True
+        if p.reason:
+            ref["reason"] = p.reason
+    return ref
 
 
 async def _approve_pr(
