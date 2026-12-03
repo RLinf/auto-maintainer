@@ -678,3 +678,364 @@ async def test_tracking_issue_api_apply_only_as_person_and_comment_reply(
         ]
         assert any("Welcome @cyan!" in b for b in pending_bodies)
         assert any("@dormant" in b and "20 days" in b for b in pending_bodies)
+
+
+async def test_issue_comment_updates_snapshot_and_clears_needs_reply(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Approving an issue.comment proposal immediately updates the stored
+    IssueSnapshot so replied comments stop showing as 'Needs reply' without
+    waiting for a manual refresh, even if the forge read lags briefly."""
+    issue = _tracking_issue()
+    h.forge.issues[(REPO, 200)] = issue
+    await h.service.a.user_tokens.set("maria", UserToken(token="m"))  # type: ignore[union-attr]
+
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        await maria.post(f"/api/issues/sync?repo={REPO}")
+        before = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        by_cid = {c["id"]: c for c in before["tracking"]["comments"]}
+        assert by_cid[3]["handled"] is False
+        assert before["tracking"]["summary"]["pending_comments"] == 4
+
+        # 1. Post a reply to @sharon as maria -> immediately marked handled.
+        draft = (
+            await maria.post(
+                f"/api/issues/{REPO}/200/draft",
+                json={"body": "Thanks @sharon! Reviewing acme/widget-hub#10 shortly."},
+            )
+        ).json()
+        ok = await maria.post(
+            f"/api/proposals/{draft['proposal_id']}/approve", json={"as_me": True}
+        )
+        assert ok.status_code == 200, ok.text
+        await h.settle()
+
+        stored = await h.store.get_issue_snapshot(REPO, 200)
+        assert stored is not None
+        assert any("@sharon" in c.body and c.author == "maria" for c in stored.comments)
+
+        after = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        by_cid_after = {c["id"]: c for c in after["tracking"]["comments"]}
+        assert by_cid_after[3]["handled"] is True
+        assert by_cid_after[3]["handled_by"] == "maria"
+        assert after["tracking"]["summary"]["pending_comments"] == 3
+
+        listing = (await maria.get(f"/api/issues?repo={REPO}")).json()
+        row200 = next(r for r in listing if r["number"] == 200)
+        assert row200["tracking"]["pending_comments"] == 3
+
+        # 2. Post a reply to @bob as the service account, simulating forge read lag.
+        stale_snapshot = h.forge.issues[(REPO, 200)]
+        orig_get_issue = h.forge.get_issue
+
+        async def lagging_get_issue(repo: str, number: int):
+            if repo == REPO and number == 200:
+                return stale_snapshot
+            return await orig_get_issue(repo, number)
+
+        h.forge.get_issue = lagging_get_issue  # type: ignore[method-assign]
+        try:
+            draft2 = (
+                await maria.post(
+                    f"/api/issues/{REPO}/200/draft",
+                    json={"body": "Hi @bob, CISPO is already claimed by @sharon."},
+                )
+            ).json()
+            ok2 = await maria.post(
+                f"/api/proposals/{draft2['proposal_id']}/approve", json={}
+            )
+            assert ok2.status_code == 200, ok2.text
+            await h.settle()
+
+            stored2 = await h.store.get_issue_snapshot(REPO, 200)
+            assert stored2 is not None
+            assert any("Hi @bob" in c.body for c in stored2.comments)
+
+            after2 = (await maria.get(f"/api/issues/{REPO}/200")).json()
+            by_cid2 = {c["id"]: c for c in after2["tracking"]["comments"]}
+            assert by_cid2[5]["handled"] is True
+            assert after2["tracking"]["summary"]["pending_comments"] == 2
+        finally:
+            h.forge.get_issue = orig_get_issue  # type: ignore[method-assign]
+
+
+async def test_issue_detail_and_poller_refresh_external_replies_and_body_edits(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Open issue detail views and background polling pick up new comments and body
+    edits made directly on the forge, and recognize maintainers from governance.yaml."""
+    issue = _tracking_issue()
+    h.forge.issues[(REPO, 200)] = issue
+    # Register a second maintainer (different from issue.author "maria") in governance.
+    h.memory.files[f"repos/{REPO}/governance.yaml"] = (
+        "schema: 1\n"
+        "established: true\n"
+        "roles:\n"
+        "  - id: maintainer\n"
+        "    name: Maintainer\n"
+        "    level: 2\n"
+        "    maintains: true\n"
+        "members:\n"
+        "  - login: maria\n"
+        "    role: maintainer\n"
+        "  - login: alex\n"
+        "    role: maintainer\n"
+    )
+
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        # Prime the local snapshot cache (comments & linked_prs already present).
+        first = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        by_cid = {c["id"]: c for c in first["tracking"]["comments"]}
+        assert by_cid[4]["handled"] is False
+        assert by_cid[6]["handled"] is False
+
+        # External reply by maintainer @alex + external body edit on the forge.
+        now = datetime(2026, 12, 20, 14, tzinfo=UTC)
+        ext_reply = IssueComment(
+            id=99,
+            author="alex",
+            body="Welcome @cyan! Feel free to take VLABench.",
+            created_at=now,
+            updated_at=now,
+        )
+        updated_body = issue.body.replace(
+            "- [ ] `[Medium]` **VLABench** — Long-horizon benchmark",
+            "- [ ] `[Medium]` **VLABench** — Long-horizon benchmark【🚀contributing, thanks @cyan 】",
+        )
+        h.forge.issues[(REPO, 200)] = issue.model_copy(
+            update={
+                "body": updated_body,
+                "comments": [*issue.comments, ext_reply],
+                "comments_count": len(issue.comments) + 1,
+                "updated_at": now,
+            }
+        )
+
+        # Reloading issue_detail (without /refresh) picks up the external reply & body edit.
+        second = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        assert "thanks @cyan" in second["issue"]["body"]
+        by_cid2 = {c["id"]: c for c in second["tracking"]["comments"]}
+        assert by_cid2[4]["handled"] is True
+        assert by_cid2[4]["handled_by"] == "alex"
+        assert second["tracking"]["summary"]["pending_comments"] == 3
+
+        # Simulate GitHub's list_open_issues omitting comments while a new reply arrives,
+        # and verify background polling fetches full issue details and updates the store.
+        later = datetime(2026, 12, 20, 15, tzinfo=UTC)
+        ext_reply2 = IssueComment(
+            id=100,
+            author="alex",
+            body="Sounds great @quincy, let's add NewAlgo!",
+            created_at=later,
+            updated_at=later,
+        )
+        cur = h.forge.issues[(REPO, 200)]
+        h.forge.issues[(REPO, 200)] = cur.model_copy(
+            update={
+                "comments": [*cur.comments, ext_reply2],
+                "comments_count": len(cur.comments) + 1,
+                "updated_at": later,
+            }
+        )
+        orig_list = h.forge.list_open_issues
+
+        async def list_without_comments(repo: str):
+            items = await orig_list(repo)
+            return [
+                i.model_copy(update={"comments": [], "linked_prs": []}) for i in items
+            ]
+
+        h.forge.list_open_issues = list_without_comments  # type: ignore[method-assign]
+        try:
+            await h.service.poller.poll_repo(REPO)
+        finally:
+            h.forge.list_open_issues = orig_list  # type: ignore[method-assign]
+
+        listing = (await maria.get(f"/api/issues?repo={REPO}")).json()
+        row200 = next(r for r in listing if r["number"] == 200)
+        assert row200["tracking"]["pending_comments"] == 2
+
+
+async def test_comment_reply_proposes_paired_task_list_edit(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Drafting a reply to a contributor comment on a tracking issue also proposes
+    the corresponding top task-list issue.edit (linking contributor & PR/issue refs,
+    splitting/adding a sub-task line, or appending a claim without clobbering another
+    contributor's badge)."""
+    issue = _tracking_issue()
+    h.forge.issues[(REPO, 200)] = issue
+    await h.service.a.user_tokens.set("maria", UserToken(token="m"))  # type: ignore[union-attr]
+
+    board = parse_tracking_issue(issue, maintainers={"maria"})
+    by_title = {t.title: t for t in board.tasks}
+    vla_line = by_title["VLABench"].line_index
+    loco_line = by_title["LocoBench"].line_index
+    cispo_line = by_title["CISPO"].line_index
+
+    seen_prompts: list[str] = []
+
+    # 1. Link contributor + multiple PR/issue refs on an existing task line.
+    def reply_vlabench(task):
+        seen_prompts.append(task.prompt)
+        return {
+            "summary": "Confirmed VLABench claim and linked #301, #302, #303.",
+            "evidence": ["`envs/base.py:EnvWorker`"],
+            "draft_reply": "Welcome @cyan! Linking #301, #302, #303 in the tracker.",
+            "task_updates": [
+                {
+                    "op": "set_status",
+                    "line_index": vla_line,
+                    "assignee": "@cyan",
+                    "prs": [
+                        "#301",
+                        "302",
+                        f"https://github.com/{REPO}/issues/303",
+                        "#200",  # self-reference must be stripped
+                    ],
+                    "done": False,
+                }
+            ],
+        }
+
+    h.runner.on("issue_diagnose", reply_vlabench)
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        res = await maria.post(
+            f"/api/issues/{REPO}/200/comments/4/draft-reply", json={}
+        )
+        assert res.status_code == 200
+        await h.settle()
+
+        assert seen_prompts and f"line_index={vla_line}" in seen_prompts[0]
+        assert "Tracking issue sections:" in seen_prompts[0]
+
+        detail = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        comment_props = [
+            p
+            for p in detail["proposals"]
+            if p["action"]["action"]["kind"] == ActionKind.ISSUE_COMMENT
+        ]
+        edit_props = [
+            p
+            for p in detail["proposals"]
+            if p["action"]["action"]["kind"] == ActionKind.ISSUE_EDIT
+        ]
+        assert len(comment_props) == 1
+        assert len(edit_props) == 1
+        edit_payload = edit_props[0]["action"]["action"]["payload"]
+        assert edit_payload["base_body"] == issue.body
+        assert (
+            "**VLABench** — Long-horizon benchmark"
+            "【🚀contributing in #301, #302, #303, thanks @cyan 】"
+            in edit_payload["body"]
+        )
+        assert "#200" not in edit_payload["body"]
+
+        # Approving the paired issue.edit as maria updates the forge & local snapshot.
+        ok = await maria.post(
+            f"/api/proposals/{edit_props[0]['id']}/approve", json={"as_me": True}
+        )
+        assert ok.status_code == 200, ok.text
+        await h.settle()
+        assert len(h.forge.writes_of("update_issue")) == 1
+
+        # 2. Split out a dedicated sub-task line right after an existing line +
+        #    append a partial-scope claim without clobbering another contributor.
+        def reply_split_and_append(task):
+            return {
+                "summary": "Split LocoBench EDU and appended @bob's scope on CISPO.",
+                "evidence": [],
+                "draft_reply": "Thanks @quincy! Added a dedicated LocoBench EDU line.",
+                "task_updates": [
+                    {
+                        "op": "add_task",
+                        "line_index": loco_line,
+                        "title": "LocoBench EDU",
+                        "description": "Quadruped EDU variant",
+                        "tags": ["Medium"],
+                        "assignee": "quincy",
+                        "prs": ["#401 #402 #403"],
+                    },
+                    {
+                        "op": "set_status",
+                        "line_index": cispo_line,
+                        "assignee": "bob",
+                        "scope": "Async variant",
+                        "prs": ["#404"],
+                        # Omit append_claim: sanitizer must still preserve @sharon!
+                    },
+                    {
+                        "op": "set_status",
+                        "line_index": 9999,  # invalid index -> ignored
+                        "assignee": "stranger",
+                    },
+                ],
+            }
+
+        h.runner.on("issue_diagnose", reply_split_and_append)
+        res2 = await maria.post(
+            f"/api/issues/{REPO}/200/comments/6/draft-reply", json={}
+        )
+        assert res2.status_code == 200
+        await h.settle()
+
+        detail2 = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        edit_props2 = [
+            p
+            for p in detail2["proposals"]
+            if p["action"]["action"]["kind"] == ActionKind.ISSUE_EDIT
+        ]
+        assert len(edit_props2) == 1
+        body2 = edit_props2[0]["action"]["action"]["payload"]["body"]
+        lines2 = body2.splitlines()
+        loco_idx = next(i for i, ln in enumerate(lines2) if "**LocoBench**" in ln)
+        assert lines2[loco_idx + 1] == (
+            "- [ ] `[Medium]` **LocoBench EDU** — Quadruped EDU variant"
+            "【🚀contributing in #401, #402, #403, thanks @quincy 】"
+        )
+        cispo_ln = next(ln for ln in lines2 if "**CISPO**" in ln)
+        assert "thanks @sharon" in cispo_ln
+        assert "🚀 Async variant contributing in #404, thanks @bob" in cispo_ln
+
+
+def test_apply_task_updates_append_replaces_same_assignee_and_splits_at_line() -> None:
+    """Updating a contributor's badge on a multi-claim line replaces their badge
+    without duplicating it or touching other contributors; add_task with line_index
+    inserts right below that line matching its bullet and indent."""
+    body = (
+        "### Robots\n"
+        "  * [ ] **Quadruped** — Real-world"
+        "【🚀 G1 contributing in #10, thanks @alice 】"
+        "【🚀 Go2 contributing in #20, thanks @quincy 】\n"
+        "  * [ ] **Other** — Next item\n"
+    )
+    prev = apply_task_updates(
+        "Tracker",
+        body,
+        [
+            TaskUpdateOp(
+                op="set_status",
+                line_index=1,
+                assignee="quincy",
+                scope="Go2 EDU",
+                prs=["#20", "#21", "#22"],
+                append_claim=True,
+            ),
+            TaskUpdateOp(
+                op="add_task",
+                line_index=1,
+                title="Go2 Air",
+                assignee="quincy",
+                prs=["#23"],
+            ),
+        ],
+    )
+    lines = prev.new_body.splitlines()
+    assert lines[1].count("@quincy") == 1
+    assert "thanks @alice" in lines[1]
+    assert "🚀 Go2 EDU contributing in #20, #21, #22, thanks @quincy" in lines[1]
+    assert lines[2] == "  * [ ] **Go2 Air**【🚀contributing in #23, thanks @quincy 】"
+    assert lines[3] == "  * [ ] **Other** — Next item"

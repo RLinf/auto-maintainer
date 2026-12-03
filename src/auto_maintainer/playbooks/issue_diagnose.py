@@ -23,6 +23,7 @@ editable ``issue.comment`` proposal for the maintainer.
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -30,12 +31,18 @@ from pydantic import BaseModel, Field
 from ..domain.actions import (
     ActionKind,
     IssueCommentPayload,
+    IssueEditPayload,
     IssueLabelPayload,
     make_action,
 )
 from ..domain.agents import AgentTask, TaskKind
 from ..domain.events import Event, EventKind
-from ..domain.issue_tasks import TrackingBoard, parse_tracking_issue
+from ..domain.issue_tasks import (
+    TaskUpdateOp,
+    TrackingBoard,
+    apply_task_updates,
+    parse_tracking_issue,
+)
 from ..domain.issues import (
     ISSUE_DIMENSIONS,
     IssueCategory,
@@ -47,6 +54,7 @@ from ..domain.issues import (
 )
 from ..domain.profile import RepoProfile
 from ..domain.snapshot import IssueComment, IssueSnapshot
+from ..policy.leak_guard import mentioned
 from .base import Playbook, PlaybookContext, PlaybookResult
 from .issue_evaluate import issue_block, issue_haystack
 from .prompts import schema_hint, untrusted
@@ -70,6 +78,22 @@ class CommentReplyAnswer(BaseModel):
             "helpful, confirming overlap/claim status, and giving concrete codebase "
             "extension points, reference files, and scope feedback). Strictly public."
         )
+    )
+    task_updates: list[TaskUpdateOp] = Field(
+        default_factory=list,
+        description=(
+            "Corresponding updates to the tracking issue's top task list for this "
+            "contributor comment (empty if the comment makes no claim, links no "
+            "PR/issue references, and proposes no new/split task). Use 'set_status' "
+            "with the exact task `line_index` to link the contributor (`assignee`) "
+            "and their PR/issue references (`prs`, e.g. `['#123', '#124']` "
+            "or `['owner/repo#10']`), setting `append_claim=true` and `scope` when "
+            "another contributor already holds a different part of the same line; "
+            "use 'add_task' (with `line_index` of the related task to split/insert "
+            "directly below it, or `section`/`subsection`) to add a newly proposed "
+            "task or split a specific sub-scope into its own task line; use "
+            "'release' only if the contributor is giving up a claim."
+        ),
     )
 
 
@@ -389,7 +413,29 @@ class IssueDiagnosePlaybook(Playbook):
         default_branch: str,
         requested_by: str | None,
     ) -> PlaybookResult:
-        board = parse_tracking_issue(issue, now=ctx.clock.now())
+        maintainers: set[str] = set()
+        if issue.author:
+            maintainers.add(issue.author)
+        maintainers.update(ctx.service.identities)
+        maintainers.update(profile.people.team)
+        maintainers.update(profile.people.review_identities)
+        if ctx.governance is not None:
+            try:
+                loaded = await ctx.governance.load(issue.repo)
+                if not loaded.error and loaded.stored:
+                    active_roles = {
+                        r.id
+                        for r in loaded.governance.roles
+                        if r.maintains or r.level > 0
+                    }
+                    for member in loaded.governance.members:
+                        if member.role in active_roles:
+                            maintainers.add(member.login)
+            except Exception:
+                pass
+        board = parse_tracking_issue(
+            issue, maintainers=maintainers, now=ctx.clock.now()
+        )
         task_id = str(event.payload.get("task_id") or "").strip() or None
         instructions = str(event.payload.get("instructions") or "").strip()
         workdir = await ctx.workspace.prepare(
@@ -443,6 +489,41 @@ class IssueDiagnosePlaybook(Playbook):
             comment.provenance.requested_by = requested_by
             comment_action_id = comment.id
             actions.append(comment)
+
+        edit_action_id: str | None = None
+        sanitized_ops: list[TaskUpdateOp] = []
+        if board.tasks and answer.task_updates:
+            sanitized_ops = _sanitize_task_updates(
+                answer.task_updates, issue, board, target
+            )
+            if sanitized_ops:
+                preview = apply_task_updates(
+                    issue.title,
+                    issue.body,
+                    sanitized_ops,
+                    uses_cjk_badges=board.uses_cjk_badges,
+                )
+                if preview.new_body != issue.body:
+                    edit_action = make_action(
+                        ActionKind.ISSUE_EDIT,
+                        issue.repo,
+                        IssueEditPayload(
+                            title=issue.title,
+                            body=preview.new_body,
+                            base_body=issue.body,
+                        ),
+                        number=issue.number,
+                        discriminator=f"comment-tasks:{target.id}:{event.id}",
+                        rationale=(
+                            f"update task list on #{issue.number} for @{target.author}'s comment: "
+                            f"{answer.summary[:140]}"
+                        ),
+                        draft_for=requested_by,
+                    )
+                    edit_action.provenance.requested_by = requested_by
+                    edit_action_id = edit_action.id
+                    actions.append(edit_action)
+
         return PlaybookResult(
             actions=actions,
             result={
@@ -451,8 +532,156 @@ class IssueDiagnosePlaybook(Playbook):
                 "summary": answer.summary.strip(),
                 "evidence": [e.strip() for e in answer.evidence if e.strip()],
                 "action_id": comment_action_id,
+                "edit_action_id": edit_action_id,
+                "task_updates": len(sanitized_ops),
             },
         )
+
+
+_REF_URL_RE = re.compile(
+    r"https?://[^/\s)]+/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pull|merge_requests|issues)/(\d+)",
+    re.I,
+)
+_REF_FULL_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b"
+)
+_REF_LOCAL_RE = re.compile(r"(?<![A-Za-z0-9_/#-])#(\d+)\b")
+
+
+def _normalize_refs(
+    raw_refs: list[str], issue_repo: str, issue_number: int
+) -> list[str]:
+    """Normalize PR/issue references from agent output into ``#N`` or ``owner/repo#N``."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(repo: str, num: int) -> None:
+        if repo.lower() == issue_repo.lower() and num == issue_number:
+            return
+        ref = f"#{num}" if repo.lower() == issue_repo.lower() else f"{repo}#{num}"
+        key = ref.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(ref)
+
+    for raw in raw_refs:
+        text = raw.strip()
+        if not text:
+            continue
+        matched_any = False
+        for m in _REF_URL_RE.finditer(text):
+            add(m.group(1), int(m.group(2)))
+            matched_any = True
+        scrubbed = _REF_URL_RE.sub(" ", text)
+        for m in _REF_FULL_RE.finditer(scrubbed):
+            add(m.group(1), int(m.group(2)))
+            matched_any = True
+        scrubbed = _REF_FULL_RE.sub(" ", scrubbed)
+        for m in _REF_LOCAL_RE.finditer(scrubbed):
+            add(issue_repo, int(m.group(1)))
+            matched_any = True
+        if not matched_any and text.isdigit():
+            add(issue_repo, int(text))
+    return out
+
+
+def _allowed_assignees(issue: IssueSnapshot, target: IssueComment) -> dict[str, str]:
+    """Participants already on ``issue`` (keyed by lowercase login), so agent-proposed
+    task updates never mention unrelated logins that would fail the leak guard."""
+    allowed: dict[str, str] = {}
+    for login in [
+        target.author,
+        issue.author,
+        *(c.author for c in issue.comments),
+        *(lp.author for lp in issue.linked_prs),
+    ]:
+        if login:
+            allowed.setdefault(login.lower(), login)
+    for m in mentioned(
+        "\n".join(
+            [issue.title, issue.body, *(c.body for c in issue.comments if c.body)]
+        )
+    ):
+        allowed.setdefault(m.lower(), m)
+    return allowed
+
+
+def _sanitize_task_updates(
+    ops: list[TaskUpdateOp],
+    issue: IssueSnapshot,
+    board: TrackingBoard,
+    target: IssueComment,
+) -> list[TaskUpdateOp]:
+    """Validate and normalize agent-proposed ``TaskUpdateOp``s against the parsed
+    tracking board and issue participants before building an ``issue.edit`` draft."""
+    task_by_line = {t.line_index: t for t in board.tasks}
+    allowed = _allowed_assignees(issue, target)
+    section_names = {s.section.lower(): s.section for s in board.sections}
+    sub_names = {
+        (s.section.lower(), sub.lower()): sub
+        for s in board.sections
+        for sub in s.subsections
+    }
+    clean: list[TaskUpdateOp] = []
+    for op in ops[:20]:
+        raw_assignee = op.assignee.lstrip("@").strip()
+        assignee = allowed.get(raw_assignee.lower(), "") if raw_assignee else ""
+        prs = _normalize_refs(op.prs, issue.repo, issue.number)
+        if op.op == "release":
+            if op.line_index is None or op.line_index not in task_by_line:
+                continue
+            clean.append(TaskUpdateOp(op="release", line_index=op.line_index))
+        elif op.op == "set_status":
+            if op.line_index is None or op.line_index not in task_by_line:
+                continue
+            task = task_by_line[op.line_index]
+            other_assignees = {
+                cl.assignee.lower()
+                for cl in task.body_claims
+                if cl.assignee and cl.assignee.lower() != assignee.lower()
+            }
+            append_claim = op.append_claim or (
+                bool(other_assignees) and bool(assignee) and not op.done
+            )
+            clean.append(
+                op.model_copy(
+                    update={
+                        "assignee": assignee,
+                        "prs": prs,
+                        "scope": op.scope.strip(),
+                        "append_claim": append_claim,
+                    }
+                )
+            )
+        elif op.op == "add_task":
+            title = op.title.strip().strip("*").strip()
+            if not title:
+                continue
+            line_index = (
+                op.line_index
+                if (op.line_index is not None and op.line_index in task_by_line)
+                else None
+            )
+            sec = section_names.get(op.section.strip().lower(), op.section.strip())
+            sub = sub_names.get(
+                (sec.lower(), op.subsection.strip().lower()), op.subsection.strip()
+            )
+            clean.append(
+                op.model_copy(
+                    update={
+                        "line_index": line_index,
+                        "title": title,
+                        "description": op.description.strip(),
+                        "section": sec,
+                        "subsection": sub,
+                        "assignee": assignee,
+                        "prs": prs,
+                        "scope": op.scope.strip(),
+                        "tags": [t.strip("[] ") for t in op.tags if t.strip("[] ")],
+                    }
+                )
+            )
+    return clean
 
 
 def _build_comment_reply_prompt(
@@ -468,17 +697,29 @@ def _build_comment_reply_prompt(
     relevant_ids = set(analyzed.matched_task_ids if analyzed else ())
     if task_id:
         relevant_ids.add(task_id)
-    task_lines: list[str] = []
-    for t in board.tasks:
-        if t.id in relevant_ids or not relevant_ids:
-            who = ", ".join(f"@{a}" for a in t.assignees) or "unclaimed"
-            prs = ", ".join(f"{p.repo}#{p.number} ({p.state})" for p in t.linked_prs)
-            line = f"- [{t.status}] {t.title} | assignees: {who}"
-            if prs:
-                line += f" | PRs: {prs}"
-            task_lines.append(line)
-        if not relevant_ids and len(task_lines) >= 20:
-            break
+
+    def _fmt_task(t) -> str:
+        who = ", ".join(f"@{a}" for a in t.assignees) or "unclaimed"
+        prs = ", ".join(f"{p.repo}#{p.number} ({p.state})" for p in t.linked_prs)
+        tags = " ".join(f"`[{tag}]`" for tag in t.tags)
+        loc = f"{t.section} / {t.subsection}" if t.subsection else t.section
+        line = f"- line_index={t.line_index} | section={loc!r} | [{t.status}]"
+        if tags:
+            line += f" {tags}"
+        line += f" {t.title} | assignees: {who}"
+        if prs:
+            line += f" | PRs: {prs}"
+        if t.status_badge:
+            line += f" | badge: {t.status_badge}"
+        return line
+
+    relevant_lines = [_fmt_task(t) for t in board.tasks if t.id in relevant_ids]
+    all_task_lines = [_fmt_task(t) for t in board.tasks]
+    section_lines = [
+        f"- {s.section}"
+        + (f" (subsections: {', '.join(s.subsections)})" if s.subsections else "")
+        for s in board.sections
+    ]
     conflicts_text = ""
     if analyzed and analyzed.conflicts:
         conflicts_text = "DETECTED CLAIM CONFLICTS:\n" + "\n".join(
@@ -491,6 +732,30 @@ def _build_comment_reply_prompt(
         for c in board.comments
         if c.is_maintainer and len(c.body.strip()) > 120
     ][-2:]
+
+    task_update_guidance = (
+        "Also populate `task_updates` to propose the corresponding update to the "
+        "tracking issue's top task list whenever this comment claims a task, "
+        "links PR or sub-issue references (e.g. `#123` or `owner/repo#45`), "
+        "reports completion/progress on a task, or introduces/splits a sub-task "
+        "or new item — so the maintainer does not have to edit the top task list "
+        "by hand after replying. Rules for `task_updates`:\n"
+        "- Use `op='set_status'` with the exact `line_index` from the parsed task "
+        "list below, `assignee` set to the contributor's login (without `@`), and "
+        "`prs` listing all relevant PR/issue references (keep any existing refs for "
+        "that contributor too). If another contributor already holds a different "
+        "part of the same line, set `append_claim=true` and `scope` to the specific "
+        "sub-scope.\n"
+        "- Use `op='add_task'` when the contributor is taking a specific sub-scope "
+        "that should be split into its own task line (set `line_index` to the "
+        "related task's `line_index` to insert directly underneath it, matching its "
+        "indentation and tags) or proposing a new task under a section (set exact "
+        "`section` and `subsection` from the list below), including `assignee` and "
+        "`prs`.\n"
+        "- Leave `task_updates` empty only when the comment needs no change to the "
+        "top task list (for example, a pure question with no claim or PR/issue link, "
+        "or a task whose top-list line already reflects the contributor and all refs)."
+    )
 
     parts = [
         f"You are helping a maintainer of {issue.repo} reply to a specific contributor "
@@ -507,9 +772,23 @@ def _build_comment_reply_prompt(
         "and give exact codebase pointers (file paths, decorators/hooks, closest reference "
         "implementations, gotchas, and scope feedback) for any technical questions or "
         "integration plans they raised. NEVER include internal priority tiers or scores.",
+        *([task_update_guidance] if board.tasks else []),
         *(
-            ["Relevant tracker task status:\n" + "\n".join(task_lines)]
-            if task_lines
+            ["Matched task(s) for this comment:\n" + "\n".join(relevant_lines)]
+            if relevant_lines
+            else []
+        ),
+        *(
+            ["Tracking issue sections:\n" + "\n".join(section_lines)]
+            if section_lines
+            else []
+        ),
+        *(
+            [
+                "Parsed task list (use these exact `line_index`, `section`, and `subsection` values in `task_updates`):\n"
+                + "\n".join(all_task_lines)
+            ]
+            if all_task_lines
             else []
         ),
         *([conflicts_text] if conflicts_text else []),

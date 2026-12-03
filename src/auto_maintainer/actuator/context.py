@@ -107,6 +107,8 @@ class ExecContext:
     bus: EventSink
     clock: Clock
     service_login: str
+    acting_as: str | None = None
+    """Login the actuator is writing as when ``writer`` is a person's own writer."""
     labs: LabRunner | None = None
     code_repo: str | None = None
     channels: dict[str, str] | None = None

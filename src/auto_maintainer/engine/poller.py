@@ -28,10 +28,11 @@ from collections.abc import Callable
 from ..domain.clock import Clock
 from ..domain.codeowners import CODEOWNERS_LOCATIONS
 from ..domain.events import Event, EventKind, parse_commands
+from ..domain.issues import is_tracking_issue
 from ..domain.markers import parse_markers
 from ..domain.ports import EventSink, ForgeReader, Store
 from ..domain.records import PrAssignee
-from ..domain.snapshot import CheckStatus, PrSnapshot, PrState
+from ..domain.snapshot import CheckStatus, IssueSnapshot, PrSnapshot, PrState
 from ..profiles.loader import IN_REPO_PATH
 from ..profiles.service import ProfileService
 
@@ -310,7 +311,96 @@ class Poller:
             # Dashboards show more than what starts playbooks (a resolved thread, a
             # review asked for): one notice per poll that the repository's PRs changed.
             self._notify_refreshed(repo)
+        try:
+            await self.poll_issues(repo)
+        except Exception as e:
+            log.warning("polling issues for %s failed: %s", repo, e)
         return events
+
+    async def poll_issue(self, repo: str, number: int) -> IssueSnapshot | None:
+        """Refresh one issue's snapshot from the forge and store it."""
+        fresh = await self.forge.get_issue(repo, number)
+        if fresh is None:
+            return None
+        await self.store.save_issue_snapshot(fresh)
+        return fresh
+
+    async def poll_issues(self, repo: str) -> list[IssueSnapshot]:
+        """Refresh open issues for ``repo`` from the forge, refetching full details
+        (comments and linked PRs) for tracking issues or previously-cached issues
+        whose comments or body changed, and marking vanished issues closed."""
+        fresh = await self.forge.list_open_issues(repo)
+        open_numbers: set[int] = set()
+        evals = {e.number: e for e in await self.store.list_issue_evaluations(repo)}
+        updated: list[IssueSnapshot] = []
+        for issue in fresh:
+            open_numbers.add(issue.number)
+            stored = await self.store.get_issue_snapshot(repo, issue.number)
+            ev = evals.get(issue.number)
+            tracking = (
+                ev is not None and ev.effective_category == "tracking"
+            ) or is_tracking_issue(issue)
+            changed = (
+                stored is None
+                or stored.updated_at != issue.updated_at
+                or stored.comments_count != issue.comments_count
+                or stored.body != issue.body
+                or stored.title != issue.title
+                or stored.labels != issue.labels
+            )
+            if not issue.comments:
+                needs_full = (
+                    tracking
+                    and (
+                        changed
+                        or (
+                            stored is not None
+                            and issue.comments_count > 0
+                            and not stored.comments
+                        )
+                    )
+                ) or (
+                    stored is not None
+                    and bool(stored.comments)
+                    and (
+                        stored.comments_count != issue.comments_count
+                        or stored.updated_at != issue.updated_at
+                    )
+                )
+                if needs_full:
+                    try:
+                        full = await self.forge.get_issue(repo, issue.number)
+                    except Exception as e:
+                        log.warning(
+                            "could not fetch full issue %s#%s: %s",
+                            repo,
+                            issue.number,
+                            e,
+                        )
+                        full = None
+                    if full is not None:
+                        issue = full
+                if stored is not None and not issue.comments:
+                    preserved: dict[str, object] = {}
+                    if (
+                        stored.comments
+                        and stored.comments_count == issue.comments_count
+                        and stored.updated_at == issue.updated_at
+                    ):
+                        preserved["comments"] = stored.comments
+                    if (
+                        stored.linked_prs
+                        and not issue.linked_prs
+                        and stored.updated_at == issue.updated_at
+                    ):
+                        preserved["linked_prs"] = stored.linked_prs
+                    if preserved:
+                        issue = issue.model_copy(update=preserved)
+            if stored is None or issue != stored:
+                await self.store.save_issue_snapshot(issue)
+            updated.append(issue)
+        await self.store.mark_issues_closed(repo, open_numbers)
+        return updated
 
     def _notify_refreshed(self, repo: str, number: int | None = None) -> None:
         notify = getattr(self.bus, "notify", None)

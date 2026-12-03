@@ -644,7 +644,7 @@ export function IssueTracker({
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t("Filter tasks by name, tag, contributor, or PR…")}
-                style={{ flex: "1 1 220px", minWidth: 180 }}
+                style={{ flex: "1 1 220px", minWidth: 0 }}
               />
               {allTags.length > 0 && (
                 <select value={tagFilter} onChange={(e) => setTagFilter(e.target.value)}>
