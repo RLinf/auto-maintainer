@@ -24,9 +24,10 @@ maintainer, who pushes the merge commit as themselves; conflicts in steering fil
 remain blocked for a person. On ``code_repo`` (``service_pr: true``), the merge passes
 ``allow_steering=True`` so conflicts in agent instruction files (such as ``AGENTS.md``)
 are resolved too, the agent may also update affected non-conflicted files (such as tests
-or callers) for semantic mismatches, and the playbook runs the service's test, lint, and
-format checks with a repair loop (as in ``self_improve``) before proposing a
-``code.update`` action with all conflicted and agent-edited files for the owner to
+or callers) for semantic mismatches, and the playbook runs the service's test, lint,
+format, and dashboard build checks with a repair loop (as in ``self_improve``) before
+proposing a ``code.update`` action with all conflicted and agent-edited files for the
+owner to
 approve and push onto the ``am/self/*`` branch. A merge without conflicts does not come
 here: the dashboard updates the branch through the forge at once.
 
@@ -89,7 +90,7 @@ RESOLVE_SELF = """You are resolving merge conflicts for {reviewer} on self-impro
 - Read AGENTS.md first and follow it.
 - Resolve every conflict in those files, keeping what both sides meant: the PR's change and what landed on `{base}` since it branched. When they cannot both stand, keep `{base}`'s behavior and adapt the PR's change to it.
 - Remove every conflict marker. You may also update affected non-conflicted files (such as tests, callers, or docs) when merging `{base}` causes semantic mismatches or failing checks; keep changes to what the merge needs.
-- Run `uv run --frozen ruff format .`, `uv run --frozen ruff check .`, and the tests of what you changed (`uv run --frozen pytest -q tests/<file>`), and fix what fails. After you finish, the service runs the whole suite, Ruff, and the format check, and sends you anything that fails.
+- Run `uv run --frozen ruff format .`, `uv run --frozen ruff check .`, and the tests of what you changed (`uv run --frozen pytest -q tests/<file>`), and fix what fails. After you finish, the service runs the whole suite, Ruff, the format check, and the dashboard build, and sends you anything that fails.
 - Do not commit, push, or post. Wait for every command you start to finish and read its result; do not end while one still runs.
 - When a conflict cannot be resolved without a decision only {reviewer} can make, ask them with your tool for asking the user.
 - End with a short message in {public_language}: how you resolved each conflicted file, any non-conflicted files you updated and why, and the commands you ran with their results."""
@@ -734,11 +735,11 @@ def _self_repair_prompt(
             "Originally conflicted files:\n"
             + untrusted("merge.conflicts", listing, 8_000),
             *failure_blocks(checks),
-            "Run what failed again (the failing tests, Ruff, or the format check) "
-            "before you end. Do not commit, push, or post. Wait for every command "
-            "you start to finish and read its result; do not end while one still "
-            "runs. When you are done, end with a short message: what you changed, "
-            "and the commands you ran with their results.",
+            "Run what failed again (the failing tests, Ruff, the format check, or the "
+            "dashboard build) before you end. Do not commit, push, or post. Wait for "
+            "every command you start to finish and read its result; do not end while "
+            "one still runs. When you are done, end with a short message: what you "
+            "changed, and the commands you ran with their results.",
         ]
     )
 

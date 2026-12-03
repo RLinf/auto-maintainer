@@ -590,3 +590,67 @@ async def test_contained_and_local_sandbox_forward_proxy_and_pypi_mirror(
         "PIP_INDEX_URL": mirror,
         "UV_PYTHON_INSTALL_DIR": str(tmp_path / "pythons"),
     }
+
+
+async def test_contained_sandbox_runs_image_shell_without_mounting_host_binary(
+    tmp_path: Path,
+) -> None:
+    """Shell and npm checks run using the container image's own binary instead of
+    bind-mounting host ``sh`` or ``npm`` into ``/opt/am/bin``, and mount a shared
+    ``npm-cache`` directory."""
+    from auto_maintainer.agents.container import TOOLS_DIR, ContainedSandbox
+
+    work, run_dir = tmp_path / "work", tmp_path / "run"
+    work.mkdir()
+    run_dir.mkdir()
+    real_box = ContainerSandbox("agent:1", home=tmp_path / "home")
+    prepared = real_box.prepare(
+        "check_ui",
+        work,
+        run_dir,
+        "sh",
+        ["sh", "-c", "cd ui && npm ci --no-audit --no-fund && npm run build"],
+        {},
+        mount_binary=False,
+    )
+    mounts = _mounts(prepared.argv)
+    assert f"{TOOLS_DIR}/sh" not in mounts
+    assert prepared.argv[-4:] == [
+        "agent:1",
+        "sh",
+        "-c",
+        "cd ui && npm ci --no-audit --no-fund && npm run build",
+    ]
+
+    class Box:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def prepare(self, name, workdir, run_dir, binary, argv, env, **kw):  # noqa: ANN001, ANN003
+            self.calls.append(
+                {
+                    "binary": binary,
+                    "argv": argv,
+                    "env": dict(env),
+                    "rw": list(kw.get("rw") or ()),
+                    "mount_binary": kw.get("mount_binary", True),
+                }
+            )
+            return Prepared(argv=["sh", "-c", "true"], env={}, name=f"am-{name}")
+
+        async def stop(self, name: str) -> None:
+            return None
+
+    class Starter:
+        ready = enabled = True
+        sandbox = Box()
+
+    sandbox = ContainedSandbox(Starter(), None, tmp_path / "sandbox")  # type: ignore[arg-type]
+    cmd = ["sh", "-c", "cd ui && npm ci --no-audit --no-fund && npm run build"]
+    await sandbox.run(cmd, cwd=work, untrusted=True)
+    [call] = Starter.sandbox.calls
+    assert call["binary"] == "sh"
+    assert call["mount_binary"] is False
+    npm_cache = tmp_path / "sandbox" / "npm-cache"
+    assert call["env"]["npm_config_cache"] == str(npm_cache)
+    assert npm_cache in call["rw"]

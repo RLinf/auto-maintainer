@@ -29,7 +29,13 @@ from auto_maintainer.domain.actions import ActionKind, ActionStatus
 from auto_maintainer.domain.agents import AgentResult, AgentTask
 from auto_maintainer.domain.permissions import Permission
 from auto_maintainer.domain.ports import CommandResult
-from auto_maintainer.playbooks.self_improve import FORMAT, LINT, MAX_REPAIRS, TESTS
+from auto_maintainer.playbooks.self_improve import (
+    DASHBOARD,
+    FORMAT,
+    LINT,
+    MAX_REPAIRS,
+    TESTS,
+)
 from auto_maintainer.testing.fakes import make_pr
 from auto_maintainer.testing.harness import Harness
 from auto_maintainer.web.app import create_app
@@ -129,6 +135,7 @@ async def test_a_member_starts_their_own_request_and_it_becomes_a_pr(
     assert "must approve the merge" in pr["body"]
     assert "Added ping(); pytest passed." in pr["body"], "the agent's account is kept"
     assert TESTS in h.sandbox.runs and LINT in h.sandbox.runs
+    assert FORMAT in h.sandbox.runs and DASHBOARD in h.sandbox.runs
     assert any("I opened" in m["text"] for m in messages if m["role"] == "assistant")
     [work] = [
         t
@@ -270,10 +277,10 @@ async def test_failing_checks_go_back_to_the_same_agent_session(h: Harness) -> N
         )
 
     h.runner.on("self_improve", work)
-    # The first round: the tests fail and Ruff passes; the second: all pass.
+    # The first round: the tests fail and the rest pass; the second: all pass.
     h.sandbox.results = [
         _failing("FAILED tests/test_ping.py::test_ping"),
-        *[CommandResult(exit_code=0)] * 5,
+        *[CommandResult(exit_code=0)] * 7,
     ]
     await _improve(h)
 
@@ -306,6 +313,7 @@ async def test_checks_that_keep_failing_open_no_pr(h: Harness, tmp_path: Path) -
     h.sandbox.results = [
         CommandResult(exit_code=0),
         _failing("E501 line too long"),
+        CommandResult(exit_code=0),
         CommandResult(exit_code=0),
     ] * (MAX_REPAIRS + 1)
     app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
@@ -837,6 +845,7 @@ async def test_conflicting_self_pr_resolves_docs_conflict_and_pushes_after_appro
             TESTS in h.sandbox.runs
             and LINT in h.sandbox.runs
             and FORMAT in h.sandbox.runs
+            and DASHBOARD in h.sandbox.runs
         )
 
     async with _client(app, "walt") as walt:
@@ -982,15 +991,11 @@ async def test_self_pr_merge_base_updates_non_conflicted_files_and_repairs_check
         )
 
     h.runner.on("fix", resolve)
-    # Round 1: tests fail (semantic mismatch in non-conflicted test file), ruff passes.
+    # Round 1: tests fail (semantic mismatch in non-conflicted test file), rest pass.
     # Round 2: all checks pass.
     h.sandbox.results = [
         _failing("FAILED tests/test_lab_sessions.py::test_session"),
-        CommandResult(exit_code=0),
-        CommandResult(exit_code=0),
-        CommandResult(exit_code=0),
-        CommandResult(exit_code=0),
-        CommandResult(exit_code=0),
+        *[CommandResult(exit_code=0)] * 7,
     ]
     app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
     async with _client(app, "maria") as maria:
@@ -1057,6 +1062,7 @@ async def test_self_pr_merge_base_failing_checks_propose_no_code_update(
         CommandResult(exit_code=0),
         _failing("E501 line too long"),
         CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
     ] * (MAX_REPAIRS + 1)
     app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
     async with _client(app, "maria") as maria:
@@ -1114,6 +1120,7 @@ async def test_self_pr_merge_base_syncs_through_pypi_mirror_when_configured(
         CommandResult(exit_code=0),  # TESTS
         CommandResult(exit_code=0),  # LINT
         CommandResult(exit_code=0),  # FORMAT
+        CommandResult(exit_code=0),  # DASHBOARD
     ]
     app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
     async with _client(app, "maria") as maria:
@@ -1324,6 +1331,7 @@ async def test_self_improve_syncs_through_pypi_mirror_when_configured(
         CommandResult(exit_code=0),  # TESTS
         CommandResult(exit_code=0),  # LINT
         CommandResult(exit_code=0),  # FORMAT
+        CommandResult(exit_code=0),  # DASHBOARD
     ]
     await _improve(h)
 
@@ -1343,7 +1351,10 @@ async def test_self_improve_syncs_through_pypi_mirror_when_configured(
         for cmd in h.sandbox.runs
     )
     assert (
-        TESTS in h.sandbox.runs and LINT in h.sandbox.runs and FORMAT in h.sandbox.runs
+        TESTS in h.sandbox.runs
+        and LINT in h.sandbox.runs
+        and FORMAT in h.sandbox.runs
+        and DASHBOARD in h.sandbox.runs
     )
     assert len(h.forge.writes_of("create_service_pr")) == 1
 
@@ -1477,6 +1488,7 @@ async def test_service_pr_fix_ci_fixes_verifies_and_pushes_after_owner_approval(
             TESTS in h.sandbox.runs
             and LINT in h.sandbox.runs
             and FORMAT in h.sandbox.runs
+            and DASHBOARD in h.sandbox.runs
         )
         assert h.service.a.publisher.published == []  # type: ignore[union-attr]
 
@@ -1556,9 +1568,11 @@ async def test_service_pr_fix_ci_repairs_failed_verification_then_drafts(
         CommandResult(exit_code=0),  # tests pass
         CommandResult(exit_code=0),  # lint pass
         _failing("Would reformat: src.py"),  # format fails first
+        CommandResult(exit_code=0),  # dashboard pass
         CommandResult(exit_code=0),  # tests pass
         CommandResult(exit_code=0),  # lint pass
         CommandResult(exit_code=0),  # format passes after repair
+        CommandResult(exit_code=0),  # dashboard pass
     ]
     app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
     async with _client(app, "maria") as maria:
@@ -1594,7 +1608,9 @@ async def test_service_pr_fix_ci_fails_without_draft_when_checks_keep_failing(
         _failing("FAILED tests/test_x.py::test_a"),
         CommandResult(exit_code=0),
         CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
         _failing("FAILED tests/test_x.py::test_a"),
+        CommandResult(exit_code=0),
         CommandResult(exit_code=0),
         CommandResult(exit_code=0),
     ]
@@ -1986,3 +2002,200 @@ async def test_self_improve_lab_setting_endpoint_and_validation(
         view2 = (await maria.get("/api/settings")).json()
         assert view2["system"]["self_improve_lab"] is None
         assert h.service.info.self_improve_lab is None
+
+
+def test_check_failures_recognizes_typescript_vite_and_npm_errors() -> None:
+    """``check_failures`` extracts TypeScript, Vite/Rollup, and npm error lines so
+    the repair loop distinguishes new dashboard errors from repeated ones."""
+    from auto_maintainer.playbooks.self_improve import check_failures
+
+    ts_dup = _failing(
+        "\n".join(
+            [
+                "> auto-maintainer-ui@0.1.0 build",
+                "> tsc --noEmit && vite build",
+                "src/guide.ts(1518,5): error TS1117: An object literal cannot have multiple properties with the same name.",
+            ]
+        )
+    )
+    ts_type = _failing(
+        "src/guide.ts(1520,12): error TS2322: Type 'number' is not assignable to type 'string'."
+    )
+    vite_err = _failing(
+        "\n".join(
+            [
+                "✓ 42 modules transformed.",
+                "✗ Build failed in 1.24s",
+                "error during build:",
+                "[vite:esbuild] Transform failed with 1 error:",
+                "src/pages/Settings.tsx:42:10: ERROR: Unexpected token",
+            ]
+        )
+    )
+    npm_err = _failing("npm error code EUSAGE\nnpm error Invalid package-lock.json")
+
+    first = check_failures([("dashboard", DASHBOARD, ts_dup)])
+    second = check_failures([("dashboard", DASHBOARD, ts_type)])
+    assert first and any("src/guide.ts(#,#): error TS#:" in line for line in first)
+    assert second and first != second
+
+    vite_seen = check_failures([("dashboard", DASHBOARD, vite_err)])
+    assert any("Build failed in #s" in line for line in vite_seen)
+    assert any("[vite:esbuild]" in line for line in vite_seen)
+    assert any("src/pages/Settings.tsx" in line for line in vite_seen)
+    assert not any("modules transformed" in line for line in vite_seen)
+
+    npm_seen = check_failures([("dashboard", DASHBOARD, npm_err)])
+    assert any("npm error code EUSAGE" in line for line in npm_seen)
+
+
+async def test_dashboard_build_failure_enters_repair_loop(h: Harness) -> None:
+    """A TypeScript/Vite error in the dashboard build check goes back to the agent
+    for repair and opens a PR once fixed."""
+    turns = 0
+
+    def work(task: AgentTask) -> AgentResult | dict:
+        nonlocal turns
+        if task.mode == "read_only":
+            return {
+                "title": "fix(ui): remove duplicate key",
+                "summary": "Fixes TS1117.",
+            }
+        turns += 1
+        target = Path(task.workdir) / "ui" / "src" / "guide.ts"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if turns == 1:
+            target.write_text("export const x = { a: 1, a: 2 };\n")
+            return AgentResult(
+                runtime="codex", ok=True, text="Updated guide.ts.", session="sess-ui"
+            )
+        assert "error TS1117" in task.prompt
+        target.write_text("export const x = { a: 1 };\n")
+        return AgentResult(
+            runtime="codex", ok=True, text="Removed duplicate key.", session="sess-ui"
+        )
+
+    h.runner.on("self_improve", work)
+    h.sandbox.results = [
+        CommandResult(exit_code=0),  # tests
+        CommandResult(exit_code=0),  # lint
+        CommandResult(exit_code=0),  # format
+        _failing(
+            "src/guide.ts(1518,5): error TS1117: An object literal cannot have multiple properties with the same name."
+        ),
+        CommandResult(exit_code=0),  # tests
+        CommandResult(exit_code=0),  # lint
+        CommandResult(exit_code=0),  # format
+        CommandResult(exit_code=0),  # dashboard passes after repair
+    ]
+    await _improve(h)
+    assert turns == 2
+    assert h.sandbox.runs.count(DASHBOARD) == 2
+    [pr] = h.forge.writes_of("create_service_pr")
+    assert "dashboard: `" in pr["body"]
+
+
+async def test_run_checks_runs_remaining_dashboard_check_locally_when_lab_lacks_npm(
+    h: Harness, tmp_path: Path
+) -> None:
+    """When the test machine runs Python checks but skips ``dashboard`` (no ``npm``),
+    ``run_checks`` runs only ``dashboard`` in the local sandbox without re-running
+    Python checks."""
+    from types import SimpleNamespace
+
+    from auto_maintainer.playbooks.self_improve import CHECKS, run_checks
+
+    steps: list[str] = []
+
+    async def fake_step(text: str) -> None:
+        steps.append(text)
+
+    async def lab_without_npm(lab, path, checks, *, mirror=None, on_step=None):
+        return [
+            (n, argv, CommandResult(exit_code=0, duration_seconds=1.0))
+            for n, argv, _ in checks
+            if n != "dashboard"
+        ]
+
+    ctx = SimpleNamespace(
+        service=SimpleNamespace(self_improve_lab="cpu-box"),
+        report_step=fake_step,
+        run_lab_checks=lab_without_npm,
+        sandbox=h.sandbox,
+    )
+    out = await run_checks(ctx, tmp_path, mirror="https://mirror.example/simple")  # type: ignore[arg-type]
+    assert [n for n, _, _ in out] == [n for n, _, _ in CHECKS]
+    assert h.sandbox.runs == [DASHBOARD]
+    assert any(
+        "Running remaining checks in local sandbox: dashboard" in s for s in steps
+    )
+
+
+async def test_lab_run_self_checks_runs_dashboard_and_skips_when_npm_missing(
+    h: Harness, tmp_path: Path, monkeypatch
+) -> None:
+    """``LabExecutor.run_self_checks`` runs the dashboard build on the lab with an
+    absolute ``npm_config_cache`` when ``npm`` is present, and skips only ``dashboard``
+    when the probe reports ``NPM=0``."""
+    from auto_maintainer.domain.settings import LabMachine
+    from auto_maintainer.labs import executor as lab_exec
+    from auto_maintainer.labs.executor import LabExecutor
+    from auto_maintainer.playbooks.self_improve import CHECKS
+    from auto_maintainer.testing.fakes import FakeLabHost
+
+    repo = tmp_path / "repo"
+    (repo / "ui").mkdir(parents=True)
+    (repo / "ui" / "package.json").write_text("{}\n")
+
+    async def fake_files(source: str) -> tuple[list[str], list[str]]:
+        return ["ui/package.json"], []
+
+    monkeypatch.setattr(lab_exec, "checkout_files", fake_files)
+
+    host = FakeLabHost("cpu-box")
+    host.results = [
+        CommandResult(exit_code=0, stdout="HOME=/home/lab\nNPM=1\n"),  # probe
+        CommandResult(exit_code=0),  # tar unpack
+        CommandResult(exit_code=0),  # uv sync --offline
+        CommandResult(exit_code=0),  # tests
+        CommandResult(exit_code=0),  # lint
+        CommandResult(exit_code=0),  # format
+        CommandResult(exit_code=0),  # dashboard
+        CommandResult(exit_code=0),  # cleanup
+    ]
+    runner = LabExecutor({"cpu-box": host}, {}, h.store, h.clock)
+    runner.machines = {"cpu-box": LabMachine(host="cpu.internal", workdir="am-labs")}
+
+    out = await runner.run_self_checks("cpu-box", repo, CHECKS)
+    assert out is not None
+    assert [n for n, _, _ in out] == ["tests", "lint", "format", "dashboard"]
+    dash_cmds = [
+        (cmd, cwd, env) for cmd, cwd, env in host.commands if "npm run build" in cmd
+    ]
+    assert len(dash_cmds) == 1
+    assert (
+        dash_cmds[0][2]["npm_config_cache"] == "/home/lab/am-labs/self-check-cache/npm"
+    )
+    assert dash_cmds[0][2]["UV_CACHE_DIR"] == "/home/lab/am-labs/self-check-cache/uv"
+
+    # When probe reports NPM=0, Python checks run on the lab and dashboard is omitted.
+    host.commands.clear()
+    host.results = [
+        CommandResult(exit_code=0, stdout="HOME=/home/lab\nNPM=0\n"),  # probe
+        CommandResult(exit_code=0),  # tar unpack
+        CommandResult(exit_code=0),  # uv sync --offline
+        CommandResult(exit_code=0),  # tests
+        CommandResult(exit_code=0),  # lint
+        CommandResult(exit_code=0),  # format
+        CommandResult(exit_code=0),  # cleanup
+    ]
+    steps: list[str] = []
+
+    async def capture(msg: str) -> None:
+        steps.append(msg)
+
+    partial = await runner.run_self_checks("cpu-box", repo, CHECKS, on_step=capture)
+    assert partial is not None
+    assert [n for n, _, _ in partial] == ["tests", "lint", "format"]
+    assert not any("npm run build" in cmd for cmd, _, _ in host.commands)
+    assert any("npm not installed" in s for s in steps)

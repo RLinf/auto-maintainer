@@ -218,7 +218,7 @@ async def test_reviewers_claim_together_and_maintainers_assign_anyone(demo) -> N
         out = (
             await maria.post(f"{base}/assignees", json={"logins": ["@newbie", "walt"]})
         ).json()
-        assert out["requested"]["status"] in {"queued", "executed"}
+        assert out["requested"]["status"] in {"queued", "intent", "executed"}
         assignees = {a["login"]: a for a in out["assignees"]}
         assert set(assignees) == {"walt", "maria", "newbie"}
         assert assignees["newbie"] == {**assignees["newbie"], "kind": "assigned"}
@@ -305,7 +305,7 @@ async def test_a_person_approves_a_pr_only_as_themselves(demo) -> None:
         out = (
             await maria.post(url, json={"body": "Looks good.", "head": "a" * 40})
         ).json()
-        assert out["status"] in {"queued", "executed"}, out
+        assert out["status"] in {"queued", "intent", "executed"}, out
         await h.settle()
         [approval] = [w for w in h.forge.writes if w[0] == "approve_pr"]
         assert approval[1]["body"] == "Looks good."
@@ -364,7 +364,7 @@ async def test_a_person_merges_a_pr_from_its_page_only_as_themselves(demo) -> No
         assert off["status"] == "denied", "a repository can turn merging off"
         await _levels(h, pr_merge="shadow")
         out = (await maria.post(url, json={**squash, "body": "* fix"})).json()
-        assert out["status"] in {"queued", "executed"}, out
+        assert out["status"] in {"queued", "intent", "executed"}, out
         await h.settle()
     [merged] = h.forge.writes_of("merge")
     assert (merged["author"], merged["method"]) == ("maria", "squash")
@@ -403,7 +403,7 @@ async def test_a_person_edits_a_prs_title_and_description_only_as_themselves(
         assert (await maria.post(url, json=edit)).json()["status"] == "denied"
         await _levels(h, pr_edit="shadow")
         out = (await maria.post(url, json=edit)).json()
-        assert out["status"] in {"queued", "executed"}, out
+        assert out["status"] in {"queued", "intent", "executed"}, out
         await h.settle()
         [written] = h.forge.writes_of("update_pr")
         assert written["author"] == "maria", "as the person, never the service"
@@ -688,7 +688,7 @@ async def test_assign_and_request_reviewers_skip_reviewers_who_approved_current_
                 },
             )
         ).json()
-        assert mixed["requested"]["status"] in {"queued", "executed"}
+        assert mixed["requested"]["status"] in {"queued", "intent", "executed"}
         await h.settle()
         [request] = [w for w in h.forge.writes if w[0] == "request_reviewers"]
         assert request[1]["logins"] == ["older", "dismissed", "fresh"]

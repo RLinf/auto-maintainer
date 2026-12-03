@@ -60,6 +60,10 @@ GH_PLACEHOLDER = "am-read-proxy"
 HOST_TOOLS = ("gh", "uv", "uvx", "ruff", "node")
 """Host tools mounted read-only when the host has them. ``node`` runs the agent CLIs
 installed from npm, whose Node is newer than the image's."""
+IMAGE_COMMANDS = frozenset({"sh", "bash", "npm", "npx"})
+"""Commands provided by ``agent.Dockerfile`` itself rather than bind-mounted from
+the host (host ``sh`` may link a different libc, and ``npm`` resolves to a script
+that needs its full package tree)."""
 
 
 def dockerfile() -> str:
@@ -258,6 +262,7 @@ class ContainerSandbox:
         home_paths: Sequence[str] = (),
         home_source: Path | None = None,
         use_uv_cache: bool = False,
+        mount_binary: bool = True,
     ) -> Prepared:
         """The ``docker run`` that runs ``argv`` (whose first word is ``binary``) for
         one agent run, with ``env`` inside the container. ``home_paths`` come from
@@ -285,16 +290,19 @@ class ContainerSandbox:
             binds.append((self.uv_cache, str(self.uv_cache), False))
         binds += [(p, str(p), False) for p in rw if p.exists()]
         binds += [(p, str(p), True) for p in [*ro, *self.mounts] if p.exists()]
-        real = Path(os.path.realpath(binary))
-        installs = Path(os.path.realpath(self.installs)) if self.installs else None
-        if installs is not None and real.is_relative_to(installs):
-            # An npm package needs its whole folder; it runs where it lies.
-            package = installs / real.relative_to(installs).parts[0]
-            binds.append((package, str(package), True))
-            inside = str(real)
+        if not mount_binary:
+            inside = binary
         else:
-            inside = f"{TOOLS_DIR}/{Path(binary).name}"
-            binds.append((real, inside, True))
+            real = Path(os.path.realpath(binary))
+            installs = Path(os.path.realpath(self.installs)) if self.installs else None
+            if installs is not None and real.is_relative_to(installs):
+                # An npm package needs its whole folder; it runs where it lies.
+                package = installs / real.relative_to(installs).parts[0]
+                binds.append((package, str(package), True))
+                inside = str(real)
+            else:
+                inside = f"{TOOLS_DIR}/{Path(binary).name}"
+                binds.append((real, inside, True))
         for tool, path in self.tools.items():
             binds.append((path, f"{TOOLS_DIR}/{tool}", True))
         if self.github_socket is not None and self.github_socket.exists():
@@ -509,7 +517,8 @@ class ContainedSandbox:
         starter: The agents' sandbox, once ready.
         fallback: Where the rest runs (``workspace.git.LocalSandbox``).
         root: A folder for each command's home, and the package caches commands
-            share (``uv``), so a second run of the tests does not download again.
+            share (``uv`` and ``npm``), so a second run of the checks does not
+            download again.
     """
 
     def __init__(
@@ -544,22 +553,40 @@ class ContainedSandbox:
             return await self.fallback.run(
                 argv, cwd=cwd, env=env, timeout=timeout, untrusted=untrusted
             )
-        binary = shutil.which(argv[0]) or argv[0]
+        use_image = bool(argv) and argv[0] in IMAGE_COMMANDS
+        binary = argv[0] if use_image else (shutil.which(argv[0]) or argv[0])
         name = f"check_{uuid.uuid4().hex[:12]}"
         run_dir = self.root / "runs" / name
         run_dir.mkdir(parents=True)
         cache = self.root / "uv-cache"
         cache.mkdir(parents=True, exist_ok=True)
+        npm_cache = self.root / "npm-cache"
+        npm_cache.mkdir(parents=True, exist_ok=True)
         mirror = self.pypi_mirror or getattr(self.starter.sandbox, "pypi_mirror", None)
+        npm_env = {
+            k: os.environ[k]
+            for k in ("npm_config_registry", "NPM_CONFIG_REGISTRY")
+            if k in os.environ
+        }
         inner = {
             "LANG": "C.UTF-8",
             **pypi_env(mirror, os.environ),
+            **npm_env,
             "UV_CACHE_DIR": str(cache),
+            "npm_config_cache": str(npm_cache),
             **(env or {}),
         }
         box = self.starter.sandbox
+        extra_kw: dict[str, Any] = {"mount_binary": False} if use_image else {}
         prepared = box.prepare(
-            name, Path(cwd), run_dir, binary, argv, inner, rw=[cache]
+            name,
+            Path(cwd),
+            run_dir,
+            binary,
+            argv,
+            inner,
+            rw=[cache, npm_cache],
+            **extra_kw,
         )
         try:
             result = await run(prepared.argv, env=prepared.env, timeout=timeout)
