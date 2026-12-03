@@ -788,6 +788,37 @@ export const TOPICS: Topic[] = [
     ask: { en: "Which proposals are safe to approve?", zh: "哪些提议可以放心批准？" },
   },
   {
+    id: "issues",
+    group: "maintain",
+    icon: "issue",
+    who: ["maintainer"],
+    title: { en: "Issues: triage the queue", zh: "问题：梳理待办队列" },
+    summary: {
+      en: "Open issues across your repositories, ranked by priority, with verification and editable reply drafts.",
+      zh: "汇总你能看到的仓库中的开放问题，按优先级排序，并附带验证和可编辑的回复草稿。",
+    },
+    steps: [
+      {
+        en: "[Issues](/issues) lists the repositories' open issues, most urgent first: P0 is the most urgent, and the priority, type and verification are internal to this dashboard.",
+        zh: "[问题](/issues) 列出各仓库的开放问题，最紧急的排在最前：P0 最紧急，优先级、类型和验证结果只在本控制台显示。",
+      },
+      {
+        en: "Filter by type (bugs, task trackers, features, performance, questions and docs), by verification, or by a waiting reply draft; search and group by priority, type, verification, or author.",
+        zh: "可以按类型（缺陷、任务跟踪、功能、性能、提问与文档）、按验证状态，或按有待处理的回复草稿筛选；也可以搜索，并按优先级、类型、验证或作者分组。",
+      },
+      {
+        en: "Verification sends an agent to read the codebase and draft a reply. The draft waits for you: read it, edit it, and post it when it says what you mean.",
+        zh: "验证会让智能体阅读代码库并起草回复。草稿会等你处理：先读一遍、按需修改，确认表达的是你的意思后再发布。",
+      },
+      {
+        en: "Open an issue to answer comments from its inbox, follow the PRs linked to a task tracker, and stage edits with a batched diff preview before they are proposed.",
+        zh: "打开一个问题，可以处理评论收件箱中的留言、跟踪任务跟踪项关联的 PR，并在提交前用批量差异预览暂存修改。",
+      },
+    ],
+    open: [{ to: "/issues", label: { en: "Open Issues", zh: "打开问题" } }],
+    ask: { en: "Which issues should I verify first?", zh: "我应该先验证哪些问题？" },
+  },
+  {
     id: "levels",
     group: "maintain",
     icon: "shield",
@@ -1483,6 +1514,7 @@ export function helpTopicFor(pathname: string, search = ""): string | null {
     "/ci": "ci",
     "/repos": "add-repo",
     "/inbox": "approvals",
+    "/issues": "issues",
     "/questions": "questions",
     "/memory": "memory",
     "/agents": "usage",

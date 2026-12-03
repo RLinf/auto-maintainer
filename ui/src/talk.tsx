@@ -9,7 +9,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { AgentPicker, agentName } from "./agentPicker";
 import { api, type ChatMessage, type JobStep } from "./api";
+import { hasSelectionInside } from "./chatSelection";
 import { ErrorBox, GrowingTextarea, Section, StopButton } from "./components";
+import { MessageBubble } from "./copy";
 import { useQuestions } from "./data";
 import { useT } from "./i18n";
 import { Icon } from "./icons";
@@ -155,7 +157,9 @@ export function SharedTalk({
   const latest = messages.length - Math.max(0, messages.map((m) => m.role).lastIndexOf("user"));
   const earlier = Math.max(0, messages.length - Math.max(MESSAGES_SHOWN, latest));
   useEffect(() => {
-    if (allMessages && log.current) log.current.scrollTop = log.current.scrollHeight;
+    if (allMessages && log.current && !hasSelectionInside(log.current)) {
+      log.current.scrollTop = log.current.scrollHeight;
+    }
   }, [allMessages, messages.length]);
   const showPending = !!pendingText && !(last?.role === "user" && last.text === pendingText);
 
@@ -202,22 +206,22 @@ export function SharedTalk({
           {(allMessages ? messages : messages.slice(earlier)).map((m) => (
             <Fragment key={m.id}>
               {m.role === "user" ? (
-                <div className="bubble user">
-                  <span className="small" style={{ display: "block", opacity: 0.75 }}>
-                    {m.author}
-                    {m.while_running && ` · ${t("sent while it worked")}`}
-                  </span>
+                <MessageBubble
+                  role="user"
+                  text={m.text}
+                  meta={
+                    <>
+                      {m.author}
+                      {m.while_running && ` · ${t("sent while it worked")}`}
+                    </>
+                  }
+                >
                   {m.text}
-                </div>
+                </MessageBubble>
               ) : (
-                <div className="bubble assistant">
-                  {m.runtime && (
-                    <span className="small muted" style={{ display: "block", marginBottom: 2 }}>
-                      {agentName(m.runtime)}
-                    </span>
-                  )}
+                <MessageBubble role="assistant" text={m.text} meta={m.runtime ? agentName(m.runtime) : undefined}>
                   <Clamped text={m.text} />
-                </div>
+                </MessageBubble>
               )}
               {m.role !== "user" && (m.changes ?? []).length > 0 && (
                 <span className="small" style={{ color: "var(--ok)" }}>
@@ -227,7 +231,11 @@ export function SharedTalk({
             </Fragment>
           ))}
         </div>
-        {showPending && <div className="bubble user">{pendingText}</div>}
+        {showPending && (
+          <MessageBubble role="user" text={pendingText}>
+            {pendingText}
+          </MessageBubble>
+        )}
         {running &&
           (live.data?.steps.length ? (
             <div className="agent-live" aria-live="polite">

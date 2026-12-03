@@ -19,6 +19,7 @@ import { Link, matchPath, useLocation, useNavigate } from "react-router-dom";
 import { AgentPicker, agentName } from "./agentPicker";
 import { api, type ChatMessage, type ChatRequest, type ChatSendResult, type ChatSteps, type ChatThread } from "./api";
 import { ErrorBox, GrowingTextarea, StopButton } from "./components";
+import { MessageBubble } from "./copy";
 import { useProposals } from "./data";
 import { FlatButton, ResizeEdge, usePanelLayout } from "./panelLayout";
 import { useT } from "./i18n";
@@ -504,14 +505,13 @@ export function Conversation({
             {m.error ? (
               <ErrorBox error={m.text} />
             ) : (
-              <div className={`bubble ${m.role === "user" ? "user" : "assistant"}`}>
-                {m.role !== "user" && m.runtime && (
-                  <span className="small muted" style={{ display: "block", marginBottom: 2 }}>
-                    {agentName(m.runtime)}
-                  </span>
-                )}
+              <MessageBubble
+                role={m.role === "user" ? "user" : "assistant"}
+                text={m.text}
+                meta={m.role !== "user" && m.runtime ? agentName(m.runtime) : undefined}
+              >
                 {m.role === "user" ? m.text : <Rich text={m.text} />}
-              </div>
+              </MessageBubble>
             )}
             {m.run_id && threadId && <RunSteps threadId={threadId} run={m.run_id} />}
             {(m.jobs ?? []).map((id) => (
@@ -536,7 +536,11 @@ export function Conversation({
             })}
           </Fragment>
         ))}
-        {showPending && <div className="bubble user">{pendingText}</div>}
+        {showPending && pendingText && (
+          <MessageBubble role="user" text={pendingText}>
+            {pendingText}
+          </MessageBubble>
+        )}
         {running &&
           (live.data?.steps.length ? (
             <div className="agent-live" aria-live="polite">
