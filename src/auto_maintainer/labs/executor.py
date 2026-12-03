@@ -1692,10 +1692,12 @@ class LabExecutor:
         mirror: str | None = None,
         on_step: Callable[[str], Awaitable[None]] | None = None,
     ) -> list[tuple[str, list[str], CommandResult]] | None:
-        """Run self-improvement Python checks on a configured shared lab machine
-        (CPU-only, archive-only with no credentials). Returns ``None`` when the
-        machine is missing, unreachable, or lacks ``uv``, so the caller can fall
-        back to the local sandbox."""
+        """Run self-improvement checks (Python and, when ``npm`` is present, the
+        dashboard build) on a configured shared lab machine (CPU-only, archive-only
+        with no credentials). Returns ``None`` when the machine is missing,
+        unreachable, or lacks ``uv``, so the caller can fall back to the local
+        sandbox; checks needing ``npm`` are omitted when ``npm`` is absent on the
+        machine so the caller can run them locally."""
         host = self.hosts.get(lab)
         machine = self.machines.get(lab)
         if host is None or machine is None or machine.owner is not None:
@@ -1707,23 +1709,57 @@ class LabExecutor:
                     await on_step(msg)
 
         run_id = new_id("selfchk")
-        root = machine.workdir.rstrip("/") or "am-labs"
-        run_dir = f"{root}/self-check-{run_id}"
-        cache_dir = f"{root}/self-check-cache/uv"
-        path_prefix = 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"'
+        raw_root = machine.workdir.rstrip("/") or "am-labs"
+        path_prefix = (
+            'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:'
+            '$HOME/.volta/bin:$HOME/.npm-global/bin:$PATH"; '
+            'if ! command -v npm >/dev/null 2>&1 && [ -d "$HOME/.nvm/versions/node" ]; then '
+            '_nvm=$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1); '
+            '[ -n "$_nvm" ] && export PATH="$_nvm:$PATH"; '
+            "fi"
+        )
 
-        # Verify host reachability & uv availability before shipping the archive.
+        # Verify host reachability, uv availability, and optional npm availability
+        # before shipping the archive.
+        probe_root = (
+            shlex.quote(raw_root)
+            if raw_root.startswith("/")
+            else f'"$HOME"/{shlex.quote(raw_root)}'
+        )
         probe = await host.run(
-            f"{path_prefix} && command -v uv >/dev/null 2>&1 && mkdir -p {shlex.quote(run_dir)} {shlex.quote(cache_dir)}",
+            f"{path_prefix}; "
+            "command -v uv >/dev/null 2>&1 "
+            f"&& mkdir -p {probe_root}/{shlex.quote('self-check-' + run_id)} "
+            f"{probe_root}/self-check-cache/uv "
+            f"{probe_root}/self-check-cache/npm "
+            '&& printf "HOME=%s\\n" "$HOME" '
+            "&& (command -v npm >/dev/null 2>&1 && echo NPM=1 || echo NPM=0)",
             timeout=60,
         )
         if probe.exit_code != 0:
             return None
 
+        home = ""
+        has_npm = True
+        for line in probe.stdout.splitlines():
+            if line.startswith("HOME="):
+                home = line.split("=", 1)[1].strip()
+            elif line.strip() == "NPM=0":
+                has_npm = False
+        root = (
+            raw_root
+            if raw_root.startswith("/")
+            else (f"{home}/{raw_root}" if home else raw_root)
+        )
+        run_dir = f"{root}/self-check-{run_id}"
+        cache_dir = f"{root}/self-check-cache/uv"
+        npm_cache_dir = f"{root}/self-check-cache/npm"
+
         env: dict[str, str] = {
             RUN_TAG: run_id,
             "CUDA_VISIBLE_DEVICES": "",
             "UV_CACHE_DIR": cache_dir,
+            "npm_config_cache": npm_cache_dir,
         }
         if mirror:
             env.update(pypi_env(mirror))
@@ -1743,46 +1779,65 @@ class LabExecutor:
                 return None
 
             def _shell_cmd(argv: list[str]) -> str:
-                return f"{path_prefix} && " + " ".join(shlex.quote(a) for a in argv)
+                return f"{path_prefix}; " + " ".join(shlex.quote(a) for a in argv)
 
-            # Populate .venv from mirror/cache before running checks.
-            await tell(f"Syncing Python environment on {lab}…")
-            offline = await host.run(
-                _shell_cmd(list(UV_OFFLINE_SYNC)),
-                cwd=run_dir,
-                env=env,
-                timeout=300,
-            )
-            if offline.exit_code != 0:
-                if mirror:
-                    for prep_argv in uv_mirror_prep():
-                        res = await host.run(
-                            _shell_cmd(prep_argv), cwd=run_dir, env=env, timeout=300
-                        )
-                        if res.exit_code != 0:
-                            return [("sync", prep_argv, res)]
-                    for off_argv, on_argv in uv_mirror_install(mirror):
-                        res = await host.run(
-                            _shell_cmd(off_argv), cwd=run_dir, env=env, timeout=600
-                        )
-                        if res.exit_code != 0:
+            # Populate .venv from mirror/cache before running Python checks.
+            if any(argv and argv[0] == "uv" for _, argv, _ in checks):
+                await tell(f"Syncing Python environment on {lab}…")
+                offline = await host.run(
+                    _shell_cmd(list(UV_OFFLINE_SYNC)),
+                    cwd=run_dir,
+                    env=env,
+                    timeout=300,
+                )
+                if offline.exit_code != 0:
+                    if mirror:
+                        for prep_argv in uv_mirror_prep():
                             res = await host.run(
-                                _shell_cmd(on_argv), cwd=run_dir, env=env, timeout=600
+                                _shell_cmd(prep_argv),
+                                cwd=run_dir,
+                                env=env,
+                                timeout=300,
                             )
                             if res.exit_code != 0:
-                                return [("sync", on_argv, res)]
-                else:
-                    sync_res = await host.run(
-                        _shell_cmd(["uv", "sync", "--frozen"]),
-                        cwd=run_dir,
-                        env=env,
-                        timeout=600,
-                    )
-                    if sync_res.exit_code != 0:
-                        return [("sync", ["uv", "sync", "--frozen"], sync_res)]
+                                return [("sync", prep_argv, res)]
+                        for off_argv, on_argv in uv_mirror_install(mirror):
+                            res = await host.run(
+                                _shell_cmd(off_argv),
+                                cwd=run_dir,
+                                env=env,
+                                timeout=600,
+                            )
+                            if res.exit_code != 0:
+                                res = await host.run(
+                                    _shell_cmd(on_argv),
+                                    cwd=run_dir,
+                                    env=env,
+                                    timeout=600,
+                                )
+                                if res.exit_code != 0:
+                                    return [("sync", on_argv, res)]
+                    else:
+                        sync_res = await host.run(
+                            _shell_cmd(["uv", "sync", "--frozen"]),
+                            cwd=run_dir,
+                            env=env,
+                            timeout=600,
+                        )
+                        if sync_res.exit_code != 0:
+                            return [("sync", ["uv", "sync", "--frozen"], sync_res)]
 
             results: list[tuple[str, list[str], CommandResult]] = []
             for name, argv, timeout in checks:
+                needs_npm = name == "dashboard" or any(
+                    part == "npm" or "npm " in part for part in argv
+                )
+                if needs_npm and not has_npm:
+                    await tell(
+                        f"Skipping {name} on test machine {lab} (npm not installed); "
+                        "will run in local sandbox."
+                    )
+                    continue
                 await tell(f"Running {name} on test machine {lab}…")
                 res = await host.run(
                     _shell_cmd(argv),

@@ -904,6 +904,14 @@ class LocalSandbox:
                     "UV_PYTHON_INSTALL_DIR",
                     str(Path.home() / ".local" / "share" / "uv" / "python"),
                 ),
+                "npm_config_cache": os.environ.get(
+                    "NPM_CONFIG_CACHE", str(Path.home() / ".npm")
+                ),
+                **{
+                    k: os.environ[k]
+                    for k in ("npm_config_registry", "NPM_CONFIG_REGISTRY")
+                    if k in os.environ
+                },
                 **pypi_env(self.pypi_mirror, os.environ),
             }
             base.update(env or {})

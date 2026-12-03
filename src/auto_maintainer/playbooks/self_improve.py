@@ -17,8 +17,9 @@
 A request comes from chat (``dashboard.command`` with ``command: improve``). An agent
 changes a worktree of the service's own repository at its default branch, following
 that repository's ``AGENTS.md``, and adds tests. The playbook runs the test suite,
-the linter, and the format check itself; what fails goes back to the agent, at most
-``MAX_REPAIRS`` times. Only a change that passes them all becomes a ``code.pr``
+the linter, the format check, and the dashboard build itself; what fails goes back
+to the agent, at most ``MAX_REPAIRS`` times. Only a change that passes them all
+becomes a ``code.pr``
 action; the actuator pushes it to an ``am/self/...`` branch and opens the PR. Nothing
 reaches the service's default branch or its running code until a maintainer of its
 repository approves the merge and, separately, the deploy.
@@ -63,7 +64,17 @@ TESTS = [
 ]
 LINT = ["uv", "run", "--frozen", "ruff", "check", "."]
 FORMAT = ["uv", "run", "--frozen", "ruff", "format", "--check", "."]
-CHECKS = (("tests", TESTS, 1800), ("lint", LINT, 300), ("format", FORMAT, 300))
+DASHBOARD = [
+    "sh",
+    "-c",
+    "cd ui && npm ci --no-audit --no-fund && npm run build",
+]
+CHECKS = (
+    ("tests", TESTS, 1800),
+    ("lint", LINT, 300),
+    ("format", FORMAT, 300),
+    ("dashboard", DASHBOARD, 900),
+)
 """What a change must pass before it becomes a PR: name, command, timeout. The code
 repository's CI (``.github/workflows/ci.yml``) runs the same."""
 
@@ -313,8 +324,8 @@ def _prompt(request: str, by: Any, context: str) -> str:
         "behavior they describe changes. Run `uv run --frozen ruff format .`, `uv run "
         "--frozen ruff check .`, and the tests of what you changed (`uv run --frozen "
         "pytest -q tests/<file>`), and fix "
-        "what fails. After you finish, the service runs the whole suite, Ruff, and the "
-        "format check, and sends you anything that fails. If the request cannot or "
+        "what fails. After you finish, the service runs the whole suite, Ruff, the "
+        "format check, and the dashboard build, and sends you anything that fails. If the request cannot or "
         "should not be done, change nothing and say why. If doing it well needs more "
         "than one PR's worth of change (a module redesigned, or more than about 15 "
         "files), change nothing either: say so, and propose how to split it into "
@@ -354,8 +365,8 @@ def _repair_prompt(
             "cause, say so.",
             f"What was asked:\n\n{request}",
             *failure_blocks(checks),
-            "Run what failed again (the failing tests, Ruff, or the format check) "
-            "before you end. " + CLOSING,
+            "Run what failed again (the failing tests, Ruff, the format check, or the "
+            "dashboard build) before you end. " + CLOSING,
         ]
     )
 
@@ -396,14 +407,16 @@ async def _step(ctx: PlaybookContext, text: str) -> None:
 async def run_checks(
     ctx: PlaybookContext, path: Any, *, mirror: str | None = None
 ) -> list[tuple[str, list[str], CommandResult]]:
-    """Run the code repository's Python checks (tests, lint, format) in ``path``.
+    """Run the code repository's checks (tests, lint, format, dashboard build) in ``path``.
 
     When ``system.self_improve_lab`` names a configured shared test machine, the
     checks run there (CPU-only, archive-only, zero credentials) with live step
-    progress; if that machine is unavailable, execution falls back to the local
+    progress; any checks the machine cannot run (for instance ``dashboard`` without
+    ``npm``), or all checks when the machine is unavailable, fall back to the local
     sandbox.
     """
     lab = ctx.service.self_improve_lab
+    remote: list[tuple[str, list[str], CommandResult]] | None = None
     if lab and ctx.run_lab_checks is not None:
         await _step(ctx, f"Running checks on test machine {lab} (CPU only)…")
         remote = await ctx.run_lab_checks(
@@ -414,20 +427,31 @@ async def run_checks(
             on_step=lambda msg: _step(ctx, msg),
         )
         if remote is not None:
-            return remote
-        await _step(
-            ctx,
-            f"Test machine {lab} unavailable for checks; falling back to local sandbox.",
-        )
+            done = {name for name, _, _ in remote}
+            if "sync" in done:
+                return remote
+            remaining = [c for c in CHECKS if c[0] not in done]
+            if not remaining:
+                return remote
+            names = ", ".join(n for n, _, _ in remaining)
+            await _step(ctx, f"Running remaining checks in local sandbox: {names}…")
+        else:
+            await _step(
+                ctx,
+                f"Test machine {lab} unavailable for checks; falling back to local sandbox.",
+            )
 
-    if mirror:
+    done = {name for name, _, _ in remote} if remote is not None else set()
+    to_run = [c for c in CHECKS if c[0] not in done]
+    needs_python = any(argv[0] == "uv" for _, argv, _ in to_run)
+    if mirror and needs_python:
         await _step(ctx, "Syncing Python environment in local sandbox…")
         failed = await sync_with_mirror(ctx, path, mirror)
         if failed is not None:
             argv, result = failed
-            return [("sync", argv, result)]
-    results: list[tuple[str, list[str], CommandResult]] = []
-    for name, argv, timeout in CHECKS:
+            return [*(remote or []), ("sync", argv, result)]
+    results: list[tuple[str, list[str], CommandResult]] = list(remote or [])
+    for name, argv, timeout in to_run:
         await _step(ctx, f"Running {name} in local sandbox (`{' '.join(argv)}`)…")
         res = await ctx.sandbox.run(argv, cwd=path, timeout=timeout, untrusted=True)
         status = "passed" if res.exit_code == 0 else f"failed (exit {res.exit_code})"
@@ -437,6 +461,31 @@ async def run_checks(
 
 
 _DIGITS = re.compile(r"\d+(\.\d+)?")
+_TS_ERROR = re.compile(r"\berror\s+TS\d+:")
+_FAILURE_EXTS = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css")
+_FAILURE_PREFIXES = (
+    "error",
+    "ERROR",
+    "npm ERR!",
+    "npm error",
+    "[vite:",
+    "RollupError",
+    "SyntaxError",
+    "Build failed",
+    "✗ ",
+    "x Build failed",
+)
+
+
+def _is_failure_line(line: str) -> bool:
+    """Whether ``line`` names a pytest, Ruff, TypeScript, Vite, or npm failure."""
+    s = line.strip()
+    return bool(s) and (
+        line.startswith(("FAILED", "ERROR", "E ", "error", "Would reformat"))
+        or s.startswith(_FAILURE_PREFIXES)
+        or bool(_TS_ERROR.search(s))
+        or (": " in s and s.split(":", 1)[0].split("(", 1)[0].endswith(_FAILURE_EXTS))
+    )
 
 
 def check_failures(checks: list[tuple[str, list[str], CommandResult]]) -> set[str]:
@@ -447,8 +496,7 @@ def check_failures(checks: list[tuple[str, list[str], CommandResult]]) -> set[st
         for name, _, result in checks
         if result.exit_code != 0
         for line in (result.stdout + result.stderr).splitlines()
-        if line.startswith(("FAILED", "ERROR", "E ", "error", "Would reformat"))
-        or (": " in line and line.split(":", 1)[0].endswith(".py"))
+        if _is_failure_line(line)
     }
 
 

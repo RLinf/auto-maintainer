@@ -133,7 +133,7 @@ SERVICE_FIX_CI = """You are fixing failing CI checks on a self-improvement pull 
 - Read `AGENTS.md` first and follow it.
 - Find why each failed job below fails: {read_log}, and read any log excerpts included below.
 - Fix every failed job below with the smallest sound change that keeps the PR's intent and follows `AGENTS.md`.
-- Run `uv run --frozen ruff format .`, `uv run --frozen ruff check .`, and the tests of what you changed (`uv run --frozen pytest -q tests/<file>`), and fix what fails. If a dashboard build check failed or you changed files under `ui/`, also run the dashboard build under `ui/` when its dependencies are present. After you finish, the service runs the full test suite, Ruff, and the format check, and sends you anything that fails.
+- Run `uv run --frozen ruff format .`, `uv run --frozen ruff check .`, and the tests of what you changed (`uv run --frozen pytest -q tests/<file>`), and fix what fails. If a dashboard build check failed or you changed files under `ui/`, also run the dashboard build under `ui/` when its dependencies are present. After you finish, the service runs the full test suite, Ruff, the format check, and the dashboard build, and sends you anything that fails.
 - Do not commit, push, or post, and never ask whether to: the service shows your diff to {who}, who decides whether to push it onto `{branch}`.
 - When something blocks a sound fix (the intended behavior is unclear, two fixes are equally plausible), ask {who} with your tool for asking the user.
 - Wait for every command you start to finish and read its result; do not end while one still runs.
