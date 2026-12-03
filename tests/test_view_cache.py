@@ -199,6 +199,9 @@ async def test_pr_list_batches_approver_permissions_and_negative_codeowners(
             await h.store.save_snapshot(pr)
 
         file_reads: list[str] = []
+        batch = {"rev_a", "rev_b", "rev_c"}
+        arrived: set[str] = set()
+        all_arrived = asyncio.Event()
         perm_inflight = 0
         max_inflight = 0
         perm_calls: list[str] = []
@@ -212,10 +215,18 @@ async def test_pr_list_batches_approver_permissions_and_negative_codeowners(
         async def counted_perm(repo: str, login: str) -> Permission:
             nonlocal perm_inflight, max_inflight
             perm_calls.append(login)
-            perm_inflight += 1
-            max_inflight = max(max_inflight, perm_inflight)
-            await asyncio.sleep(0.02)
-            perm_inflight -= 1
+            if login in batch:
+                perm_inflight += 1
+                max_inflight = max(max_inflight, perm_inflight)
+                arrived.add(login)
+                if arrived == batch:
+                    all_arrived.set()
+                try:
+                    await asyncio.wait_for(all_arrived.wait(), timeout=5.0)
+                except TimeoutError:
+                    all_arrived.set()
+                finally:
+                    perm_inflight -= 1
             return await orig_perm(repo, login)
 
         h.forge.get_file = counted_file  # type: ignore[method-assign]

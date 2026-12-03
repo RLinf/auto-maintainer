@@ -28,6 +28,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from .clock import utc_now
+from .markers import parse_markers
 from .snapshot import IssueComment, IssueSnapshot, LinkedPr
 
 TaskStatus = Literal["done", "pr_merged", "pr_open", "in_progress", "stale", "open"]
@@ -632,6 +633,14 @@ def _extract_claim_scope(text: str, task: TaskItem) -> str:
     return ""
 
 
+def _is_maintainer_comment(comment: IssueComment, maintainers_low: set[str]) -> bool:
+    """Whether ``comment`` was written by a repository maintainer/reviewer or posted
+    through auto-maintainer (identified by its marker)."""
+    return comment.author.lower() in maintainers_low or bool(
+        parse_markers(comment.body)
+    )
+
+
 def _is_comment_handled(
     comment: IssueComment,
     comment_tasks: set[str],
@@ -641,7 +650,7 @@ def _is_comment_handled(
     tasks: list[TaskItem],
 ) -> tuple[bool, str | None, datetime | None]:
     author_low = comment.author.lower()
-    if author_low in maintainers_low:
+    if _is_maintainer_comment(comment, maintainers_low):
         return True, comment.author, comment.created_at
 
     own_text = _strip_quotes(comment.body)
@@ -656,7 +665,7 @@ def _is_comment_handled(
     ]
 
     for later in all_comments[comment_index + 1 :]:
-        if later.author.lower() not in maintainers_low:
+        if not _is_maintainer_comment(later, maintainers_low):
             continue
         later_body = later.body or ""
         later_quoted = "\n".join(
@@ -746,7 +755,7 @@ def parse_tracking_issue(
 
     for idx, c in enumerate(issue.comments):
         own_text = _strip_quotes(c.body)
-        is_maint = c.author.lower() in maintainers_low
+        is_maint = _is_maintainer_comment(c, maintainers_low)
         matched = _match_tasks_in_text(own_text, tasks)
         matched_ids = [t.id for t in matched]
         matched_titles = [t.title for t in matched]
@@ -1207,6 +1216,29 @@ def _strip_existing_badge(line: str, uses_cjk_badges: bool) -> str:
     ).rstrip()
 
 
+def _replace_or_append_badge(
+    line: str, assignee: str, badge: str, uses_cjk_badges: bool
+) -> str:
+    """Append ``badge`` to ``line``, replacing any existing single-assignee badge for
+    the same ``assignee`` while preserving other contributors' badges."""
+    clean_low = assignee.lstrip("@").strip().lower()
+    if uses_cjk_badges and clean_low:
+        replaced = False
+
+        def _sub(match: re.Match[str]) -> str:
+            nonlocal replaced
+            mentions = {m.lower() for m in _MENTION_RE.findall(match.group(1))}
+            if mentions == {clean_low} and not replaced:
+                replaced = True
+                return badge
+            return match.group(0)
+
+        updated = _CJK_BADGE_RE.sub(_sub, line)
+        if replaced:
+            return updated.rstrip()
+    return line.rstrip() + badge
+
+
 def _set_checkbox(line: str, checked: bool) -> str:
     mark = "x" if checked else " "
     return re.sub(r"^(\s*[-*]\s+\[)[ xX](\])", rf"\g<1>{mark}\g<2>", line, count=1)
@@ -1255,24 +1287,36 @@ def apply_task_updates(
                 else ""
             )
             if op.append_claim and badge:
-                line = line.rstrip() + badge
+                line = _replace_or_append_badge(line, op.assignee, badge, cjk)
             else:
                 line = _strip_existing_badge(line, cjk)
                 if badge:
                     line = line + badge
             lines[op.line_index] = line
 
-    # Apply new task insertions
+    # Apply new task insertions (supports inserting right after ``line_index`` when
+    # splitting a task line, or at the end of ``section``/``subsection`` otherwise).
+    insert_cursor = {i: i + 1 for i in range(len(lines))}
     for op in additions:
-        task_title = op.title.strip()
+        task_title = op.title.strip().strip("*").strip()
         if not task_title:
             continue
+        indent = ""
+        bullet = "-"
+        if op.line_index is not None and 0 <= op.line_index < len(orig_lines):
+            ref_m = _CHECKLIST_RE.match(orig_lines[op.line_index])
+            if ref_m:
+                indent, bullet = ref_m.group(1), ref_m.group(2)
         tag_prefix = " ".join(
             f"`[{t.strip('[] ')}]`" for t in op.tags if t.strip("[] ")
         )
         head = f"{tag_prefix} **{task_title}**" if tag_prefix else f"**{task_title}**"
         desc = op.description.strip()
-        new_line = f"- [ ] {head} — {desc}" if desc else f"- [ ] {head}"
+        new_line = (
+            f"{indent}{bullet} [ ] {head} — {desc}"
+            if desc
+            else f"{indent}{bullet} [ ] {head}"
+        )
         if op.assignee or op.prs or op.done:
             if op.done:
                 new_line = _set_checkbox(new_line, True)
@@ -1284,10 +1328,16 @@ def apply_task_updates(
                 uses_cjk_badges=cjk,
             )
 
-        insert_at = _find_insertion_index(
-            lines, op.section.strip(), op.subsection.strip()
-        )
+        if op.line_index is not None and op.line_index in insert_cursor:
+            insert_at = insert_cursor[op.line_index]
+        else:
+            insert_at = _find_insertion_index(
+                lines, op.section.strip(), op.subsection.strip()
+            )
         lines.insert(insert_at, new_line)
+        for k in insert_cursor:
+            if insert_cursor[k] >= insert_at:
+                insert_cursor[k] += 1
 
     new_body = eol.join(lines)
     if body.endswith(("\n", "\r\n")) and not new_body.endswith(("\n", "\r\n")):

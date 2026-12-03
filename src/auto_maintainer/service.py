@@ -1502,6 +1502,23 @@ class Service:
             and event.number is not None
             and self.serves(event.repo)
         ):
+            kind = event.payload.get("kind")
+            is_issue = kind in {
+                ActionKind.ISSUE_COMMENT,
+                ActionKind.ISSUE_EDIT,
+                ActionKind.ISSUE_LABEL,
+            }
+            if is_issue:
+                # Issue handlers already update the local snapshot synchronously;
+                # only schedule follow-up reads for forge settling if configured.
+                if self.settle_seconds:
+                    task = asyncio.create_task(
+                        self._refresh_issue_after(event.repo, event.number),
+                        name=f"settle-issue-{event.repo}#{event.number}",
+                    )
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
+                return
             # Show what the service just wrote (a label, a review) without waiting
             # for the next poll; beside the bus, as it reads the forge.
             later = getattr(self.bus, "later", None)
@@ -1510,7 +1527,6 @@ class Service:
                 later(work, f"refresh-{event.repo}#{event.number}")
             else:
                 await work
-            kind = event.payload.get("kind")
             if (
                 kind in set(ActionKind)
                 and ActionKind(kind).writes_forge
@@ -1546,6 +1562,18 @@ class Service:
             await asyncio.sleep(max(0.0, at - waited))
             waited = at
             await self._refresh_pr(repo, number)
+
+    async def _refresh_issue_after(self, repo: str, number: int) -> None:
+        """Read issue ``repo#number`` again at each of ``settle_seconds`` after an
+        action wrote to it, while the forge catches up with the write."""
+        waited = 0.0
+        for at in self.settle_seconds:
+            await asyncio.sleep(max(0.0, at - waited))
+            waited = at
+            try:
+                await self.poller.poll_issue(repo, number)
+            except Exception:
+                log.exception("refreshing issue %s#%s failed", repo, number)
 
     async def _refresh_pr(self, repo: str, number: int) -> None:
         try:
