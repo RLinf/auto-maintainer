@@ -323,6 +323,24 @@ class FakeForge:
                 updated_at=utc_now(),
             )
             self._update_pr(repo, number, comments=[*pr.comments, comment])
+        iss = self.issues.get((repo, number))
+        if iss:
+            now = utc_now()
+            comment = IssueComment(
+                id=cid,
+                author=self.login,
+                body=text,
+                created_at=now,
+                updated_at=now,
+            )
+            comments = [*iss.comments, comment]
+            self.issues[(repo, number)] = iss.model_copy(
+                update={
+                    "comments": comments,
+                    "comments_count": max(iss.comments_count, len(comments)),
+                    "updated_at": now,
+                }
+            )
         return CommentRef(
             id=cid, url=f"https://example.test/{repo}/pull/{number}#issuecomment-{cid}"
         )

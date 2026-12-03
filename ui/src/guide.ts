@@ -1479,6 +1479,7 @@ export function helpTopicFor(pathname: string, search = ""): string | null {
   }
   const byPage: Record<string, string> = {
     "/prs": "find-prs",
+    "/issues": "approvals",
     "/merge": "merge-schedule",
     "/ci": "ci",
     "/repos": "add-repo",

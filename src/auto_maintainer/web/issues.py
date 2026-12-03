@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -51,6 +52,7 @@ from ..domain.issues import (
     issue_priority_key,
     recompute_issue_priority,
 )
+from ..domain.markers import parse_markers
 from ..domain.records import AuditEntry, JobStatus
 from ..domain.snapshot import IssueSnapshot, LinkedPr
 from ..playbooks.issue_evaluate import issue_haystack
@@ -173,12 +175,23 @@ async def _build_tracking_board(
     maintainers: set[str] = set()
     if issue.author:
         maintainers.add(issue.author)
+    maintainers.update(service.info.identities)
     try:
-        people = await service.profiles.people(issue.repo)
-        if people is not None:
-            for role in people.roles.values():
-                if role.maintains:
-                    maintainers.update(role.members)
+        loaded = await service.governance.load(issue.repo)
+        if not loaded.error and loaded.stored:
+            active_roles = {
+                r.id for r in loaded.governance.roles if r.maintains or r.level > 0
+            }
+            for member in loaded.governance.members:
+                if member.role in active_roles:
+                    maintainers.add(member.login)
+    except Exception:
+        pass
+    try:
+        profile = await service.profiles.active(issue.repo)
+        if profile is not None:
+            maintainers.update(profile.people.team)
+            maintainers.update(profile.people.review_identities)
     except Exception:
         pass
     extra_prs = await _extra_prs_for_issue(service, issue) if include_local_prs else []
@@ -193,8 +206,7 @@ async def _build_tracking_board(
 async def sync_repo_issues(service: Service, repo: str) -> list[IssueSnapshot]:
     """Fetch open issues from the forge, save snapshots, mark vanished issues closed,
     and ensure each open issue has at least a baseline heuristic evaluation."""
-    fresh = await service.a.forge.list_open_issues(repo)
-    open_numbers: set[int] = set()
+    fresh = await service.poller.poll_issues(repo)
     profile = await service.profiles.active(repo)
     goals = (
         await service.knowledge.stage_goals(repo, profile)
@@ -206,22 +218,6 @@ async def sync_repo_issues(service: Service, repo: str) -> list[IssueSnapshot]:
     }
     now = service.a.clock.now()
     for issue in fresh:
-        open_numbers.add(issue.number)
-        stored = await service.store.get_issue_snapshot(repo, issue.number)
-        # Preserve already-fetched comments & linked_prs when list_open_issues omits them.
-        if stored is not None:
-            preserved: dict[str, Any] = {}
-            if (
-                stored.comments
-                and not issue.comments
-                and stored.comments_count == issue.comments_count
-            ):
-                preserved["comments"] = stored.comments
-            if stored.linked_prs and not issue.linked_prs:
-                preserved["linked_prs"] = stored.linked_prs
-            if preserved:
-                issue = issue.model_copy(update=preserved)
-        await service.store.save_issue_snapshot(issue)
         ev = existing_evals.get(issue.number)
         if ev is None:
             ev = heuristic_issue_evaluation(issue, goals, now)
@@ -240,7 +236,6 @@ async def sync_repo_issues(service: Service, repo: str) -> list[IssueSnapshot]:
                 refreshed, goals, issue_haystack(issue, refreshed), now
             )
             await service.store.save_issue_evaluation(refreshed)
-    await service.store.mark_issues_closed(repo, open_numbers)
     return fresh
 
 
@@ -487,6 +482,7 @@ def build_router() -> APIRouter:
         issue = await service.store.get_issue_snapshot(repo, number)
         needs_fetch = (
             issue is None
+            or issue.state.upper() == "OPEN"
             or (issue.comments_count > 0 and not issue.comments)
             or (
                 is_tracking_issue(issue)
@@ -496,8 +492,33 @@ def build_router() -> APIRouter:
             )
         )
         if needs_fetch:
-            fresh = await service.a.forge.get_issue(repo, number)
+            try:
+                fresh = await service.a.forge.get_issue(repo, number)
+            except Exception as e:
+                log.warning("could not refresh %s#%s from forge: %s", repo, number, e)
+                fresh = None
             if fresh is not None:
+                # Preserve a comment the actuator just posted if the forge read lags.
+                if issue is not None and issue.comments:
+                    fresh_ids = {c.id for c in fresh.comments}
+                    cutoff = service.a.clock.now() - timedelta(seconds=120)
+                    recent_own = [
+                        c
+                        for c in issue.comments
+                        if c.id not in fresh_ids
+                        and parse_markers(c.body)
+                        and (c.created_at is None or c.created_at >= cutoff)
+                    ]
+                    if recent_own:
+                        merged_comments = [*fresh.comments, *recent_own]
+                        fresh = fresh.model_copy(
+                            update={
+                                "comments": merged_comments,
+                                "comments_count": max(
+                                    fresh.comments_count, len(merged_comments)
+                                ),
+                            }
+                        )
                 await service.store.save_issue_snapshot(fresh)
                 issue = fresh
         if issue is None:

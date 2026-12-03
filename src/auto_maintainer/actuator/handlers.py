@@ -71,6 +71,8 @@ from ..domain.snapshot import (
     FAILED_CONCLUSIONS,
     CheckRun,
     CiVerdict,
+    IssueComment,
+    IssueSnapshot,
     PrSnapshot,
     ci_verdict,
 )
@@ -654,6 +656,12 @@ async def _issue_label(
     if not labels:
         raise Noop("no known labels to add")
     await x.writer.add_labels(action.repo, action.number, labels)
+    stored = await x.store.get_issue_snapshot(action.repo, action.number)
+    if stored is not None:
+        merged = list(dict.fromkeys([*stored.labels, *labels]))
+        await x.store.save_issue_snapshot(
+            stored.model_copy(update={"labels": merged, "updated_at": x.clock.now()})
+        )
     return {"added": labels}
 
 
@@ -679,6 +687,45 @@ def _issue_participants(issue: Any) -> set[str]:
     return also
 
 
+async def _save_issue_after_comment(
+    x: ExecContext,
+    repo: str,
+    number: int,
+    comment_id: int,
+    body_text: str,
+    fallback: IssueSnapshot | None,
+) -> None:
+    """Refresh and persist the stored ``IssueSnapshot`` right after posting an issue
+    comment so tracking views reflect the reply immediately without waiting for a poll.
+    If the forge read lags behind the write, append the posted comment locally."""
+    fresh: IssueSnapshot | None = None
+    try:
+        fresh = await x.reader.get_issue(repo, number)
+    except Exception as e:
+        log.warning("could not refresh %s#%s after comment: %s", repo, number, e)
+    snap = fresh or await x.store.get_issue_snapshot(repo, number) or fallback
+    if snap is None:
+        return
+    if not any(c.id == comment_id for c in snap.comments):
+        now = x.clock.now()
+        posted = IssueComment(
+            id=comment_id,
+            author=x.acting_as or x.service_login,
+            body=body_text,
+            created_at=now,
+            updated_at=now,
+        )
+        comments = [*snap.comments, posted]
+        snap = snap.model_copy(
+            update={
+                "comments": comments,
+                "comments_count": max(snap.comments_count, len(comments)),
+                "updated_at": now,
+            }
+        )
+    await x.store.save_issue_snapshot(snap)
+
+
 async def _issue_comment(
     x: ExecContext,
     action: Action,
@@ -700,6 +747,9 @@ async def _issue_comment(
         also_mention=also,
     )
     ref = await x.writer.create_comment(action.repo, action.number, body)
+    await _save_issue_after_comment(
+        x, action.repo, action.number, ref.id, body.text, issue
+    )
     return {"comment_id": ref.id}
 
 
@@ -736,10 +786,16 @@ async def _issue_edit(
         also_mention=also,
     )
     await x.writer.update_issue(action.repo, action.number, title_pub, body_pub)
-    stored = await x.store.get_issue_snapshot(action.repo, action.number)
+    stored = await x.store.get_issue_snapshot(action.repo, action.number) or issue
     if stored is not None:
         await x.store.save_issue_snapshot(
-            stored.model_copy(update={"title": p.title, "body": p.body})
+            stored.model_copy(
+                update={
+                    "title": p.title,
+                    "body": p.body,
+                    "updated_at": x.clock.now(),
+                }
+            )
         )
     return {"title": p.title}
 

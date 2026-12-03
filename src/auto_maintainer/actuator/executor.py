@@ -199,7 +199,7 @@ class Actuator:
                         f"{record.post_as}'s GitHub sign-in cannot post here any more; "
                         "sign in again"
                     )
-                x = dataclasses.replace(x, writer=writer)
+                x = dataclasses.replace(x, writer=writer, acting_as=record.post_as)
                 if action.kind == ActionKind.PR_FIX:
                     publisher = (
                         await x.publisher_as(record.post_as) if x.publisher_as else None
