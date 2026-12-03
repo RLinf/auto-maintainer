@@ -37,6 +37,9 @@ class EventKind(StrEnum):
     PR_CLOSED = "pr.closed"
     PR_RECONCILED = "pr.reconciled"
     CHECKS_COMPLETED = "checks.completed"
+    CHECKS_UPDATED = "checks.updated"
+    """Non-completed checks appeared or changed state (for example, a fork PR
+    workflow held for approval or a rerun entering the runner queue)."""
     ISSUE_OPENED = "issue.opened"
     REPO_ADDED = "repo.added"
     REPO_FILES_CHANGED = "repo.files_changed"

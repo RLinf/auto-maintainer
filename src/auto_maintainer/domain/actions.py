@@ -323,6 +323,11 @@ class CommentUpsertPayload(_Payload):
 class ApproveRunsPayload(_Payload):
     run_ids: list[int] = Field(min_length=1)
     workflows: list[str] = Field(default_factory=list)
+    auto: bool = False
+    """Approved under ``ci.start.auto_approve`` rather than a person's manual
+    click or a manually armed merge schedule step."""
+    reason: str = Field(default="", max_length=500)
+    """Which ``ci.start.auto_approve`` condition matched, for audit records."""
 
 
 class RerunPayload(_Payload):

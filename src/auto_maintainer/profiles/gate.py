@@ -216,6 +216,22 @@ def owner_needed(current: RepoProfile | None, candidate: RepoProfile) -> bool:
     return review_automation(current.review) != review_automation(candidate.review)
 
 
+def ci_approver_needed(
+    current: RepoProfile | None, candidate: RepoProfile
+) -> str | None:
+    """The maintainer login whose own approval is required before ``candidate``
+    may merge, or ``None``: enabling or changing ``ci.start.auto_approve`` names
+    ``by`` as the person whose dashboard GitHub sign-in approves held workflow
+    runs, so only ``by`` themselves may approve a change delegating their token."""
+    after = candidate.ci.start.auto_approve
+    if not after.enabled or not after.by:
+        return None
+    before = current.ci.start.auto_approve if current is not None else None
+    if before is not None and before == after:
+        return None
+    return after.by
+
+
 def memory_change_ready(
     change: MemoryChange,
     knowledge_auto_merge: dict[str, bool],

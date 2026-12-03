@@ -21,7 +21,7 @@ import logging
 from ..domain.events import Event, EventKind
 from ..domain.memory import MemoryChange, MemoryChangeState, Tier, lock_path
 from ..domain.records import AuditEntry
-from ..profiles.gate import memory_change_ready, owner_needed
+from ..profiles.gate import ci_approver_needed, memory_change_ready, owner_needed
 from ..profiles.lock import parse_lock
 from ..profiles.service import finalize_lock_files
 from .context import ExecContext
@@ -64,6 +64,26 @@ async def _owner_waits(x: ExecContext, change: MemoryChange) -> str | None:
     )
 
 
+async def _ci_approver_waits(x: ExecContext, change: MemoryChange) -> str | None:
+    """Why ``change`` waits for the maintainer named in ``ci.start.auto_approve.by``,
+    or ``None``: enabling or changing automatic CI approval delegates that person's
+    GitHub sign-in, so they must approve the change themselves."""
+    for repo in change.repos:
+        lock = parse_lock(change.files.get(lock_path(repo)), "memory")
+        if lock is None:
+            continue
+        needed = ci_approver_needed(await x.profiles.active(repo), lock.to_profile())
+        if not needed:
+            continue
+        approvers = {login.lower() for login in change.approvals.get(repo, [])}
+        if needed.lower() not in approvers:
+            return (
+                f"enabling ci.start.auto_approve as {needed} on {repo} waits for "
+                f"{needed}'s own approval"
+            )
+    return None
+
+
 async def _try_merge(x: ExecContext, change: MemoryChange) -> MemoryChange:
     if change.state != MemoryChangeState.OPEN:
         return change
@@ -99,6 +119,10 @@ async def _try_merge(x: ExecContext, change: MemoryChange) -> MemoryChange:
     waits = await _owner_waits(x, change)
     if waits:
         log.info("memory change %s waits: %s", change.id, waits)
+        return change
+    ci_waits = await _ci_approver_waits(x, change)
+    if ci_waits:
+        log.info("memory change %s waits: %s", change.id, ci_waits)
         return change
 
     now = x.clock.now()

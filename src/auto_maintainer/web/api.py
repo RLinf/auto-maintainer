@@ -141,6 +141,7 @@ from ..domain.snapshot import (
     StarHistoryRaw,
 )
 from ..playbooks.base import author_is_team
+from ..playbooks.ci_automation import load_prior_failure
 from ..playbooks.ci_doctor import failing_checks
 from ..playbooks.evaluate import haystack, rubric_of
 from ..playbooks.hygiene import hygiene_key
@@ -2587,6 +2588,7 @@ def build_router() -> APIRouter:
                 pr,
                 profile.label_for("ci_gate") if profile else None,
                 profile.ci.start if profile else None,
+                prior=await load_prior_failure(service.store, repo, number),
             ).model_dump(mode="json"),
             "ci_failed": [c.name for c in failing_checks(pr, profile)]
             if profile
@@ -3172,7 +3174,10 @@ def build_router() -> APIRouter:
         ) or await service.store.get_snapshot(repo, number)
         if pr is None or pr.state != PrState.OPEN:
             raise HTTPException(409, f"{repo}#{number} is not open")
-        plan = plan_run_ci(pr, profile.label_for("ci_gate"), profile.ci.start)
+        prior = await load_prior_failure(service.store, repo, number)
+        plan = plan_run_ci(
+            pr, profile.label_for("ci_gate"), profile.ci.start, prior=prior
+        )
         if plan.state == "approval":
             # Approving runs the contributor's code on CI: it is the person's own.
             if not await service.can_post_as(user.login):

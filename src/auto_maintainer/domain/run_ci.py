@@ -30,11 +30,14 @@ is never rerun: a rerun replays the event it started from, labels and all.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .profile import CiStart
+from .ids import same_commit
+from .permissions import Permission
+from .profile import CiAutoApprove, CiPriority, CiStart
 from .snapshot import (
     FAILED_CONCLUSIONS,
     CheckConclusion,
@@ -43,6 +46,7 @@ from .snapshot import (
     CiVerdict,
     Mergeable,
     PrSnapshot,
+    ReviewEventState,
     ci_verdict,
 )
 
@@ -215,18 +219,193 @@ class RunCiPlan(BaseModel):
         return self.state in ("gated", "failed", "approval")
 
 
+class UnfinishedRun(BaseModel):
+    """One unfinished workflow run among a PR's newest runs, separating jobs
+    that actively occupy a runner (``in_progress``) from jobs queued waiting
+    for one (``queued``)."""
+
+    run_id: int
+    workflow: str
+    running_jobs: list[str] = Field(default_factory=list)
+    """Job names currently ``in_progress`` (occupying a CI machine)."""
+    queued_jobs: list[str] = Field(default_factory=list)
+    """Job names currently ``queued`` (pending, waiting for a CI machine)."""
+
+    @property
+    def is_running(self) -> bool:
+        return bool(self.running_jobs)
+
+    @property
+    def is_queued(self) -> bool:
+        return bool(self.queued_jobs)
+
+
+def unfinished_run_states(checks: list[CheckRun]) -> dict[int, UnfinishedRun]:
+    """The unfinished workflow runs among ``latest_checks(checks)`` (excluding
+    runs held for a maintainer's approval), keyed by run id, with each run's
+    ``in_progress`` and ``queued`` jobs separated."""
+    runs: dict[int, UnfinishedRun] = {}
+    for c in latest_checks(checks):
+        if (
+            c.run_id is None
+            or c.run_id <= 0
+            or c.status == CheckStatus.COMPLETED
+            or c.awaiting_approval
+        ):
+            continue
+        entry = runs.get(c.run_id)
+        if entry is None:
+            entry = UnfinishedRun(run_id=c.run_id, workflow=c.workflow or c.name)
+            runs[c.run_id] = entry
+        if c.status == CheckStatus.IN_PROGRESS:
+            entry.running_jobs.append(c.name)
+        else:
+            entry.queued_jobs.append(c.name)
+    return runs
+
+
 def unfinished_runs(checks: list[CheckRun]) -> dict[int, str]:
     """The workflow runs among ``checks`` that still run or wait for a runner, by run
     id, with their workflow's name: what holds CI machines. Runs GitHub holds for a
     maintainer's approval have not started and hold none."""
-    return {
-        c.run_id: c.workflow or c.name
-        for c in latest_checks(checks)
-        if c.run_id is not None
-        and c.run_id > 0
-        and c.status != CheckStatus.COMPLETED
-        and not c.awaiting_approval
-    }
+    return {rid: r.workflow for rid, r in unfinished_run_states(checks).items()}
+
+
+def failed_ci_key(repo: str, number: int) -> str:
+    """Where the store keeps a PR's most recent CI failure summary
+    (``PriorCiFailure``) so the next round knows what failed previously."""
+    return f"ci-failed:{repo}#{number}"
+
+
+class PriorCiFailure(BaseModel):
+    """Workflows and jobs that failed in a PR's previous CI round, kept across
+    commits so a rerun or new run after a fix knows which runs to prioritize."""
+
+    sha: str
+    workflows: list[str] = Field(default_factory=list)
+    jobs: list[str] = Field(default_factory=list)
+
+
+def _excluded_names(start: CiStart | None) -> tuple[set[str], set[str], set[str]]:
+    start = start or CiStart()
+    return (
+        {j.lower() for j in start.gate_jobs},
+        {j.lower() for j in start.summary_jobs},
+        {j.lower() for j in start.optional_checks},
+    )
+
+
+def _is_real_failure(check: CheckRun, start: CiStart | None = None) -> bool:
+    if check.status != CheckStatus.COMPLETED or not check.failed:
+        return False
+    gates, summaries, optional = _excluded_names(start)
+    return (
+        not _named(check, gates)
+        and not _named(check, summaries)
+        and not _named(check, optional)
+    )
+
+
+def failed_ci_from_checks(
+    pr: PrSnapshot, gate_label: str | None, start: CiStart | None = None
+) -> tuple[list[str], list[str]]:
+    """Sorted unique workflow names and job names of real failures at ``pr``'s
+    current head (excluding gate, summary, and optional checks)."""
+    view = ci_view(pr, gate_label, start)
+    workflows = sorted({c.workflow for c in view.failed if c.workflow})
+    jobs = sorted({c.name for c in view.failed if c.name})
+    return workflows, jobs
+
+
+def earlier_failed_in_checks(
+    checks: list[CheckRun], start: CiStart | None = None
+) -> tuple[set[str], set[str]]:
+    """Lowercased workflow and job names of failed checks from earlier runs or
+    attempts in ``checks`` that a newer run or attempt superseded (never the
+    current ``latest_checks``)."""
+    latest_ids = {id(c) for c in latest_checks(checks)}
+    workflows: set[str] = set()
+    jobs: set[str] = set()
+    for c in checks:
+        if id(c) in latest_ids or not _is_real_failure(c, start):
+            continue
+        if c.workflow:
+            workflows.add(c.workflow.lower())
+        if c.name:
+            jobs.add(c.name.lower())
+            jobs.add(c.name.lower().split(" / ")[-1])
+    return workflows, jobs
+
+
+def _prior_failed_sets(
+    checks: list[CheckRun],
+    prior: PriorCiFailure | None = None,
+    start: CiStart | None = None,
+) -> tuple[set[str], set[str]]:
+    workflows, jobs = earlier_failed_in_checks(checks, start)
+    if prior is not None:
+        workflows.update(w.lower() for w in prior.workflows if w)
+        for j in prior.jobs:
+            if j:
+                low = j.lower()
+                jobs.add(low)
+                jobs.add(low.split(" / ")[-1])
+    return workflows, jobs
+
+
+def _job_matches_any(name: str, names: set[str]) -> bool:
+    low = name.lower()
+    return low in names or low.split(" / ")[-1] in names
+
+
+def pending_failed_runs(
+    pr: PrSnapshot,
+    prior: PriorCiFailure | None = None,
+    start: CiStart | None = None,
+) -> list[UnfinishedRun]:
+    """Unfinished workflow runs on ``pr`` that correspond to a previously failed
+    workflow or job (from an earlier run/attempt at this head or from ``prior``)
+    and currently have at least one job ``queued`` waiting for a runner."""
+    failed_wfs, failed_jobs = _prior_failed_sets(pr.checks, prior, start)
+    if not failed_wfs and not failed_jobs:
+        return []
+    out = [
+        run
+        for run in unfinished_run_states(pr.checks).values()
+        if run.is_queued
+        and (
+            run.workflow.lower() in failed_wfs
+            or any(_job_matches_any(j, failed_jobs) for j in run.queued_jobs)
+        )
+    ]
+    return sorted(out, key=lambda r: r.run_id)
+
+
+def prioritize_run_order(
+    run_ids: Sequence[int],
+    checks: list[CheckRun],
+    prior: PriorCiFailure | None = None,
+    start: CiStart | None = None,
+) -> list[int]:
+    """Order ``run_ids`` with runs belonging to previously failed workflows or
+    jobs first, preserving numeric order within each group."""
+    failed_wfs, failed_jobs = _prior_failed_sets(checks, prior, start)
+    if not failed_wfs and not failed_jobs:
+        return sorted(set(run_ids))
+    by_run: dict[int, list[CheckRun]] = {}
+    for c in checks:
+        if c.run_id is not None:
+            by_run.setdefault(c.run_id, []).append(c)
+
+    def _is_prior(rid: int) -> bool:
+        for c in by_run.get(rid, []):
+            if c.workflow and c.workflow.lower() in failed_wfs:
+                return True
+            if c.name and _job_matches_any(c.name, failed_jobs):
+                return True
+        return False
+
+    return sorted(set(run_ids), key=lambda rid: (not _is_prior(rid), rid))
 
 
 def rerun_targets(checks: list[CheckRun]) -> list[RerunTarget]:
@@ -251,10 +430,16 @@ def rerun_targets(checks: list[CheckRun]) -> list[RerunTarget]:
 
 
 def plan_run_ci(
-    pr: PrSnapshot, gate_label: str | None, start: CiStart | None = None
+    pr: PrSnapshot,
+    gate_label: str | None,
+    start: CiStart | None = None,
+    *,
+    prior: PriorCiFailure | None = None,
 ) -> RunCiPlan:
     """What "Run CI" would do for ``pr`` now; ``gate_label`` is the label of the
-    profile's ``ci_gate`` role, if it has one, and ``start`` its ``ci.start``."""
+    profile's ``ci_gate`` role, if it has one, and ``start`` its ``ci.start``.
+    When ``prior`` names workflows or jobs that failed in the previous round,
+    those runs are ordered first in ``reruns`` and ``approve_runs``."""
     view = ci_view(pr, gate_label, start)
     if view.state == "gated":
         return RunCiPlan(state="gated", label=gate_label)
@@ -262,20 +447,279 @@ def plan_run_ci(
     stopped = stopped_runs(latest, start)
     reruns = [r for r in rerun_targets(latest) if r.run_id not in stopped]
     if reruns:
+        order = {
+            rid: idx
+            for idx, rid in enumerate(
+                prioritize_run_order(
+                    [r.run_id for r in reruns], pr.checks, prior, start
+                )
+            )
+        }
+        reruns.sort(key=lambda r: order.get(r.run_id, r.run_id))
         return RunCiPlan(state="failed", reruns=reruns)
     if view.state == "approval":
+        approve_ids = prioritize_run_order(
+            [c.run_id for c in view.held if c.run_id], pr.checks, prior, start
+        )
         return RunCiPlan(
             state="approval",
             waiting=sorted({c.workflow or c.name for c in view.held}),
             approve_url=next((c.details_url for c in view.held if c.details_url), None)
             or f"{pr.url}/checks",
-            approve_runs=sorted({c.run_id for c in view.held if c.run_id}),
+            approve_runs=approve_ids,
         )
     if view.state == "running":
         return RunCiPlan(state="running")
     if view.state == "passed":
         return RunCiPlan(state="passed")
     return RunCiPlan(state="none")
+
+
+# -- automatic approval of held fork workflows -----------------------------------------
+
+KNOWN_CONTRIBUTOR_ASSOCIATIONS = frozenset(
+    {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"}
+)
+"""Forge ``author_association`` values for established contributors; excludes
+first-time and unknown contributors (``FIRST_TIME_CONTRIBUTOR``, ``FIRST_TIMER``,
+``MANNEQUIN``, ``NONE``)."""
+
+
+def touches_workflow_files(paths: Sequence[str]) -> bool:
+    """Whether any changed path modifies GitHub Actions workflows or composite
+    actions (``.github/workflows/`` or ``.github/actions/``)."""
+    for raw in paths:
+        norm = raw.lstrip("/").lower()
+        if norm.startswith((".github/workflows/", ".github/actions/")) or norm in (
+            ".github/workflows",
+            ".github/actions",
+        ):
+            return True
+    return False
+
+
+def head_approved_by_review(
+    pr: PrSnapshot, reviewer_permissions: dict[str, Permission]
+) -> bool:
+    """Whether a human reviewer with at least ``write`` permission has an active
+    ``APPROVED`` review on ``pr.head_sha`` (not superseded by a later
+    ``CHANGES_REQUESTED`` or ``DISMISSED`` review from the same reviewer)."""
+    latest: dict[str, tuple[object, ReviewEventState, str | None]] = {}
+    for r in pr.reviews:
+        if r.state in (ReviewEventState.PENDING, ReviewEventState.COMMENTED):
+            continue
+        prev = latest.get(r.author)
+        if prev is None or (
+            r.submitted_at is not None
+            and (prev[0] is None or r.submitted_at >= prev[0])  # type: ignore[operator]
+        ):
+            latest[r.author] = (r.submitted_at, r.state, r.commit_sha)
+    for author, (_, state, sha) in latest.items():
+        if (
+            state == ReviewEventState.APPROVED
+            and not author.lower().endswith("[bot]")
+            and same_commit(sha, pr.head_sha)
+            and reviewer_permissions.get(author, Permission.NONE).at_least(
+                Permission.WRITE
+            )
+        ):
+            return True
+    return False
+
+
+class AutoApproveFacts(BaseModel):
+    """Verified facts used to judge whether held fork workflow runs on a PR may
+    be approved automatically under ``ci.start.auto_approve``."""
+
+    author_is_team: bool = False
+    scheduled: bool = False
+    pr_approved_once: bool = False
+    """A maintainer previously approved held CI on this PR manually (executed
+    ``ci.approve_run`` with ``auto=False``) or manually armed it."""
+    head_approved: bool = False
+    """A maintainer approved this exact head commit (active write-access
+    ``APPROVED`` review at ``head_sha``), manually approved CI at this head,
+    pushed this head via ``pr.fix``, or manually armed it at this head."""
+
+
+class AutoApproveDecision(BaseModel):
+    allowed: bool
+    reason: str = ""
+    matched: str | None = None
+
+
+def evaluate_ci_auto_approve(
+    pr: PrSnapshot, config: CiAutoApprove, facts: AutoApproveFacts
+) -> AutoApproveDecision:
+    """Decide whether ``pr``'s held workflow runs may be approved automatically
+    under ``config`` and verified ``facts``."""
+    if not config.enabled:
+        return AutoApproveDecision(
+            allowed=False, reason="ci.start.auto_approve is disabled"
+        )
+    if not config.by:
+        return AutoApproveDecision(
+            allowed=False, reason="ci.start.auto_approve.by is not set"
+        )
+    if not config.when:
+        return AutoApproveDecision(
+            allowed=False, reason="ci.start.auto_approve.when names no conditions"
+        )
+    if config.scheduled_only and not facts.scheduled:
+        return AutoApproveDecision(
+            allowed=False, reason="PR is not in the merge schedule"
+        )
+    if not config.allow_workflow_changes and touches_workflow_files(pr.paths):
+        return AutoApproveDecision(
+            allowed=False,
+            reason="PR modifies .github/workflows/ or .github/actions/; manual approval required",
+        )
+    for condition in config.when:
+        if condition == "known_contributor" and (
+            facts.author_is_team
+            or pr.author_association.upper() in KNOWN_CONTRIBUTOR_ASSOCIATIONS
+        ):
+            who = (
+                "team member" if facts.author_is_team else pr.author_association.lower()
+            )
+            return AutoApproveDecision(
+                allowed=True,
+                matched="known_contributor",
+                reason=f"author {pr.author} is a known contributor ({who})",
+            )
+        if condition == "head_approved" and facts.head_approved:
+            return AutoApproveDecision(
+                allowed=True,
+                matched="head_approved",
+                reason=f"head {pr.head_sha[:7]} was approved by a maintainer",
+            )
+        if condition == "pr_approved_once" and facts.pr_approved_once:
+            return AutoApproveDecision(
+                allowed=True,
+                matched="pr_approved_once",
+                reason=f"PR #{pr.number} was previously approved by a maintainer",
+            )
+    return AutoApproveDecision(
+        allowed=False,
+        reason="none of the configured ci.start.auto_approve conditions hold",
+    )
+
+
+# -- failed-CI runner priority and preemption ------------------------------------------
+
+
+class PreemptCandidate(BaseModel):
+    """One open PR's CI and scheduling state for failed-CI preemption planning."""
+
+    pr: PrSnapshot
+    scheduled: bool = False
+    active_turn: bool = False
+    position: float | None = None
+    pending_failed: list[UnfinishedRun] = Field(default_factory=list)
+    """Previously failed runs on this PR that are currently queued waiting for
+    a runner."""
+    unfinished: dict[int, UnfinishedRun] = Field(default_factory=dict)
+    """All unfinished workflow runs on this PR (running or queued)."""
+
+    @property
+    def has_running(self) -> bool:
+        return any(r.is_running for r in self.unfinished.values())
+
+
+class PreemptTarget(BaseModel):
+    """Another PR whose unfinished workflow runs should be cancelled so
+    ``for_pr``'s pending previously-failed CI gets runners."""
+
+    pr: PrSnapshot
+    run_ids: list[int]
+    workflows: list[str]
+    for_pr: int
+    for_workflows: list[str]
+    reason: str
+
+
+def priority_eligible(
+    pr: PrSnapshot,
+    scheduled: bool,
+    config: CiPriority,
+    gate_label: str | None = None,
+) -> bool:
+    """Whether ``pr`` is eligible for failed-CI runner priority under ``config``."""
+    if not config.enabled:
+        return False
+    if config.scope == "scheduled":
+        return scheduled
+    if config.scope == "labeled":
+        if scheduled:
+            return True
+        labels = (
+            set(config.labels)
+            if config.labels
+            else ({gate_label} if gate_label else set())
+        )
+        return bool(labels & set(pr.labels))
+    return True
+
+
+def _priority_key(candidate: PreemptCandidate) -> tuple[int, float, int]:
+    """Lower tuple means higher priority. Deterministic tie-breaking by PR
+    number prevents two eligible PRs from cancelling each other."""
+    tier = 0 if candidate.active_turn else (1 if candidate.scheduled else 2)
+    pos = candidate.position if candidate.position is not None else float("inf")
+    return (tier, pos, candidate.pr.number)
+
+
+def plan_ci_preemption(
+    subject: PreemptCandidate,
+    others: Sequence[PreemptCandidate],
+    config: CiPriority,
+    gate_label: str | None = None,
+) -> list[PreemptTarget]:
+    """Decide which other PRs' unfinished runs to cancel so ``subject``'s
+    pending previously-failed CI runs can obtain runners.
+
+    Returns an empty list when ``config`` is disabled, ``subject`` is not
+    eligible under ``config.scope``, ``subject`` has no previously failed run
+    currently ``queued`` waiting for a runner, or no other PR is currently
+    occupying a CI machine (``in_progress``). Never cancels a PR holding a
+    higher-or-equal priority merge turn or priority retry.
+    """
+    if not priority_eligible(subject.pr, subject.scheduled, config, gate_label):
+        return []
+    if not subject.pending_failed:
+        return []
+    peers = [o for o in others if o.pr.number != subject.pr.number and o.unfinished]
+    if not any(o.has_running for o in peers):
+        return []
+    for_workflows = sorted({r.workflow for r in subject.pending_failed})
+    wf_text = ", ".join(for_workflows)
+    subject_key = _priority_key(subject)
+    targets: list[PreemptTarget] = []
+    for other in sorted(peers, key=lambda o: o.pr.number):
+        if other.scheduled and not config.preempt_scheduled:
+            continue
+        other_key = _priority_key(other)
+        if other.active_turn and subject_key >= other_key:
+            continue
+        if other.pending_failed and subject_key >= other_key:
+            continue
+        run_ids = sorted(other.unfinished)
+        workflows = sorted({r.workflow for r in other.unfinished.values()})
+        state_desc = "running" if other.has_running else "queued"
+        targets.append(
+            PreemptTarget(
+                pr=other.pr,
+                run_ids=run_ids,
+                workflows=workflows,
+                for_pr=subject.pr.number,
+                for_workflows=for_workflows,
+                reason=(
+                    f"yielding CI runners ({state_desc}) to #{subject.pr.number}'s "
+                    f"pending previously failed CI ({wf_text})"
+                ),
+            )
+        )
+    return targets
 
 
 class ServicePrCi(BaseModel):

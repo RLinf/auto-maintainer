@@ -19,6 +19,7 @@ from __future__ import annotations
 from .auto_schedule import AutoSchedule
 from .base import Playbook
 from .calibrate import Calibrate
+from .ci_automation import CiAutomation
 from .ci_doctor import CiDoctor
 from .ci_rules import CiRulesPlaybook
 from .commands import Commands
@@ -64,6 +65,7 @@ def all_playbooks() -> list[Playbook]:
         Calibrate(),
         LearnFromRejection(),
         Hygiene(),
+        CiAutomation(),
         CiDoctor(),
         MergePlaybook(),
         AutoSchedule(),

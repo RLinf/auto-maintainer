@@ -306,6 +306,70 @@ class RunnerGroup(_Section):
     daily_budget: int | None = None
 
 
+CiApproveCondition = Literal[
+    "known_contributor",
+    "pr_approved_once",
+    "head_approved",
+]
+"""Trust conditions under which ``ci.start.auto_approve`` may approve a fork
+PR's held workflow runs without a manual click."""
+
+
+class CiAutoApprove(_Section):
+    """Repository-level policy for automatically approving GitHub Actions
+    workflow runs held for a maintainer on fork PRs (design 5.5).
+
+    Off by default (manual approval). Enabling it delegates ``by``'s dashboard
+    GitHub sign-in to approve held runs that match at least one condition in
+    ``when``; ``by`` must maintain the repository, approve the profile change
+    themselves, and stay signed in. PRs that modify ``.github/workflows/`` or
+    ``.github/actions/`` still wait for manual approval unless
+    ``allow_workflow_changes`` is set.
+    """
+
+    enabled: bool = False
+    by: str | None = None
+    """Maintainer whose dashboard GitHub sign-in approves eligible held runs."""
+    when: list[CiApproveCondition] = Field(default_factory=list)
+    """Conditions that allow automatic approval (any match suffices; empty
+    approves nothing)."""
+    scheduled_only: bool = False
+    """When true, auto-approve only PRs in the merge schedule; when false, also
+    cover unscheduled open PRs (such as after a fix PR merges into the branch)."""
+    allow_workflow_changes: bool = False
+    """Whether a PR that modifies ``.github/workflows/`` or ``.github/actions/``
+    may be auto-approved; false by default to keep workflow edits manual."""
+
+
+CiPriorityScope = Literal["scheduled", "labeled", "all"]
+
+
+class CiPriority(_Section):
+    """Prioritize retriggered runs of previously failed CI when CI runners are
+    busy (design 5.5).
+
+    Off by default; conservative when enabled (``scope: scheduled`` by default,
+    preempting only unscheduled PRs' runs unless ``preempt_scheduled`` is true).
+    When an eligible PR's previously failed workflow or job enters ``queued``
+    (pending for a runner) while other PRs occupy CI machines, the service emits
+    ``ci.cancel`` for lower-priority PRs' unfinished runs (governed by
+    ``policy[ci.cancel]``).
+    """
+
+    enabled: bool = False
+    scope: CiPriorityScope = "scheduled"
+    """Which PRs may preempt other PRs when their previously failed CI is
+    pending: ``scheduled`` (default), ``labeled`` (scheduled PRs or PRs with a
+    label in ``labels``, defaulting to the ``ci_gate`` role label), or ``all``."""
+    labels: list[str] = Field(default_factory=list)
+    """Labels that make a PR eligible when ``scope`` is ``labeled``; empty falls
+    back to the repository's ``ci_gate`` role label."""
+    preempt_scheduled: bool = False
+    """Whether a priority PR may also cancel lower-priority scheduled PRs'
+    unfinished runs (never an active merge turn of higher or equal priority);
+    cancelled scheduled runs are recorded so their own turn reruns them."""
+
+
 class CiStart(_Section):
     """How the repository's CI starts and what its jobs mean (design 5.5, merge
     scheduling): written by its maintainers, or drafted by ``playbooks/ci_rules.py``
@@ -327,6 +391,8 @@ class CiStart(_Section):
     """How long a scheduled PR's CI may take to start before an agent looks into why."""
     run_minutes: int = 180
     """How long it may run before an agent looks into why."""
+    auto_approve: CiAutoApprove = Field(default_factory=CiAutoApprove)
+    """Configurable automatic approval of held fork PR workflow runs (off by default)."""
 
 
 class Ci(_Section):
@@ -345,6 +411,7 @@ class Ci(_Section):
     when no flake pattern matches; ``patterns``, only the flake patterns, so no
     agent reads a log before the root cause."""
     start: CiStart = Field(default_factory=CiStart)
+    priority: CiPriority = Field(default_factory=CiPriority)
 
 
 class Arming(_Section):

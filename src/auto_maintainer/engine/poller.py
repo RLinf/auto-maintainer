@@ -154,6 +154,36 @@ def diff_snapshots(
                 **base,
             )
         )
+    updated_active = [
+        c
+        for c in new.checks
+        if c.status != CheckStatus.COMPLETED
+        and (
+            c.id not in before
+            or before[c.id].status != c.status
+            or before[c.id].conclusion != c.conclusion
+        )
+    ]
+    if updated_active:
+        events.append(
+            Event(
+                kind=EventKind.CHECKS_UPDATED,
+                payload={
+                    "held": [c.id for c in updated_active if c.awaiting_approval],
+                    "queued": [
+                        c.id
+                        for c in updated_active
+                        if not c.awaiting_approval and c.status == CheckStatus.QUEUED
+                    ],
+                    "running": [
+                        c.id
+                        for c in updated_active
+                        if c.status == CheckStatus.IN_PROGRESS
+                    ],
+                },
+                **base,
+            )
+        )
     return events
 
 

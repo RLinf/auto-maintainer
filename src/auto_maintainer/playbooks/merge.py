@@ -103,6 +103,7 @@ from ..domain.records import ActionRecord, ActionStatus, RootCause
 from ..domain.run_ci import (
     ci_view,
     latest_checks,
+    prioritize_run_order,
     rerun_targets,
     stopped_runs,
     unfinished_runs,
@@ -116,6 +117,12 @@ from ..domain.snapshot import (
 )
 from ..domain.workflows import never_run
 from .base import Playbook, PlaybookContext, PlaybookResult, Wait
+from .ci_automation import (
+    auto_approve_action,
+    load_prior_failure,
+    preemption_actions,
+    update_prior_failure,
+)
 from .ci_doctor import (
     explained,
     failing_checks,
@@ -130,6 +137,7 @@ from .prompts import schema_hint, untrusted
 
 WAIT_KINDS = [
     EventKind.CHECKS_COMPLETED,
+    EventKind.CHECKS_UPDATED,
     EventKind.PR_REVIEW_SUBMITTED,
     EventKind.PR_SYNCHRONIZED,
     EventKind.PR_LABELED,
@@ -891,6 +899,11 @@ class MergePlaybook(Playbook):
                 state.retry = False
         view = ci_view(pr, profile.label_for("ci_gate"), profile.ci.start)
         start = profile.ci.start
+        prior = (
+            await update_prior_failure(ctx.store, pr, profile)
+            if profile.ci.priority.enabled
+            else await load_prior_failure(ctx.store, pr.repo, pr.number)
+        )
         if view.state == "gated" and view.label:
             action = step(
                 ActionKind.LABEL_CI_GATE,
@@ -911,7 +924,9 @@ class MergePlaybook(Playbook):
             self._started(state, pr, now)
             approved = await self._approved_runs(ctx, pr)
             held = [c for c in view.held if c.run_id and c.run_id not in approved]
-            runs = sorted({c.run_id for c in held if c.run_id})
+            runs = prioritize_run_order(
+                [c.run_id for c in held if c.run_id], pr.checks, prior, start
+            )
             workflows = sorted({c.workflow or c.name for c in (held or view.held)})
             if not runs:
                 state.approval_needed = False
@@ -921,6 +936,32 @@ class MergePlaybook(Playbook):
                     wait=wait.model_copy(update={"seconds": start.start_minutes * 60}),
                     result={"phase": "starting"},
                 )
+            if arm.auto or arm.unseen:
+                auto_action, auto_decision = await auto_approve_action(
+                    ctx,
+                    profile,
+                    pr,
+                    runs,
+                    workflows,
+                    arm=arm,
+                    prior=prior,
+                    require_auto_level=True,
+                )
+                if auto_action is not None:
+                    state.approval_needed = False
+                    detail = (
+                        "auto-approving "
+                        + ", ".join(workflows)
+                        + f" ({auto_decision.reason})"
+                    )
+                    await self._set(ctx, profile, info, pr, state, "starting", detail)
+                    return PlaybookResult(
+                        actions=[auto_action],
+                        wait=wait.model_copy(
+                            update={"seconds": start.start_minutes * 60}
+                        ),
+                        result={"phase": "starting"},
+                    )
             # Proposed to the scheduler either way; the pipeline approves it as them
             # only on an arm they made by hand at code they saw, so otherwise it
             # waits for them to approve running a fork's code as themselves.
@@ -1034,15 +1075,17 @@ class MergePlaybook(Playbook):
                 ),
             )
         minutes = (now - since).total_seconds() / 60
-        actions = []
+        actions: list[Action] = []
+        if phase == "running" and profile.ci.priority.enabled:
+            actions += await preemption_actions(ctx, profile, pr, prior=prior)
         skipped = await self._never_reported(ctx, pr, info, state, pending)
         if skipped:
             # A required check whose workflow skips this PR: no wait brings it.
             if not state.finding:
                 state.finding = skipped
-                actions = [self._tell(pr, arm, "merge.stalled", skipped)]
+                actions.append(self._tell(pr, arm, "merge.stalled", skipped))
         elif minutes >= limit:
-            actions = await self._look_into(
+            actions += await self._look_into(
                 ctx, profile, pr, arm, state, what, minutes, step
             )
         detail = state.finding or ("" if phase == "running" else what)
@@ -2563,6 +2606,7 @@ class MergePlaybook(Playbook):
             (r.post_as or "").lower() == arm.armed_by.lower()
             and same_commit(r.action.head_sha, pr.head_sha)
             and bool(r.action.payload.get("run_ids"))
+            and not r.action.payload.get("auto")
             for r in records
         )
 
