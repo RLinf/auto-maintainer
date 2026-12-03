@@ -1510,12 +1510,11 @@ export function helpTopicFor(pathname: string, search = ""): string | null {
   }
   const byPage: Record<string, string> = {
     "/prs": "find-prs",
-    "/issues": "approvals",
+    "/issues": "issues",
     "/merge": "merge-schedule",
     "/ci": "ci",
     "/repos": "add-repo",
     "/inbox": "approvals",
-    "/issues": "issues",
     "/questions": "questions",
     "/memory": "memory",
     "/agents": "usage",
