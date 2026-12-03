@@ -22,6 +22,7 @@ import { Fragment, useState } from "react";
 import { AgentPicker, agentName } from "./agentPicker";
 import { ApiError, api, type AgentJob, type ChatMessage, type JobStep, type ReviewTalkState } from "./api";
 import { ErrorBox, GrowingTextarea, StopButton } from "./components";
+import { MessageBubble } from "./copy";
 import { useProposals, useQuestions } from "./data";
 import { useT } from "./i18n";
 import { Icon } from "./icons";
@@ -175,22 +176,22 @@ export function ReviewTalk({ job, me, active }: { job: AgentJob; me: string; act
             </span>
           )}
           {m.role === "user" ? (
-            <div className="bubble user">
-              <span className="small" style={{ display: "block", opacity: 0.75 }}>
-                {m.author === me ? t("you") : m.author}
-                {m.while_running && ` · ${t("sent while it reviewed")}`}
-              </span>
+            <MessageBubble
+              role="user"
+              text={m.text}
+              meta={
+                <>
+                  {m.author === me ? t("you") : m.author}
+                  {m.while_running && ` · ${t("sent while it reviewed")}`}
+                </>
+              }
+            >
               {m.text}
-            </div>
+            </MessageBubble>
           ) : (
-            <div className="bubble assistant">
-              {m.runtime && (
-                <span className="small muted" style={{ display: "block", marginBottom: 2 }}>
-                  {agentName(m.runtime)}
-                </span>
-              )}
+            <MessageBubble role="assistant" text={m.text} meta={m.runtime ? agentName(m.runtime) : undefined}>
               <Markdown text={m.text} className="chat-md" />
-            </div>
+            </MessageBubble>
           )}
           {m.role !== "user" && draft && m.proposals.includes(draft) && (
             <span className="small" style={{ color: "var(--ok)" }}>
@@ -214,7 +215,11 @@ export function ReviewTalk({ job, me, active }: { job: AgentJob; me: string; act
           {m.run_id && m.role !== "user" && <TurnStepsLink jobId={job.id} run={m.run_id} />}
         </Fragment>
       ))}
-      {showPending && <div className="bubble user">{pendingText}</div>}
+      {showPending && (
+        <MessageBubble role="user" text={pendingText}>
+          {pendingText}
+        </MessageBubble>
+      )}
       {last?.role === "user" && last.while_running && listening && !send.isPending && (
         <span className="small muted">{t("The agent has your message; the review it finishes answers it.")}</span>
       )}

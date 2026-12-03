@@ -4,6 +4,7 @@
 // opens next time.
 
 import { useState } from "react";
+import { clampPanelWidth, resizeGestureAction } from "./chatSelection";
 import { useT } from "./i18n";
 import { Icon } from "./icons";
 
@@ -37,23 +38,60 @@ export function usePanelLayout(key: string, width: number, min: number) {
     setLayout(next);
     keep(key, next);
   };
-  // Dragging the left edge sets the width, up to all but a strip of the page.
+  // Dragging the left edge horizontally sets the width, up to all but a strip of the page.
+  // Waits for a horizontal drag past a small threshold so a stray click or vertical text
+  // selection near the panel edge never hijacks the pointer.
   const startResize = (e: React.PointerEvent) => {
-    e.preventDefault();
+    if (e.button !== 0) return;
     const handle = e.currentTarget as HTMLElement;
-    handle.setPointerCapture(e.pointerId);
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let dragging = false;
     let w = layout.width;
+    const stop = (save: boolean) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+      document.body.classList.remove("panel-resizing");
+      try {
+        if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
+      } catch {
+        // Pointer capture may already be released.
+      }
+      if (save) keep(key, { mode: "panel", width: w });
+    };
     const move = (ev: PointerEvent) => {
-      w = Math.round(Math.min(window.innerWidth - 48, Math.max(min, window.innerWidth - 12 - ev.clientX)));
+      if (ev.pointerId !== pointerId) return;
+      if (!dragging) {
+        const gesture = resizeGestureAction(ev.clientX - startX, ev.clientY - startY);
+        if (gesture === "wait") return;
+        if (gesture === "cancel") {
+          stop(false);
+          return;
+        }
+        dragging = true;
+        document.body.classList.add("panel-resizing");
+        try {
+          handle.setPointerCapture?.(pointerId);
+        } catch {
+          // Some environments do not support capture after pointerdown; window listeners still track it.
+        }
+      }
+      w = clampPanelWidth(ev.clientX, window.innerWidth, min);
       setLayout((l) => ({ ...l, width: w }));
     };
-    const up = () => {
-      handle.removeEventListener("pointermove", move);
-      handle.removeEventListener("pointerup", up);
-      keep(key, { mode: "panel", width: w });
+    const up = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      stop(dragging);
     };
-    handle.addEventListener("pointermove", move);
-    handle.addEventListener("pointerup", up);
+    const cancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      stop(false);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
   };
   const flat = layout.mode === "flat";
   return {

@@ -13,6 +13,7 @@ import {
   type RefObject,
 } from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
+import { isNearBottom, shouldFollowBottom } from "./chatSelection";
 import { Icon, type IconName } from "./icons";
 import { applyPopoverLayout } from "./popover";
 import { enterView, previewViewEntry, readSavedView, saveView, type ViewId } from "./viewState";
@@ -343,21 +344,35 @@ export function useHotkey(key: string, handler: (e: KeyboardEvent) => void, enab
 // ---- skeleton ------------------------------------------------------------------------------
 
 /** Keeps the scrolling box ``ref`` at its bottom while its content grows (new steps, or
- * text streaming into one) as long as the reader is at the bottom. Scrolling up to read
- * stops it; scrolling back down resumes it. Returns ``stick``, which scrolls to the bottom
- * and resumes following, for when the reader acts (sends a message). */
+ * text streaming into one) as long as the reader is at the bottom and is not selecting
+ * text inside it. Scrolling up or selecting text pauses it; scrolling back down and
+ * clearing the selection resumes it. Returns ``stick``, which scrolls to the bottom and
+ * resumes following, for when the reader acts (sends a message). */
 export function useFollowBottom(ref: RefObject<HTMLElement | null>): () => void {
   const following = useRef(true);
+  const selecting = useRef(false);
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     const onScroll = () => {
-      following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+      following.current = isNearBottom(el);
+    };
+    const onPointerDown = () => {
+      selecting.current = true;
+    };
+    const onPointerEnd = () => {
+      selecting.current = false;
     };
     const follow = () => {
-      if (following.current) el.scrollTop = el.scrollHeight;
+      if (shouldFollowBottom(el, following.current, selecting.current)) {
+        el.scrollTop = el.scrollHeight;
+      }
     };
     el.addEventListener("scroll", onScroll, { passive: true });
+    el.addEventListener("pointerdown", onPointerDown, { passive: true });
+    window.addEventListener("pointerup", onPointerEnd, { passive: true });
+    window.addEventListener("pointercancel", onPointerEnd, { passive: true });
+    window.addEventListener("blur", onPointerEnd);
     const changes = new MutationObserver(follow);
     changes.observe(el, { childList: true, subtree: true, characterData: true });
     const resizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(follow);
@@ -365,6 +380,11 @@ export function useFollowBottom(ref: RefObject<HTMLElement | null>): () => void 
     follow();
     return () => {
       el.removeEventListener("scroll", onScroll);
+      el.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("pointerup", onPointerEnd);
+      window.removeEventListener("pointercancel", onPointerEnd);
+      window.removeEventListener("blur", onPointerEnd);
+      selecting.current = false;
       changes.disconnect();
       resizes?.disconnect();
     };
