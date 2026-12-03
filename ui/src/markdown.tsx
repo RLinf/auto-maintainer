@@ -14,6 +14,8 @@
 import katex from "katex";
 import { Marked, type TokenizerExtension, type RendererExtension } from "marked";
 import { createElement, Fragment, type ReactNode, useMemo } from "react";
+import { codeBlockCopyText } from "./chatSelection";
+import { CopyButton } from "./copy";
 
 const marked = new Marked({ gfm: true, breaks: true, async: false });
 
@@ -286,11 +288,7 @@ function convert(node: Node, key: string): ReactNode {
     case "pre": {
       const code = el.querySelector(":scope > code");
       const lang = /language-([\w+-]+)/.exec(code?.className ?? "")?.[1];
-      return (
-        <pre key={key} className="md-code" data-lang={lang}>
-          <code>{(code ?? el).textContent}</code>
-        </pre>
-      );
+      return <CodeBlock key={key} code={(code ?? el).textContent ?? ""} lang={lang} />;
     }
     case "table":
       return (
@@ -306,6 +304,21 @@ function convert(node: Node, key: string): ReactNode {
     default:
       return createElement(tag, p, kids());
   }
+}
+
+/** A fenced/preformatted code block with a non-selectable header bar and Copy button. */
+function CodeBlock({ code, lang }: { code: string; lang?: string }) {
+  return (
+    <div className="md-code-wrap">
+      <div className="md-code-bar">
+        <span className="md-code-lang">{lang ?? ""}</span>
+        <CopyButton text={codeBlockCopyText(code)} className="md-code-copy" showLabel />
+      </div>
+      <pre className="md-code" data-lang={lang}>
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
 }
 
 /** ``text``'s Markdown and HTML as elements, built from the allowlist above. */
