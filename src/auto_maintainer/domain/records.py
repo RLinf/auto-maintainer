@@ -356,6 +356,19 @@ class ChatRequest(BaseModel):
     id: str = Field(default_factory=lambda: new_id("req"))
 
 
+class ChatAttachment(BaseModel):
+    """A file attached to a conversation message, stored per thread on disk and
+    mounted read-only into the chat agent's run."""
+
+    id: str = Field(default_factory=lambda: new_id("att"))
+    name: str
+    """Sanitized filename, stored under ``chat-attachments/<thread>/<id>/<name>``."""
+    content_type: str = "application/octet-stream"
+    size: int = 0
+    redacted: bool = False
+    """Whether patterns matching credentials were removed from the file before saving."""
+
+
 class ChatMessage(BaseModel):
     thread_id: str
     role: str
@@ -363,6 +376,8 @@ class ChatMessage(BaseModel):
     text: str
     author: str | None = None
     """Who wrote a ``user`` message, in a conversation several people share."""
+    attachments: list[ChatAttachment] = Field(default_factory=list)
+    """Files attached to a ``user`` message."""
     proposals: list[str] = Field(default_factory=list)
     """Actions proposed in this message (or, about a review, the draft it revised),
     by action id."""

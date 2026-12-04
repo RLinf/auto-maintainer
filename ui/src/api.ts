@@ -18,13 +18,15 @@ const CSRF_REFUSED = "missing or wrong CSRF token";
 
 async function send(method: string, path: string, body?: unknown): Promise<Response> {
   const headers: Record<string, string> = { Accept: "application/json" };
-  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const isBlob = typeof Blob !== "undefined" && body instanceof Blob;
+  if (isBlob) headers["Content-Type"] = body.type || "application/octet-stream";
+  else if (body !== undefined) headers["Content-Type"] = "application/json";
   if (method !== "GET" && path.startsWith("/api/")) headers["X-AM-CSRF"] = cookie("am_csrf");
   return fetch(path, {
     method,
     headers,
     credentials: "same-origin",
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body: body === undefined ? undefined : isBlob ? body : JSON.stringify(body),
   });
 }
 
@@ -63,6 +65,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 export const api = {
   get: <T>(path: string) => request<T>("GET", path),
   post: <T>(path: string, body: unknown = {}) => request<T>("POST", path, body),
+  upload: <T>(path: string, file: Blob) => request<T>("POST", path, file),
   put: <T>(path: string, body: unknown = {}) => request<T>("PUT", path, body),
   patch: <T>(path: string, body: unknown = {}) => request<T>("PATCH", path, body),
   del: <T>(path: string) => request<T>("DELETE", path),
@@ -1242,6 +1245,14 @@ export interface ChatThread {
   created_at: string;
 }
 
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  content_type: string;
+  size: number;
+  redacted?: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   thread_id: string;
@@ -1249,6 +1260,8 @@ export interface ChatMessage {
   text: string;
   /** Who wrote a user message, in a conversation several people share. */
   author?: string | null;
+  /** Files attached to a user message. */
+  attachments?: ChatAttachment[];
   proposals: string[];
   changes?: string[];
   /** Jobs the answer started, by the id of their request. */
