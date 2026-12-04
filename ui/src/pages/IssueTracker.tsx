@@ -43,6 +43,15 @@ function shortPrRef(pr: LinkedPr, issueRepo: string): string {
   return pr.repo.toLowerCase() === issueRepo.toLowerCase() ? `#${pr.number}` : `${pr.repo}#${pr.number}`;
 }
 
+function commentPreview(body: string): string {
+  const lines = body
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith(">"));
+  const joined = (lines.length ? lines : [body.trim()]).join(" ").replace(/\s+/g, " ").trim();
+  return joined.length > 120 ? `${joined.slice(0, 120)}…` : joined;
+}
+
 function PrChip({ pr, issueRepo }: { pr: LinkedPr; issueRepo: string }) {
   const t = useT();
   const state = pr.state.toUpperCase();
@@ -73,6 +82,7 @@ export function IssueTracker({
   base,
   agent,
   keys,
+  triaging = false,
 }: {
   board: TrackingBoard;
   issueBody: string;
@@ -80,15 +90,19 @@ export function IssueTracker({
   base: string;
   agent: string;
   keys: string[][];
+  triaging?: boolean;
 }) {
   const t = useT();
   const toast = useToast();
   const s = board.summary;
 
   const [tab, setTab] = useState<"inbox" | "board" | "contributors" | "raw">(
-    s.pending_comments > 0 ? "inbox" : "board",
+    s.pending_comments > 0 || (s.low_priority_comments ?? 0) > 0 ? "inbox" : "board",
   );
   const [showAllComments, setShowAllComments] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const [lowSectionOpen, setLowSectionOpen] = useState(true);
+  const [expandedLowIds, setExpandedLowIds] = useState<Set<number>>(() => new Set());
 
   // Task board filters
   const [statusFilter, setStatusFilter] = useState<string>("all");
@@ -147,6 +161,21 @@ export function IssueTracker({
       api.post<{ edit_proposal_id: string | null; reply_proposal_id: string | null }>(`${base}/tasks/apply`, {
         operations: payload.operations.map(({ _label: _, ...op }) => op),
         reply_body: payload.reply_body ?? "",
+      }),
+    keys,
+  );
+
+  const resolveComments = useAct(
+    (payload: { comment_ids: number[]; resolved: boolean }) =>
+      api.post<{ comment_ids: number[]; count: number; resolved: boolean }>(`${base}/comments/resolve`, payload),
+    keys,
+  );
+
+  const triageComments = useAct(
+    (payload: { force?: boolean }) =>
+      api.post<{ run: string; event: string }>(`${base}/comments/triage`, {
+        agent: agent || null,
+        force: payload.force ?? false,
       }),
     keys,
   );
@@ -274,13 +303,180 @@ export function IssueTracker({
 
   const taskById = useMemo(() => new Map(board.tasks.map((task) => [task.id, task])), [board.tasks]);
 
-  const inboxComments = useMemo(
-    () =>
-      showAllComments
-        ? [...board.comments].reverse()
-        : board.comments.filter((c) => !c.is_maintainer && !c.handled).reverse(),
-    [board.comments, showAllComments],
+  const unhandledComments = useMemo(
+    () => board.comments.filter((c) => !c.is_maintainer && !c.handled && !c.resolved).reverse(),
+    [board.comments],
   );
+  const needsReplyComments = useMemo(
+    () => unhandledComments.filter((c) => c.triage_needs_reply !== false),
+    [unhandledComments],
+  );
+  const lowPriorityComments = useMemo(
+    () => unhandledComments.filter((c) => c.triage_needs_reply === false),
+    [unhandledComments],
+  );
+  const allComments = useMemo(() => [...board.comments].reverse(), [board.comments]);
+  const untriagedCount = useMemo(
+    () => unhandledComments.filter((c) => c.triage_needs_reply == null).length,
+    [unhandledComments],
+  );
+
+  // Drop selected IDs that are no longer unhandled/unresolved after a refresh or mutation
+  useEffect(() => {
+    const valid = new Set(unhandledComments.map((c) => c.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [unhandledComments]);
+
+  const selectableIds = useMemo(() => {
+    if (showAllComments) return unhandledComments.map((c) => c.id);
+    return [
+      ...needsReplyComments.map((c) => c.id),
+      ...(lowSectionOpen ? lowPriorityComments.map((c) => c.id) : []),
+    ];
+  }, [showAllComments, unhandledComments, needsReplyComments, lowSectionOpen, lowPriorityComments]);
+
+  const toggleSelect = (id: number) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleResolve = (ids: number[], bodyNote?: string) => {
+    if (ids.length === 0) return;
+    resolveComments.mutate(
+      { comment_ids: ids, resolved: true },
+      {
+        onSuccess: () => {
+          setSelectedIds((prev) => {
+            if (prev.size === 0) return prev;
+            const next = new Set(prev);
+            for (const id of ids) next.delete(id);
+            return next;
+          });
+          toast({
+            title: ids.length === 1 ? t("Comment resolved") : `${ids.length} ${t("comments resolved")}`,
+            body: bodyNote || t("Hidden from pending comments without posting to GitHub."),
+            icon: "check",
+            action: {
+              label: t("Undo"),
+              onClick: () => resolveComments.mutate({ comment_ids: ids, resolved: false }),
+            },
+          });
+        },
+      },
+    );
+  };
+
+  const handleReopen = (id: number) => {
+    resolveComments.mutate(
+      { comment_ids: [id], resolved: false },
+      {
+        onSuccess: () => toast({ title: t("Comment reopened"), icon: "refresh" }),
+      },
+    );
+  };
+
+  const makeCardProps = (c: AnalyzedComment) => ({
+    c,
+    issueRepo: board.repo,
+    taskById,
+    stagedLines,
+    selected: selectedIds.has(c.id),
+    onToggleSelect: () => toggleSelect(c.id),
+    onResolve: () => handleResolve([c.id], `@${c.author}`),
+    onReopen: () => handleReopen(c.id),
+    instrOpen: replyInstrFor === c.id,
+    instrValue: replyInstr,
+    onToggleInstr: () => {
+      setReplyInstrFor((cur) => (cur === c.id ? null : c.id));
+      setReplyInstr("");
+    },
+    onInstrChange: setReplyInstr,
+    busy: draftCommentReply.isPending || nudgeDraft.isPending || resolveComments.isPending,
+    onAiReply: (instructions: string) => {
+      draftCommentReply.mutate(
+        { commentId: c.id, taskId: c.matched_task_ids[0], instructions },
+        {
+          onSuccess: (res) => {
+            setReplyInstrFor(null);
+            setReplyInstr("");
+            toast({
+              title: t("Codebase-aware reply started"),
+              body: `@${c.author} — ${t("Inspecting the repository to draft a tailored reply.")}`,
+              icon: "sparkles",
+              action: res.event ? { label: t("Watch"), onClick: () => openJob(res.event) } : undefined,
+            });
+          },
+        },
+      );
+    },
+    onStageFromComment: () => {
+      if (c.matched_task_ids.length > 0) {
+        let count = 0;
+        for (const tid of c.matched_task_ids) {
+          const task = taskById.get(tid);
+          if (!task) continue;
+          if (task.drift) {
+            stageDriftForTask(task);
+            count++;
+          } else {
+            const prs = c.mentioned_prs.map((p) => shortPrRef(p, board.repo));
+            stageOp({
+              op: "set_status",
+              line_index: task.line_index,
+              checked: false,
+              assignee: c.author,
+              prs,
+              scope: c.suggested_scope,
+              done: false,
+              _label: `${task.title}: @${c.author}${prs.length ? ` (${prs.join(", ")})` : ""}`,
+            });
+            count++;
+          }
+        }
+        if (count > 0) {
+          setShowPreview(true);
+          toast({ title: t("Staged body update from comment"), icon: "check" });
+        }
+      } else {
+        setAddPrefill({
+          title: c.proposed_title || "",
+          assignee: c.author,
+          prs: c.mentioned_prs.map((p) => shortPrRef(p, board.repo)),
+          section: board.sections[0]?.section || "",
+        });
+        setAddingTask(true);
+        setTab("board");
+      }
+    },
+    onQuickWelcome: () => {
+      const firstTask = c.matched_task_ids.length ? taskById.get(c.matched_task_ids[0]) : undefined;
+      nudgeDraft.mutate(
+        {
+          kind: "welcome",
+          task_title: firstTask?.title || c.proposed_title || "this task",
+          assignee: c.author,
+          prs: c.mentioned_prs.map((p) => shortPrRef(p, board.repo)),
+          scope: c.suggested_scope,
+        },
+        {
+          onSuccess: () => toast({ title: t("Welcome reply draft created"), icon: "check" }),
+        },
+      );
+    },
+  });
 
   const jumpToStatus = (st: string) => {
     setStatusFilter(st);
@@ -297,7 +493,13 @@ export function IssueTracker({
     { id: "raw" as const, label: t("Original Markdown") },
   ];
 
-  const mutationError = draftCommentReply.error || nudgeDraft.error || applyQueue.error || previewErr;
+  const mutationError =
+    draftCommentReply.error ||
+    nudgeDraft.error ||
+    applyQueue.error ||
+    resolveComments.error ||
+    triageComments.error ||
+    previewErr;
 
   return (
     <div className="stack" style={{ gap: 14 }}>
@@ -490,105 +692,274 @@ export function IssueTracker({
         <Section
           title={showAllComments ? `${t("All comments")} (${board.comments.length})` : `${t("Pending comments")} (${s.pending_comments})`}
           aside={
-            <button className="ghost sm" onClick={() => setShowAllComments((v) => !v)}>
-              {showAllComments ? t("Show pending only") : `${t("Show all comments")} (${board.comments.length})`}
-            </button>
+            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+              <button
+                className="sm"
+                disabled={unhandledComments.length === 0 || triageComments.isPending}
+                title={
+                  untriagedCount > 0
+                    ? t("Classify unhandled comments with the quick model")
+                    : t("Re-run quick-model triage on all pending comments")
+                }
+                onClick={() =>
+                  triageComments.mutate(
+                    { force: untriagedCount === 0 },
+                    {
+                      onSuccess: (res) =>
+                        toast({
+                          title: res.run === "joined" ? t("AI triage already running") : t("AI triage started"),
+                          body: t("Classifying pending comments using the quick model."),
+                          icon: "sparkles",
+                          action: res.event ? { label: t("Watch"), onClick: () => openJob(res.event) } : undefined,
+                        }),
+                    },
+                  )
+                }
+              >
+                {triaging || triageComments.isPending ? (
+                  <>
+                    <span className="pulse" />
+                    {t("Triaging…")}
+                  </>
+                ) : (
+                  <>
+                    <Icon name="sparkles" size={13} />
+                    {t("AI triage")}
+                  </>
+                )}
+              </button>
+              <button className="ghost sm" onClick={() => setShowAllComments((v) => !v)}>
+                {showAllComments ? t("Show pending only") : `${t("Show all comments")} (${board.comments.length})`}
+              </button>
+            </div>
           }
         >
-          {inboxComments.length === 0 ? (
+          {/* Multi-select toolbar */}
+          {selectableIds.length > 0 && (
+            <div
+              className="row"
+              style={{
+                justifyContent: "space-between",
+                gap: 8,
+                flexWrap: "wrap",
+                alignItems: "center",
+                padding: "6px 10px",
+                marginBottom: 10,
+                borderRadius: 8,
+                background: selectedIds.size > 0 ? "var(--surface-2)" : undefined,
+                border: `1px solid ${selectedIds.size > 0 ? "var(--accent)" : "var(--border)"}`,
+              }}
+            >
+              <div className="row small" style={{ gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="ghost sm"
+                  onClick={() => {
+                    const allSelected = selectableIds.every((id) => selectedIds.has(id));
+                    if (allSelected) {
+                      setSelectedIds(new Set());
+                    } else {
+                      setSelectedIds(new Set(selectableIds));
+                    }
+                  }}
+                >
+                  {selectableIds.every((id) => selectedIds.has(id)) ? t("Deselect all") : t("Select all")}
+                </button>
+                {selectedIds.size > 0 && (
+                  <span className="muted num">
+                    {selectedIds.size} {t("selected")}
+                  </span>
+                )}
+              </div>
+              {selectedIds.size > 0 && (
+                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="primary sm"
+                    disabled={resolveComments.isPending}
+                    onClick={() => handleResolve([...selectedIds])}
+                  >
+                    <Icon name="check" size={13} />
+                    {t("Resolve selected")} ({selectedIds.size})
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost sm"
+                    onClick={() => setSelectedIds(new Set())}
+                  >
+                    {t("Clear selection")}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {showAllComments ? (
+            allComments.length === 0 ? (
+              <Empty icon="check">{t("No comments yet.")}</Empty>
+            ) : (
+              <div className="stack" style={{ gap: 12 }}>
+                {allComments.map((c) => (
+                  <InboxCommentCard key={c.id} {...makeCardProps(c)} />
+                ))}
+              </div>
+            )
+          ) : unhandledComments.length === 0 ? (
             <Empty icon="check">
               {t("All contributor comments have been replied to.")}
             </Empty>
           ) : (
-            <div className="stack" style={{ gap: 12 }}>
-              {inboxComments.map((c) => (
-                <InboxCommentCard
-                  key={c.id}
-                  c={c}
-                  issueRepo={board.repo}
-                  taskById={taskById}
-                  stagedLines={stagedLines}
-                  instrOpen={replyInstrFor === c.id}
-                  instrValue={replyInstr}
-                  onToggleInstr={() => {
-                    setReplyInstrFor((cur) => (cur === c.id ? null : c.id));
-                    setReplyInstr("");
+            <div className="stack" style={{ gap: 14 }}>
+              {/* Expanded Needs reply section */}
+              <div className="stack" style={{ gap: 10 }}>
+                <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <strong className="small">
+                    {t("Needs reply")} ({needsReplyComments.length})
+                  </strong>
+                </div>
+                {needsReplyComments.length === 0 ? (
+                  <div className="small muted" style={{ padding: "8px 10px", borderRadius: 8, border: "1px dashed var(--border)" }}>
+                    {t("No comments currently need a reply.")}
+                  </div>
+                ) : (
+                  <div className="stack" style={{ gap: 12 }}>
+                    {needsReplyComments.map((c) => (
+                      <InboxCommentCard key={c.id} {...makeCardProps(c)} />
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Compact / collapsible Likely no reply needed section */}
+              {lowPriorityComments.length > 0 && (
+                <div
+                  className="stack"
+                  style={{
+                    gap: 8,
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    border: "1px solid var(--border)",
+                    background: "var(--surface-2)",
                   }}
-                  onInstrChange={setReplyInstr}
-                  busy={draftCommentReply.isPending || nudgeDraft.isPending}
-                  onAiReply={(instructions) => {
-                    draftCommentReply.mutate(
-                      { commentId: c.id, taskId: c.matched_task_ids[0], instructions },
-                      {
-                        onSuccess: (res) => {
-                          setReplyInstrFor(null);
-                          setReplyInstr("");
-                          toast({
-                            title: t("Codebase-aware reply started"),
-                            body: `@${c.author} — ${t("Inspecting the repository to draft a tailored reply.")}`,
-                            icon: "sparkles",
-                            action: res.event ? { label: t("Watch"), onClick: () => openJob(res.event) } : undefined,
-                          });
-                        },
-                      },
-                    );
-                  }}
-                  onStageFromComment={() => {
-                    if (c.matched_task_ids.length > 0) {
-                      let count = 0;
-                      for (const tid of c.matched_task_ids) {
-                        const task = taskById.get(tid);
-                        if (!task) continue;
-                        if (task.drift) {
-                          stageDriftForTask(task);
-                          count++;
-                        } else {
-                          const prs = c.mentioned_prs.map((p) => shortPrRef(p, board.repo));
-                          stageOp({
-                            op: "set_status",
-                            line_index: task.line_index,
-                            checked: false,
-                            assignee: c.author,
-                            prs,
-                            scope: c.suggested_scope,
-                            done: false,
-                            _label: `${task.title}: @${c.author}${prs.length ? ` (${prs.join(", ")})` : ""}`,
-                          });
-                          count++;
-                        }
+                >
+                  <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="ghost sm"
+                      style={{ padding: "2px 4px", fontWeight: 600 }}
+                      onClick={() => setLowSectionOpen((v) => !v)}
+                    >
+                      <Icon name={lowSectionOpen ? "chevronDown" : "chevronRight"} size={13} />
+                      <span>
+                        {t("Likely no reply needed")} ({lowPriorityComments.length})
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="sm"
+                      disabled={resolveComments.isPending}
+                      onClick={() =>
+                        handleResolve(
+                          lowPriorityComments.map((c) => c.id),
+                          t("Resolved all low-priority comments without posting to GitHub."),
+                        )
                       }
-                      if (count > 0) {
-                        setShowPreview(true);
-                        toast({ title: t("Staged body update from comment"), icon: "check" });
-                      }
-                    } else {
-                      setAddPrefill({
-                        title: c.proposed_title || "",
-                        assignee: c.author,
-                        prs: c.mentioned_prs.map((p) => shortPrRef(p, board.repo)),
-                        section: board.sections[0]?.section || "",
-                      });
-                      setAddingTask(true);
-                      setTab("board");
-                    }
-                  }}
-                  onQuickWelcome={() => {
-                    const firstTask = c.matched_task_ids.length ? taskById.get(c.matched_task_ids[0]) : undefined;
-                    nudgeDraft.mutate(
-                      {
-                        kind: "welcome",
-                        task_title: firstTask?.title || c.proposed_title || "this task",
-                        assignee: c.author,
-                        prs: c.mentioned_prs.map((p) => shortPrRef(p, board.repo)),
-                        scope: c.suggested_scope,
-                      },
-                      {
-                        onSuccess: () => toast({ title: t("Welcome reply draft created"), icon: "check" }),
-                      },
-                    );
-                  }}
-                />
-              ))}
+                    >
+                      <Icon name="check" size={13} />
+                      {t("Resolve all")} ({lowPriorityComments.length})
+                    </button>
+                  </div>
+
+                  {lowSectionOpen && (
+                    <div className="stack" style={{ gap: 6 }}>
+                      {lowPriorityComments.map((c) =>
+                        expandedLowIds.has(c.id) ? (
+                          <div key={c.id} style={{ background: "var(--surface)", borderRadius: 8 }}>
+                            <InboxCommentCard
+                              {...makeCardProps(c)}
+                              defaultExpanded
+                              onCollapseOverride={() =>
+                                setExpandedLowIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.delete(c.id);
+                                  return next;
+                                })
+                              }
+                            />
+                          </div>
+                        ) : (
+                          <div
+                            key={c.id}
+                            className="row small"
+                            style={{
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: 8,
+                              padding: "6px 8px",
+                              borderRadius: 6,
+                              background: "var(--surface)",
+                              border: "1px solid var(--border)",
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <div className="row" style={{ gap: 8, alignItems: "center", flex: "1 1 280px", minWidth: 0 }}>
+                              <input
+                                type="checkbox"
+                                checked={selectedIds.has(c.id)}
+                                onChange={() => toggleSelect(c.id)}
+                                aria-label={`${t("Select comment by")} @${c.author}`}
+                              />
+                              <Person login={c.author} />
+                              <span
+                                className="muted"
+                                style={{
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  flex: "1 1 160px",
+                                  minWidth: 0,
+                                }}
+                                title={c.body}
+                              >
+                                {commentPreview(c.body)}
+                              </span>
+                              {c.triage_reason && (
+                                <span className="pill" style={{ opacity: 0.85, flexShrink: 0 }}>
+                                  {c.triage_reason}
+                                </span>
+                              )}
+                            </div>
+                            <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="ghost sm"
+                                onClick={() =>
+                                  setExpandedLowIds((prev) => {
+                                    const next = new Set(prev);
+                                    next.add(c.id);
+                                    return next;
+                                  })
+                                }
+                              >
+                                {t("Expand")}
+                              </button>
+                              <button
+                                type="button"
+                                className="sm"
+                                disabled={resolveComments.isPending}
+                                onClick={() => handleResolve([c.id], `@${c.author}`)}
+                              >
+                                <Icon name="check" size={12} />
+                                {t("Resolve")}
+                              </button>
+                            </div>
+                          </div>
+                        ),
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </Section>
@@ -934,6 +1305,10 @@ function InboxCommentCard({
   issueRepo,
   taskById,
   stagedLines,
+  selected,
+  onToggleSelect,
+  onResolve,
+  onReopen,
   instrOpen,
   instrValue,
   onToggleInstr,
@@ -942,11 +1317,17 @@ function InboxCommentCard({
   onAiReply,
   onStageFromComment,
   onQuickWelcome,
+  defaultExpanded,
+  onCollapseOverride,
 }: {
   c: AnalyzedComment;
   issueRepo: string;
   taskById: Map<string, TrackingTask>;
   stagedLines: Set<number>;
+  selected: boolean;
+  onToggleSelect: () => void;
+  onResolve: () => void;
+  onReopen: () => void;
   instrOpen: boolean;
   instrValue: string;
   onToggleInstr: () => void;
@@ -955,9 +1336,12 @@ function InboxCommentCard({
   onAiReply: (instructions: string) => void;
   onStageFromComment: () => void;
   onQuickWelcome: () => void;
+  defaultExpanded?: boolean;
+  onCollapseOverride?: () => void;
 }) {
   const t = useT();
-  const [expanded, setExpanded] = useState(!c.handled);
+  const isPending = !c.is_maintainer && !c.handled && !c.resolved;
+  const [expanded, setExpanded] = useState(defaultExpanded ?? isPending);
   const allMatchedStaged =
     c.matched_task_ids.length > 0 &&
     c.matched_task_ids.every((tid) => {
@@ -972,11 +1356,25 @@ function InboxCommentCard({
         gap: 8,
         padding: "10px 12px",
         borderRadius: 8,
-        border: `1px solid ${!c.is_maintainer && !c.handled ? "var(--warn)" : "var(--border)"}`,
+        border: `1px solid ${
+          selected
+            ? "var(--accent)"
+            : isPending && c.triage_needs_reply !== false
+              ? "var(--warn)"
+              : "var(--border)"
+        }`,
       }}
     >
       <div className="row" style={{ justifyContent: "space-between", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
         <div className="row small" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          {isPending && (
+            <input
+              type="checkbox"
+              checked={selected}
+              onChange={onToggleSelect}
+              aria-label={`${t("Select comment by")} @${c.author}`}
+            />
+          )}
           <Person login={c.author} />
           <span className="muted">
             <When at={c.created_at} />
@@ -988,8 +1386,22 @@ function InboxCommentCard({
               {t("Replied")}
               {c.handled_by ? ` · @${c.handled_by}` : ""}
             </span>
+          ) : c.resolved ? (
+            <span className="pill" style={{ opacity: 0.78 }}>
+              {t("Resolved")}
+              {c.resolved_by ? ` · @${c.resolved_by}` : ""}
+            </span>
+          ) : c.triage_needs_reply === false ? (
+            <span className="pill" style={{ opacity: 0.85 }}>
+              {t("Likely no reply needed")}
+            </span>
           ) : (
             <span className="pill status-warn">{t("Needs reply")}</span>
+          )}
+          {c.triage_reason && !c.is_maintainer && !c.handled && (
+            <span className="pill" style={{ opacity: 0.82 }} title={t("AI triage reason")}>
+              {c.triage_reason}
+            </span>
           )}
           {c.intents.map((intent) => (
             <span key={intent} className={`pill ${INTENT_META[intent].tone}`}>
@@ -997,9 +1409,38 @@ function InboxCommentCard({
             </span>
           ))}
         </div>
-        <button className="ghost sm" onClick={() => setExpanded((v) => !v)}>
-          {expanded ? t("Collapse") : t("Expand")}
-        </button>
+        <div className="row" style={{ gap: 4 }}>
+          {isPending && (
+            <button
+              type="button"
+              className="sm"
+              disabled={busy}
+              title={t("Mark resolved without posting a GitHub comment")}
+              onClick={onResolve}
+            >
+              <Icon name="check" size={12} />
+              {t("Resolve")}
+            </button>
+          )}
+          {!c.is_maintainer && !c.handled && c.resolved && (
+            <button
+              type="button"
+              className="sm"
+              disabled={busy}
+              onClick={onReopen}
+            >
+              <Icon name="refresh" size={12} />
+              {t("Reopen")}
+            </button>
+          )}
+          <button
+            type="button"
+            className="ghost sm"
+            onClick={() => (onCollapseOverride ? onCollapseOverride() : setExpanded((v) => !v))}
+          >
+            {expanded ? t("Collapse") : t("Expand")}
+          </button>
+        </div>
       </div>
 
       {/* Matched tasks, conflicts, and mentioned PRs */}

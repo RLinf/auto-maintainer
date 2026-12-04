@@ -1039,3 +1039,324 @@ def test_apply_task_updates_append_replaces_same_assignee_and_splits_at_line() -
     assert "🚀 Go2 EDU contributing in #20, #21, #22, thanks @quincy" in lines[1]
     assert lines[2] == "  * [ ] **Go2 Air**【🚀contributing in #23, thanks @quincy 】"
     assert lines[3] == "  * [ ] **Other** — Next item"
+
+
+async def test_tracking_comment_resolve_batch_reopen_and_persistence(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Single and batch Resolve persist in the store across reloads/syncs without
+    posting any GitHub comment, decrement pending_comments on both list and detail
+    APIs, stay distinct from Replied, and support Reopen (undo)."""
+    issue = _tracking_issue()
+    h.forge.issues[(REPO, 200)] = issue
+
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "outsider") as outsider:
+        denied = await outsider.post(
+            f"/api/issues/{REPO}/200/comments/resolve",
+            json={"comment_ids": [3], "resolved": True},
+        )
+        assert denied.status_code == 403
+
+    async with _client(app, "maria") as maria:
+        await maria.post(f"/api/issues/sync?repo={REPO}")
+        before = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        assert before["tracking"]["summary"]["pending_comments"] == 4
+        assert before["tracking"]["summary"]["resolved_comments"] == 0
+
+        # 1. Single-click resolve comment #3
+        res1 = await maria.post(
+            f"/api/issues/{REPO}/200/comments/resolve",
+            json={"comment_ids": [3], "resolved": True},
+        )
+        assert res1.status_code == 200, res1.text
+        assert res1.json()["count"] == 1
+        assert not h.forge.writes_of("create_comment")
+
+        # 2. Batch resolve comments #4 and #5
+        res2 = await maria.post(
+            f"/api/issues/{REPO}/200/comments/resolve",
+            json={"comment_ids": [4, 5], "resolved": True},
+        )
+        assert res2.status_code == 200, res2.text
+        assert res2.json()["count"] == 2
+        assert not h.forge.writes_of("create_comment")
+
+        # Survives sync and reload
+        await maria.post(f"/api/issues/sync?repo={REPO}")
+        detail = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        assert detail["tracking"]["summary"]["pending_comments"] == 1
+        assert detail["tracking"]["summary"]["resolved_comments"] == 3
+        by_cid = {c["id"]: c for c in detail["tracking"]["comments"]}
+        # Comment #1 was replied to on GitHub (handled=True, resolved=False)
+        assert by_cid[1]["handled"] is True
+        assert by_cid[1]["resolved"] is False
+        # Comment #3 was manually resolved (handled=False, resolved=True, resolved_by="maria")
+        assert by_cid[3]["handled"] is False
+        assert by_cid[3]["resolved"] is True
+        assert by_cid[3]["resolved_by"] == "maria"
+        # Comment #6 remains pending
+        assert by_cid[6]["handled"] is False
+        assert by_cid[6]["resolved"] is False
+
+        # Issues list badge reflects only remaining pending comment
+        listing = (await maria.get(f"/api/issues?repo={REPO}")).json()
+        row200 = next(r for r in listing if r["number"] == 200)
+        assert row200["tracking"]["pending_comments"] == 1
+
+        # 3. Reopen (Undo) comment #3
+        reopened = await maria.post(
+            f"/api/issues/{REPO}/200/comments/resolve",
+            json={"comment_ids": [3], "resolved": False},
+        )
+        assert reopened.status_code == 200, reopened.text
+        after_reopen = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        assert after_reopen["tracking"]["summary"]["pending_comments"] == 2
+        assert after_reopen["tracking"]["summary"]["resolved_comments"] == 2
+        by_cid_reopen = {c["id"]: c for c in after_reopen["tracking"]["comments"]}
+        assert by_cid_reopen[3]["resolved"] is False
+        assert by_cid_reopen[3]["resolved_by"] is None
+
+
+async def test_tracking_comment_auto_triage_caching_and_manual_triage(
+    h: Harness, tmp_path: Path
+) -> None:
+    """Auto-triage runs in the background on newly synced unhandled tracking-issue
+    comments using the quick model, caches per comment ID + updated_at, splits
+    badge counts so only comments needing a reply count in pending_comments,
+    re-triages when a comment is edited, and supports manual AI triage."""
+    from auto_maintainer.agents.router import is_quick
+    from auto_maintainer.domain.agents import TaskKind
+
+    issue = _tracking_issue()
+    now = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    thanks_comment = IssueComment(
+        id=7,
+        author="dormant",
+        body="Thanks a lot, got it!",
+        created_at=now - timedelta(minutes=30),
+        updated_at=now - timedelta(minutes=30),
+    )
+    issue = issue.model_copy(
+        update={
+            "comments": [*issue.comments, thanks_comment],
+            "comments_count": len(issue.comments) + 1,
+        }
+    )
+    h.forge.issues[(REPO, 200)] = issue
+
+    triage_calls: list[dict] = []
+
+    def triage_handler(task):
+        assert task.kind == TaskKind.ISSUE_COMMENT_TRIAGE
+        assert task.budget == "quick"
+        assert is_quick(task)
+        assert "Tracking task list:" in task.prompt
+        triage_calls.append({"prompt": task.prompt, "by": task.requested_by})
+        items = []
+        for cid, needs_reply, reason in [
+            (3, True, "PR link update"),
+            (4, True, "Task claim"),
+            (5, True, "Task claim conflict"),
+            (6, True, "New task proposal"),
+            (7, False, "Polite acknowledgement"),
+            (8, False, "Polite thanks"),
+        ]:
+            if f"Comment ID {cid} " in task.prompt:
+                items.append(
+                    {
+                        "comment_id": cid,
+                        "needs_reply": needs_reply,
+                        "reason": reason,
+                    }
+                )
+        return {"items": items}
+
+    h.runner.on("issue_comment_triage", triage_handler)
+
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        # 1. Syncing a tracking issue automatically triages newly synced unhandled comments.
+        await maria.post(f"/api/issues/sync?repo={REPO}")
+        await h.settle()
+        assert len(triage_calls) == 1
+        assert "Immediately preceding comments:" in triage_calls[0]["prompt"]
+
+        detail = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        # Comments 3, 4, 5, 6 need reply; comment 7 is low-priority (likely no reply needed)
+        assert detail["tracking"]["summary"]["pending_comments"] == 4
+        assert detail["tracking"]["summary"]["low_priority_comments"] == 1
+        by_cid = {c["id"]: c for c in detail["tracking"]["comments"]}
+        assert by_cid[7]["triage_needs_reply"] is False
+        assert by_cid[7]["triage_reason"] == "Polite acknowledgement"
+        assert by_cid[4]["triage_needs_reply"] is True
+        assert by_cid[4]["triage_reason"] == "Task claim"
+
+        # Issues list badge counts only comments needing a reply (4, not 5)
+        listing = (await maria.get(f"/api/issues?repo={REPO}")).json()
+        row200 = next(r for r in listing if r["number"] == 200)
+        assert row200["tracking"]["pending_comments"] == 4
+        assert row200["tracking"]["low_priority_comments"] == 1
+
+        # 2. Polling again with no new/edited comments uses cache (no new agent call)
+        await h.poll(REPO)
+        assert len(triage_calls) == 1
+
+        # 3. A newly posted polite comment #8 triggers auto-triage for #8 only
+        later = now + timedelta(minutes=10)
+        new_comment = IssueComment(
+            id=8,
+            author="cyan",
+            body="Sounds good, thank you!",
+            created_at=later,
+            updated_at=later,
+        )
+        cur = h.forge.issues[(REPO, 200)]
+        h.forge.issues[(REPO, 200)] = cur.model_copy(
+            update={
+                "comments": [*cur.comments, new_comment],
+                "comments_count": len(cur.comments) + 1,
+                "updated_at": later,
+            }
+        )
+        await h.poll(REPO)
+        assert len(triage_calls) == 2
+        assert "Comment ID 8 " in triage_calls[1]["prompt"]
+        assert "Comment ID 4 " not in triage_calls[1]["prompt"]
+
+        detail2 = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        assert detail2["tracking"]["summary"]["pending_comments"] == 4
+        assert detail2["tracking"]["summary"]["low_priority_comments"] == 2
+
+        # 4. Editing comment #7 (changing updated_at) invalidates its cache and re-triages it
+        edited_at = later + timedelta(minutes=5)
+        h.runner.on(
+            "issue_comment_triage",
+            lambda task: {
+                "items": [
+                    {
+                        "comment_id": 7,
+                        "needs_reply": True,
+                        "reason": "Question added on edit",
+                    }
+                ]
+            },
+        )
+        cur2 = h.forge.issues[(REPO, 200)]
+        edited_comments = [
+            c.model_copy(
+                update={
+                    "body": "Thanks! Also, should I target main or dev branch?",
+                    "updated_at": edited_at,
+                }
+            )
+            if c.id == 7
+            else c
+            for c in cur2.comments
+        ]
+        h.forge.issues[(REPO, 200)] = cur2.model_copy(
+            update={"comments": edited_comments, "updated_at": edited_at}
+        )
+        await h.poll(REPO)
+
+        detail3 = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        assert detail3["tracking"]["summary"]["pending_comments"] == 5
+        assert detail3["tracking"]["summary"]["low_priority_comments"] == 1
+        by_cid3 = {c["id"]: c for c in detail3["tracking"]["comments"]}
+        assert by_cid3[7]["triage_needs_reply"] is True
+        assert by_cid3[7]["triage_reason"] == "Question added on edit"
+
+        # 5. Manual AI triage button with force=True re-runs triage on existing comments
+        manual_ran = []
+        h.runner.on(
+            "issue_comment_triage",
+            lambda task: (
+                manual_ran.append(task.requested_by),
+                {
+                    "items": [
+                        {
+                            "comment_id": 7,
+                            "needs_reply": False,
+                            "reason": "Already answered",
+                        }
+                    ]
+                },
+            )[1],
+        )
+        res_manual = await maria.post(
+            f"/api/issues/{REPO}/200/comments/triage",
+            json={"force": True},
+        )
+        assert res_manual.status_code == 200, res_manual.text
+        await h.settle()
+        assert manual_ran == ["maria"]
+        detail4 = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        assert detail4["tracking"]["summary"]["pending_comments"] == 4
+        assert detail4["tracking"]["summary"]["low_priority_comments"] == 2
+
+
+async def test_ai_draft_reply_no_reply_needed_skips_filler_draft_and_updates_triage(
+    h: Harness, tmp_path: Path
+) -> None:
+    """When AI draft reply judges that a comment needs no GitHub reply, it creates
+    no issue.comment proposal, records needs_reply=False in the job result, and
+    updates the triage cache so the maintainer can resolve it directly."""
+    issue = _tracking_issue()
+    now = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    polite = IssueComment(
+        id=9,
+        author="dormant",
+        body="Got it, thanks!",
+        created_at=now,
+        updated_at=now,
+    )
+    issue = issue.model_copy(
+        update={
+            "comments": [*issue.comments, polite],
+            "comments_count": len(issue.comments) + 1,
+        }
+    )
+    h.forge.issues[(REPO, 200)] = issue
+
+    h.runner.on(
+        "issue_diagnose",
+        lambda task: {
+            "needs_reply": False,
+            "no_reply_reason": "Polite thank-you with no new claim or question.",
+            "summary": "Contributor acknowledged earlier reply; no GitHub comment needed.",
+            "evidence": [],
+            "draft_reply": "",
+            "task_updates": [],
+        },
+    )
+
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with _client(app, "maria") as maria:
+        res = await maria.post(
+            f"/api/issues/{REPO}/200/comments/9/draft-reply", json={}
+        )
+        assert res.status_code == 200, res.text
+        evt_id = res.json()["event"]
+        await h.settle()
+
+        # No filler issue.comment proposal was created
+        detail = (await maria.get(f"/api/issues/{REPO}/200")).json()
+        comment_props = [
+            p
+            for p in detail["proposals"]
+            if p["action"]["action"]["kind"] == ActionKind.ISSUE_COMMENT
+        ]
+        assert not comment_props
+
+        # Comment #9 moved to low-priority / likely no reply needed
+        by_cid = {c["id"]: c for c in detail["tracking"]["comments"]}
+        assert by_cid[9]["triage_needs_reply"] is False
+        assert "Polite thank-you" in by_cid[9]["triage_reason"]
+        assert detail["tracking"]["summary"]["pending_comments"] == 4
+        assert detail["tracking"]["summary"]["low_priority_comments"] == 1
+
+        # Job view exposes needs_reply=False and comment_id so UI offers Resolve directly
+        job_view = (await maria.get(f"/api/jobs/{evt_id}")).json()
+        assert job_view["result"]["needs_reply"] is False
+        assert job_view["result"]["comment_id"] == 9
+        assert "Polite thank-you" in job_view["result"]["no_reply_reason"]

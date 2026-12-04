@@ -90,8 +90,14 @@ export default function IssuePage({ me }: { me: Me }) {
         ? `在 ${forgeName} 打开`
         : `Open on ${forgeName}`;
 
-  const issueJobs = (work.data ?? []).filter((j) => j.playbook === "issue_diagnose" || j.playbook === "issue_evaluate");
+  const issueJobs = (work.data ?? []).filter(
+    (j) =>
+      j.playbook === "issue_diagnose" ||
+      j.playbook === "issue_evaluate" ||
+      j.playbook === "issue_comment_triage",
+  );
   const activeJob = issueJobs.find((j) => ACTIVE.has(j.status));
+  const triaging = issueJobs.some((j) => j.playbook === "issue_comment_triage" && ACTIVE.has(j.status));
   const mutationError = diagnose.error || evaluate.error || refresh.error || createDraft.error;
 
   const startDiagnose = () => {
@@ -280,6 +286,7 @@ export default function IssuePage({ me }: { me: Me }) {
               base={base}
               agent={agent}
               keys={keys}
+              triaging={triaging}
             />
           ) : (
             <>

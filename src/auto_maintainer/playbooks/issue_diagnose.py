@@ -38,9 +38,13 @@ from ..domain.actions import (
 from ..domain.agents import AgentTask, TaskKind
 from ..domain.events import Event, EventKind
 from ..domain.issue_tasks import (
+    CommentTriage,
     TaskUpdateOp,
     TrackingBoard,
     apply_task_updates,
+    comment_triage_key,
+    comment_version_stamp,
+    load_comment_triages,
     parse_tracking_issue,
 )
 from ..domain.issues import (
@@ -61,23 +65,43 @@ from .prompts import schema_hint, untrusted
 
 
 class CommentReplyAnswer(BaseModel):
+    needs_reply: bool = Field(
+        default=True,
+        description=(
+            "Whether this contributor comment actually warrants posting a public "
+            "GitHub/GitLab reply. Set to false when the comment is purely a polite "
+            "acknowledgement (e.g. 'thanks', 'got it', 'will do', '+1', emoji) or "
+            "brief confirmation that needs no maintainer response, UNLESS extra "
+            "maintainer instructions explicitly ask to post a reply."
+        ),
+    )
+    no_reply_reason: str = Field(
+        default="",
+        max_length=200,
+        description=(
+            "Short reason (in the repository's internal language) when `needs_reply` "
+            "is false, explaining why no GitHub reply is needed."
+        ),
+    )
     summary: str = Field(
-        description="One-sentence internal summary of the contributor's comment and what your reply addresses."
+        description="One-sentence internal summary of the contributor's comment and what your reply addresses (or why no reply is needed)."
     )
     evidence: list[str] = Field(
         default_factory=list,
         description=(
             "Concrete file paths, decorators/hooks, or reference modules verified "
-            "in the codebase (2-6 crisp bullets, internal language)."
+            "in the codebase (2-6 crisp bullets, internal language). Empty when no reply is needed."
         ),
     )
     draft_reply: str = Field(
+        default="",
         description=(
             "Ready-to-post public GitHub/GitLab comment replying directly to the "
             "contributor's comment (addressing @author, quoting relevant lines if "
             "helpful, confirming overlap/claim status, and giving concrete codebase "
-            "extension points, reference files, and scope feedback). Strictly public."
-        )
+            "extension points, reference files, and scope feedback). Strictly public. "
+            "Leave empty when `needs_reply` is false."
+        ),
     )
     task_updates: list[TaskUpdateOp] = Field(
         default_factory=list,
@@ -470,7 +494,9 @@ class IssueDiagnosePlaybook(Playbook):
                 failed=res.error or "agent did not return a structured comment reply"
             )
         answer = CommentReplyAnswer.model_validate(res.structured)
-        reply_body = answer.draft_reply.strip()
+        needs_reply = bool(answer.needs_reply)
+        no_reply_reason = " ".join(answer.no_reply_reason.split())[:200]
+        reply_body = answer.draft_reply.strip() if needs_reply else ""
         actions = []
         comment_action_id: str | None = None
         if reply_body:
@@ -489,6 +515,27 @@ class IssueDiagnosePlaybook(Playbook):
             comment.provenance.requested_by = requested_by
             comment_action_id = comment.id
             actions.append(comment)
+
+        # Keep cached comment triage in sync with this deeper inspection.
+        tri_key = comment_triage_key(issue.repo, issue.number)
+        existing_triages = load_comment_triages(await ctx.store.get_state(tri_key))
+        triage_reason = (
+            no_reply_reason or answer.summary.strip()
+            if not needs_reply
+            else answer.summary.strip()
+        )[:120]
+        existing_triages[target.id] = CommentTriage(
+            comment_id=target.id,
+            updated_at=comment_version_stamp(target),
+            needs_reply=needs_reply,
+            reason=triage_reason,
+            triaged_at=ctx.clock.now(),
+            triaged_by=res.runtime or "agent",
+        )
+        await ctx.store.set_state(
+            tri_key,
+            {str(k): v.model_dump(mode="json") for k, v in existing_triages.items()},
+        )
 
         edit_action_id: str | None = None
         sanitized_ops: list[TaskUpdateOp] = []
@@ -529,6 +576,8 @@ class IssueDiagnosePlaybook(Playbook):
             result={
                 "comment_id": target.id,
                 "author": target.author,
+                "needs_reply": needs_reply,
+                "no_reply_reason": no_reply_reason,
                 "summary": answer.summary.strip(),
                 "evidence": [e.strip() for e in answer.evidence if e.strip()],
                 "action_id": comment_action_id,
@@ -733,6 +782,21 @@ def _build_comment_reply_prompt(
         if c.is_maintainer and len(c.body.strip()) > 120
     ][-2:]
 
+    # Include up to 4 immediately preceding comments so the agent can tell whether
+    # this comment is a brief acknowledgement of an earlier reply.
+    target_idx = next(
+        (i for i, c in enumerate(board.comments) if c.id == target.id), -1
+    )
+    prior_comments = (
+        [
+            f"@{c.author} [{'maintainer' if c.is_maintainer else 'contributor'}] "
+            f"({c.created_at.isoformat() if c.created_at else ''}):\n{c.body[:800]}"
+            for c in board.comments[max(0, target_idx - 4) : target_idx]
+        ]
+        if target_idx > 0
+        else []
+    )
+
     task_update_guidance = (
         "Also populate `task_updates` to propose the corresponding update to the "
         "tracking issue's top task list whenever this comment claims a task, "
@@ -763,9 +827,15 @@ def _build_comment_reply_prompt(
         "Inspect the repository's actual source code, registries, extension hooks, "
         "configs, and reference implementations on the default branch before answering! "
         "Never guess file paths, decorator names, or API behavior you did not verify.",
-        f"Write `summary` and `evidence` in {profile.languages.internal}. "
-        f"Write `draft_reply` in {profile.languages.public} — warm, concise, concrete, "
-        "and immediately ready to post on GitHub. Start by quoting the contributor's key "
+        f"Write `summary`, `evidence`, and `no_reply_reason` in {profile.languages.internal}. "
+        "First check whether this comment actually needs a public GitHub reply: "
+        "if it is purely a polite acknowledgement (e.g. 'thanks', 'got it', 'will do', "
+        "'+1', emoji) with no new task claim, PR link, question, proposal, or substantive "
+        "progress — and no extra maintainer instructions ask to reply — set "
+        "`needs_reply: false`, explain briefly in `no_reply_reason`, and leave "
+        "`draft_reply` empty instead of writing a filler comment. "
+        f"Otherwise set `needs_reply: true` and write `draft_reply` in {profile.languages.public} — "
+        "warm, concise, concrete, and immediately ready to post on GitHub. Start by quoting the contributor's key "
         "request or greeting `@"
         + target.author
         + "`, confirm whether there is any overlapping work on the claimed item(s), "
@@ -805,6 +875,14 @@ def _build_comment_reply_prompt(
                 f"Extra maintainer instructions:\n{untrusted('maintainer.instructions', instructions, 2000)}"
             ]
             if instructions
+            else []
+        ),
+        *(
+            [
+                "Prior comments right before the target comment (for conversation context):\n"
+                + untrusted("comment.prior", "\n\n---\n\n".join(prior_comments), 3200)
+            ]
+            if prior_comments
             else []
         ),
         "TARGET COMMENT TO REPLY TO:\n"

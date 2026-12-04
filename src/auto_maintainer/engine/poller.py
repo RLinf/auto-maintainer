@@ -28,6 +28,14 @@ from collections.abc import Callable
 from ..domain.clock import Clock
 from ..domain.codeowners import CODEOWNERS_LOCATIONS
 from ..domain.events import Event, EventKind, parse_commands
+from ..domain.issue_tasks import (
+    comment_triage_key,
+    comment_version_stamp,
+    load_comment_triages,
+    load_resolved_comments,
+    parse_tracking_issue,
+    resolved_comments_key,
+)
 from ..domain.issues import is_tracking_issue
 from ..domain.markers import parse_markers
 from ..domain.ports import EventSink, ForgeReader, Store
@@ -347,12 +355,90 @@ class Poller:
             log.warning("polling issues for %s failed: %s", repo, e)
         return events
 
+    async def queue_tracking_comment_triage(
+        self, old: IssueSnapshot | None, new: IssueSnapshot
+    ) -> bool:
+        """Publish a background ``issue.comment_triage`` event for newly synced or
+        edited unhandled non-maintainer comments on a tracking issue."""
+        if not new.comments:
+            return False
+        old_stamps = (
+            {c.id: comment_version_stamp(c) for c in old.comments}
+            if old is not None
+            else {}
+        )
+        new_or_edited = [
+            c for c in new.comments if old_stamps.get(c.id) != comment_version_stamp(c)
+        ]
+        if not new_or_edited:
+            return False
+
+        maintainers: set[str] = {self.service_login}
+        if new.author:
+            maintainers.add(new.author)
+        profile = await self.profiles.active(new.repo)
+        if profile is not None:
+            maintainers.update(profile.people.team)
+            maintainers.update(profile.people.review_identities)
+
+        resolved = load_resolved_comments(
+            await self.store.get_state(resolved_comments_key(new.repo, new.number))
+        )
+        triages = load_comment_triages(
+            await self.store.get_state(comment_triage_key(new.repo, new.number))
+        )
+        board = parse_tracking_issue(
+            new,
+            maintainers=maintainers,
+            resolved=resolved,
+            triages=triages,
+            now=self.clock.now(),
+        )
+        new_ids = {c.id for c in new_or_edited}
+        targets = [
+            c
+            for c in board.comments
+            if c.id in new_ids
+            and not c.is_maintainer
+            and not c.handled
+            and not c.resolved
+            and c.triage_needs_reply is None
+        ]
+        if not targets:
+            return False
+        stamp_by_id = {c.id: comment_version_stamp(c) for c in new.comments}
+        sig = ",".join(
+            f"{c.id}@{stamp_by_id.get(c.id, '')}"
+            for c in sorted(targets, key=lambda x: x.id)
+        )
+        batch_key = hashlib.sha256(sig.encode()).hexdigest()[:12]
+        await self.bus.publish(
+            Event(
+                kind=EventKind.ISSUE_COMMENT_TRIAGE,
+                repo=new.repo,
+                number=new.number,
+                payload={
+                    "comment_ids": [c.id for c in targets],
+                    "batch_key": batch_key,
+                },
+                source="poller",
+            )
+        )
+        return True
+
     async def poll_issue(self, repo: str, number: int) -> IssueSnapshot | None:
         """Refresh one issue's snapshot from the forge and store it."""
+        stored = await self.store.get_issue_snapshot(repo, number)
         fresh = await self.forge.get_issue(repo, number)
         if fresh is None:
             return None
         await self.store.save_issue_snapshot(fresh)
+        ev = await self.store.get_issue_evaluation(repo, number)
+        tracking = (
+            ev is not None and ev.effective_category == "tracking"
+        ) or is_tracking_issue(fresh)
+        if tracking and (stored is None or fresh != stored):
+            await self.queue_tracking_comment_triage(stored, fresh)
         return fresh
 
     async def poll_issues(self, repo: str) -> list[IssueSnapshot]:
@@ -428,6 +514,8 @@ class Poller:
                         issue = issue.model_copy(update=preserved)
             if stored is None or issue != stored:
                 await self.store.save_issue_snapshot(issue)
+                if tracking:
+                    await self.queue_tracking_comment_triage(stored, issue)
             updated.append(issue)
         await self.store.mark_issues_closed(repo, open_numbers)
         return updated

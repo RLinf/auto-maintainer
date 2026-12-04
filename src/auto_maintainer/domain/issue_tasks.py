@@ -23,7 +23,7 @@ from __future__ import annotations
 import difflib
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -208,6 +208,71 @@ class ClaimConflict(BaseModel):
     claimed_by: list[str] = Field(default_factory=list)
 
 
+class ResolvedComment(BaseModel):
+    """Persisted manual resolution of a tracking-issue comment (no forge write)."""
+
+    comment_id: int
+    by: str
+    at: datetime
+
+
+class CommentTriage(BaseModel):
+    """Cached quick-model classification of whether a tracking-issue comment needs a reply."""
+
+    comment_id: int
+    updated_at: str = ""
+    """Canonical version stamp (``comment_version_stamp``) of the comment when triaged."""
+    needs_reply: bool = True
+    reason: str = ""
+    """Short label explaining the classification."""
+    triaged_at: datetime
+    triaged_by: str = ""
+
+
+def resolved_comments_key(repo: str, number: int) -> str:
+    """Store state key for manually resolved comments on a tracking issue."""
+    return f"issue_comment_resolved:{repo}#{number}"
+
+
+def comment_triage_key(repo: str, number: int) -> str:
+    """Store state key for cached reply-necessity triage on a tracking issue."""
+    return f"issue_comment_triage:{repo}#{number}"
+
+
+def comment_version_stamp(comment: IssueComment) -> str:
+    """Canonical version stamp used to cache triage per comment ID + ``updated_at``."""
+    dt = comment.updated_at or comment.created_at
+    return dt.isoformat() if dt is not None else ""
+
+
+def load_resolved_comments(data: Any) -> dict[int, ResolvedComment]:
+    """Load persisted resolved comments from a ``service_state`` JSON value."""
+    out: dict[int, ResolvedComment] = {}
+    if not isinstance(data, dict):
+        return out
+    for raw_id, value in data.items():
+        try:
+            cid = int(raw_id)
+            out[cid] = ResolvedComment.model_validate(value)
+        except (ValueError, TypeError):
+            continue
+    return out
+
+
+def load_comment_triages(data: Any) -> dict[int, CommentTriage]:
+    """Load persisted comment triage records from a ``service_state`` JSON value."""
+    out: dict[int, CommentTriage] = {}
+    if not isinstance(data, dict):
+        return out
+    for raw_id, value in data.items():
+        try:
+            cid = int(raw_id)
+            out[cid] = CommentTriage.model_validate(value)
+        except (ValueError, TypeError):
+            continue
+    return out
+
+
 class AnalyzedComment(BaseModel):
     id: int
     author: str
@@ -218,6 +283,12 @@ class AnalyzedComment(BaseModel):
     handled: bool = False
     handled_by: str | None = None
     handled_at: datetime | None = None
+    resolved: bool = False
+    resolved_by: str | None = None
+    resolved_at: datetime | None = None
+    triage_needs_reply: bool | None = None
+    triage_reason: str = ""
+    triaged_at: datetime | None = None
     intents: list[CommentIntent] = Field(default_factory=list)
     matched_task_ids: list[str] = Field(default_factory=list)
     matched_task_titles: list[str] = Field(default_factory=list)
@@ -250,6 +321,8 @@ class TrackingSummary(BaseModel):
     open: int = 0
     drift_count: int = 0
     pending_comments: int = 0
+    low_priority_comments: int = 0
+    resolved_comments: int = 0
     stale_count: int = 0
     merged_to_close_count: int = 0
 
@@ -717,11 +790,15 @@ def parse_tracking_issue(
     *,
     maintainers: set[str] | None = None,
     extra_prs: list[LinkedPr] | None = None,
+    resolved: dict[int, ResolvedComment] | None = None,
+    triages: dict[int, CommentTriage] | None = None,
     now: datetime | None = None,
     stale_days: int = DEFAULT_STALE_DAYS,
 ) -> TrackingBoard:
     """Parse a tracking/task-assignment issue into an interactive board state."""
     now = now or utc_now()
+    resolved_map = resolved or {}
+    triage_map = triages or {}
     maintainers_low = {m.lower() for m in (maintainers or set()) if m}
     if issue.author:
         maintainers_low.add(issue.author.lower())
@@ -921,6 +998,11 @@ def parse_tracking_issue(
             }
             proposed_title = _extract_proposed_title(own_text, repo_names)
 
+        res_rec = resolved_map.get(c.id) if (not is_maint and not handled) else None
+        triage_rec = triage_map.get(c.id) if not is_maint else None
+        if triage_rec is not None and triage_rec.updated_at != comment_version_stamp(c):
+            triage_rec = None
+
         analyzed_comments.append(
             AnalyzedComment(
                 id=c.id,
@@ -932,6 +1014,14 @@ def parse_tracking_issue(
                 handled=handled,
                 handled_by=handled_by,
                 handled_at=handled_at,
+                resolved=res_rec is not None,
+                resolved_by=res_rec.by if res_rec is not None else None,
+                resolved_at=res_rec.at if res_rec is not None else None,
+                triage_needs_reply=(
+                    triage_rec.needs_reply if triage_rec is not None else None
+                ),
+                triage_reason=triage_rec.reason if triage_rec is not None else "",
+                triaged_at=triage_rec.triaged_at if triage_rec is not None else None,
                 intents=intents,
                 matched_task_ids=matched_ids,
                 matched_task_titles=matched_titles,
@@ -1143,7 +1233,25 @@ def parse_tracking_issue(
         open=sum(1 for t in tasks if t.status == "open"),
         drift_count=sum(1 for t in tasks if t.drift is not None),
         pending_comments=sum(
-            1 for c in analyzed_comments if not c.is_maintainer and not c.handled
+            1
+            for c in analyzed_comments
+            if not c.is_maintainer
+            and not c.handled
+            and not c.resolved
+            and c.triage_needs_reply is not False
+        ),
+        low_priority_comments=sum(
+            1
+            for c in analyzed_comments
+            if not c.is_maintainer
+            and not c.handled
+            and not c.resolved
+            and c.triage_needs_reply is False
+        ),
+        resolved_comments=sum(
+            1
+            for c in analyzed_comments
+            if not c.is_maintainer and not c.handled and c.resolved
         ),
         stale_count=sum(1 for t in tasks if t.is_stale),
         merged_to_close_count=sum(1 for t in tasks if t.status == "pr_merged"),
