@@ -669,7 +669,11 @@ pre.pre, pre.diff {
   background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 10px 12px; margin: 0;
   font: 12px/1.55 var(--mono); white-space: pre-wrap; word-break: break-word; max-width: 100%; overflow-x: auto; max-height: 520px; overflow-y: auto;
 }
-pre.diff { white-space: pre; }
+pre.diff { white-space: pre; word-break: normal; }
+/* Horizontal padding lives on each line so diff backgrounds span the full scrollable width. */
+pre.diff:has(> .diff-body) { padding: 10px 0; }
+.diff-body { display: block; min-width: 100%; width: max-content; }
+.diff-line { padding: 0 12px; }
 .diff-add { background: var(--add-bg); }
 .diff-del { background: var(--del-bg); }
 .diff-hunk { color: var(--info); }
