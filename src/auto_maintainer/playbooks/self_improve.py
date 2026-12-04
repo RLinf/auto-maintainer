@@ -78,7 +78,7 @@ CHECKS = (
 """What a change must pass before it becomes a PR: name, command, timeout. The code
 repository's CI (``.github/workflows/ci.yml``) runs the same."""
 
-MAX_REPAIRS = 2
+MAX_REPAIRS = 5
 """Turns the agent gets, after its first, to fix what the checks found."""
 
 FAILURE_OUTPUT = 6_000
@@ -189,12 +189,23 @@ class SelfImprove(Playbook):
             checks = await run_checks(ctx, path, mirror=mirror)
             repairs = 0
             tried: set[str] = set()
+            tried_checks: list[str] = []
+            prev_patch = changes.patch
+            edited = True
             while failed_checks(checks) and repairs < MAX_REPAIRS:
-                if repairs and check_failures(checks) == tried:
-                    # The last turn changed nothing the checks see: another one,
-                    # which reads the whole session again, would not either.
+                current_failures = check_failures(checks)
+                current_failed = failed_checks(checks)
+                if (
+                    repairs
+                    and not edited
+                    and current_failed == tried_checks
+                    and current_failures == tried
+                ):
+                    # The last turn changed neither the worktree nor what the
+                    # checks report: another turn would repeat the same result.
                     break
-                tried = check_failures(checks)
+                tried = current_failures
+                tried_checks = current_failed
                 repairs += 1
                 fixed = await ctx.ask(
                     AgentTask(
@@ -211,6 +222,9 @@ class SelfImprove(Playbook):
                     break
                 work = fixed
                 account = fixed.text.strip() or account
+                next_changes = await ctx.workspace.changes(path)
+                edited = next_changes.patch != prev_patch
+                prev_patch = next_changes.patch
                 checks = await run_checks(ctx, path, mirror=mirror)
             if failed_checks(checks):
                 changes = await ctx.workspace.changes(path)
@@ -360,13 +374,19 @@ def _repair_prompt(
     return "\n\n".join(
         [
             "The service ran its checks on your change to auto-maintainer's own code, "
-            "and some failed. The worktree still holds the change. Fix what they report, "
-            "keeping to what was asked; if a check fails for a reason the change did not "
-            "cause, say so.",
+            "and some failed. No PR or update is proposed until every check passes. "
+            "The worktree still holds the change. Fix every failure they report — do "
+            "not leave a failing check untouched or merely report it. Where your "
+            "change caused a failure, fix it while keeping to what was asked. Where a "
+            "check fails for a reason outside your change (such as a flaky test, a "
+            "pre-existing failure, or a parallel/container test issue), still "
+            "diagnose and fix it with the smallest sound change in this worktree, and "
+            "note in your closing message that the failure lay outside the original "
+            "request.",
             f"What was asked:\n\n{request}",
             *failure_blocks(checks),
             "Run what failed again (the failing tests, Ruff, the format check, or the "
-            "dashboard build) before you end. " + CLOSING,
+            "dashboard build) before you end, and verify it passes. " + CLOSING,
         ]
     )
 

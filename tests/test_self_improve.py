@@ -2199,3 +2199,83 @@ async def test_lab_run_self_checks_runs_dashboard_and_skips_when_npm_missing(
     assert [n for n, _, _ in partial] == ["tests", "lint", "format"]
     assert not any("npm run build" in cmd for cmd, _, _ in host.commands)
     assert any("npm not installed" in s for s in steps)
+
+
+def test_repair_prompt_requires_fixing_blocking_failures_outside_the_request() -> None:
+    """``_repair_prompt`` instructs the agent to fix every blocking failure,
+    including flaky or pre-existing ones outside its original change."""
+    from auto_maintainer.playbooks.self_improve import _repair_prompt
+
+    prompt = _repair_prompt(
+        "Fix diff colors.",
+        [
+            (
+                "tests",
+                TESTS,
+                _failing("FAILED tests/test_subproc.py::test_cancelling"),
+            )
+        ],
+    )
+    assert "do not leave a failing check untouched" in prompt
+    assert "outside your change" in prompt
+    assert "reason the change did not cause, say so" not in prompt
+    assert "FAILED tests/test_subproc.py::test_cancelling" in prompt
+
+
+async def test_repair_loop_continues_past_two_turns_and_after_same_failure_when_code_changed(
+    h: Harness,
+) -> None:
+    """When the agent edits the worktree, the repair loop neither aborts after a
+    repeated failure name nor gives up after 2 repair turns."""
+    assert MAX_REPAIRS >= 5
+    turns = 0
+
+    def work(task: AgentTask) -> AgentResult | dict:
+        nonlocal turns
+        if task.mode == "read_only":
+            return {"title": "fix(ui): fix diff colors", "summary": "Fixes diff."}
+        turns += 1
+        target = Path(task.workdir) / "src" / "ping.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"def ping() -> int:\n    return {turns}\n")
+        return AgentResult(
+            runtime="codex", ok=True, text=f"Turn {turns}.", session="sess-multi"
+        )
+
+    h.runner.on("self_improve", work)
+    h.sandbox.results = [
+        # Initial check: test_a fails
+        _failing("FAILED tests/test_subproc.py::test_cancelling"),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        # After repair 1 (agent edited worktree): same test still fails
+        _failing("FAILED tests/test_subproc.py::test_cancelling"),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        # After repair 2 (agent fixed test_a): pytest -x reveals test_b
+        _failing("FAILED tests/test_other.py::test_b"),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        # After repair 3 (past old MAX_REPAIRS=2): everything passes
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+    ]
+    await _improve(h)
+
+    edits = [
+        t for t in h.runner.tasks if t.kind == "self_improve" and t.mode != "read_only"
+    ]
+    assert len(edits) == 4
+    assert [t.resume_session for t in edits] == [
+        None,
+        "sess-multi",
+        "sess-multi",
+        "sess-multi",
+    ]
+    [pr] = h.forge.writes_of("create_service_pr")
+    assert "tests: `" in pr["body"] and "failed" not in pr["body"].split("## Checks")[1]
