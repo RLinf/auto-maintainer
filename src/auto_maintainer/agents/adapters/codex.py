@@ -65,7 +65,12 @@ from ..exec import (
     Step,
     classify_failure,
 )
-from ..structured import strict_schema
+from ..structured import (
+    extract_json,
+    prepare_strict_schema,
+    restore_strict_output,
+    schema_instructions,
+)
 from . import loads_object, partial, short
 
 _EFFORTS = {
@@ -230,6 +235,8 @@ class CodexConversation(Conversation):
         self.next_id = 0
         self.pending: dict[str, str] = {}
         self.thread_id: str | None = None
+        self.strict_output = False
+        self.last_text: str | None = None
 
     # -- Conversation ------------------------------------------------------------------
 
@@ -330,12 +337,20 @@ class CodexConversation(Conversation):
             self.thread_id = str(
                 (result.get("thread") or {}).get("id") or self.task.resume_session or ""
             )
+            prompt = _with_skill_dirs(self.task)
             params: dict[str, Any] = {
                 "threadId": self.thread_id,
-                "input": [{"type": "text", "text": _with_skill_dirs(self.task)}],
+                "input": [{"type": "text", "text": prompt}],
             }
             if self.task.output_schema is not None:
-                params["outputSchema"] = strict_schema(self.task.output_schema)
+                strict = prepare_strict_schema(self.task.output_schema)
+                if strict is not None:
+                    params["outputSchema"] = strict
+                    self.strict_output = True
+                else:
+                    params["input"][0]["text"] = prompt + schema_instructions(
+                        self.task.output_schema, prompt
+                    )
             if self.task.effort:
                 params["effort"] = _EFFORTS.get(self.task.effort, self.task.effort)
             return Step(
@@ -346,7 +361,12 @@ class CodexConversation(Conversation):
 
     def _notification(self, method: str, params: dict[str, Any]) -> Step:
         if method == "item/completed":
-            return Step(events=_item_events("completed", params.get("item") or {}))
+            item = params.get("item") or {}
+            if item.get("type") == "agentMessage":
+                text = str(item.get("text") or "")
+                if text:
+                    self.last_text = text
+            return Step(events=_item_events("completed", item))
         if method == "item/started":
             return Step(events=_item_events("started", params.get("item") or {}))
         if method == "thread/tokenUsage/updated":
@@ -369,6 +389,17 @@ class CodexConversation(Conversation):
             turn = params.get("turn") or {}
             status = str(turn.get("status") or "")
             if status == "completed":
+                if (
+                    self.strict_output
+                    and self.task.output_schema is not None
+                    and self.last_text
+                ):
+                    parsed = extract_json(self.last_text)
+                    if parsed is not None:
+                        restored = restore_strict_output(
+                            parsed, self.task.output_schema
+                        )
+                        return Step(events=[partial(structured=restored)], done=True)
                 return Step(done=True)
             message = str(
                 (turn.get("error") or {}).get("message") or f"codex turn {status}"

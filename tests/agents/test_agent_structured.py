@@ -14,14 +14,18 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from auto_maintainer.agents.structured import (
     extract_json,
+    has_open_object,
+    prepare_strict_schema,
     repair_prompt,
+    restore_strict_output,
     schema_instructions,
     strict_schema,
     validate,
+    validate_strict_schema,
 )
 
 
@@ -104,3 +108,178 @@ def test_strict_schema_requires_everything() -> None:
     assert (
         "default" in other["properties"] and "default" not in other["properties"]["ok"]
     )
+    assert validate_strict_schema(strict) == []
+    assert validate_strict_schema(other) == []
+
+
+def test_strict_schema_converts_typed_maps_and_restores_output() -> None:
+    from auto_maintainer.domain.review import (
+        FollowupResult,
+        QualityVerdict,
+        ReviewResult,
+    )
+    from auto_maintainer.playbooks.calibrate import CalibrationResult
+    from auto_maintainer.playbooks.evaluate import EvalAnswer
+    from auto_maintainer.playbooks.issue_diagnose import IssueDiagnosisAnswer
+    from auto_maintainer.playbooks.issue_evaluate import IssueEvalAnswer
+    from auto_maintainer.playbooks.review import REVIEW_FORM_MODEL
+    from auto_maintainer.playbooks.review_revise import (
+        FollowupRevision,
+        ReviewRevision,
+    )
+
+    for model in (
+        REVIEW_FORM_MODEL,
+        ReviewResult,
+        FollowupResult,
+        QualityVerdict,
+        ReviewRevision,
+        FollowupRevision,
+        EvalAnswer,
+        IssueEvalAnswer,
+        IssueDiagnosisAnswer,
+        CalibrationResult,
+    ):
+        raw = model.model_json_schema()
+        strict = prepare_strict_schema(raw)
+        assert strict is not None, model.__name__
+        assert validate_strict_schema(strict) == [], model.__name__
+
+    raw_form = REVIEW_FORM_MODEL.model_json_schema()
+    strict_form = strict_schema(raw_form)
+    sections_node = strict_form["properties"]["sections"]
+    assert sections_node["type"] == "array"
+    assert sections_node["items"]["type"] == "object"
+    assert set(sections_node["items"]["properties"]) == {"key", "value"}
+    assert sections_node["items"]["required"] == ["key", "value"]
+    assert sections_node["items"]["additionalProperties"] is False
+
+    wire_payload = {
+        "summary": "Looks good.",
+        "findings": [],
+        "dismissed": [],
+        "tests_run": [],
+        "sections": [
+            {"key": "Overview", "value": "Clean change."},
+            {"key": "Tests", "value": "Covered."},
+        ],
+        "recommendation": "approve",
+        "remaining_actions": [],
+        "labels": [],
+        "quality": {
+            "score": 90,
+            "reason": "Solid.",
+            "reasons": [
+                {"key": "en", "value": "Solid."},
+                {"key": "zh", "value": "扎实。"},
+            ],
+            "checks": [
+                {"key": "requirements", "value": True},
+                {"key": "docs", "value": None},
+            ],
+        },
+    }
+    restored = restore_strict_output(wire_payload, raw_form)
+    obj, err = validate(restored, REVIEW_FORM_MODEL)
+    assert err is None and obj is not None
+    assert list(restored["sections"].items()) == [
+        ("Overview", "Clean change."),
+        ("Tests", "Covered."),
+    ]
+    assert restored["quality"]["reasons"] == {"en": "Solid.", "zh": "扎实。"}
+    assert restored["quality"]["checks"] == {"requirements": True, "docs": None}
+
+
+def test_strict_schema_handles_nested_and_optional_maps() -> None:
+    class Nested(BaseModel):
+        grid: dict[str, dict[str, int]] = Field(default_factory=dict)
+        maybe: dict[str, str] | None = None
+        child: Item = Field(description="A child item.")
+
+    raw = Nested.model_json_schema()
+    strict = prepare_strict_schema(raw)
+    assert strict is not None
+    assert validate_strict_schema(strict) == []
+    assert strict["properties"]["child"] == {"$ref": "#/$defs/Item"}
+
+    decoded = restore_strict_output(
+        {
+            "grid": [
+                {
+                    "key": "row1",
+                    "value": [{"key": "a", "value": 1}, {"key": "b", "value": 2}],
+                }
+            ],
+            "maybe": [{"key": "k", "value": "v"}],
+            "child": {"name": "x", "note": None},
+        },
+        raw,
+    )
+    obj, err = validate(decoded, Nested)
+    assert err is None and obj is not None
+    assert obj.grid == {"row1": {"a": 1, "b": 2}}
+    assert obj.maybe == {"k": "v"}
+
+    decoded_none = restore_strict_output(
+        {"grid": [], "maybe": None, "child": {"name": "x", "note": None}}, raw
+    )
+    obj2, err2 = validate(decoded_none, Nested)
+    assert err2 is None and obj2 is not None and obj2.maybe is None
+
+
+def test_strict_schema_closes_bare_and_open_objects() -> None:
+    from auto_maintainer.playbooks.onboard import OnboardAnswer
+
+    for raw in (
+        {"type": "object"},
+        {"type": "object", "additionalProperties": True},
+        {"type": "object", "additionalProperties": False},
+        OnboardAnswer.model_json_schema(),
+    ):
+        strict = strict_schema(raw)
+        assert validate_strict_schema(strict) == []
+
+    assert has_open_object(OnboardAnswer.model_json_schema()) is True
+    assert prepare_strict_schema(OnboardAnswer.model_json_schema()) is None
+    assert has_open_object({"type": "object"}) is True
+    assert prepare_strict_schema({"type": "object"}) is None
+    assert has_open_object({"type": "object", "additionalProperties": False}) is False
+    assert prepare_strict_schema({"type": "object", "additionalProperties": False}) == {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    }
+
+
+def test_validate_strict_schema_catches_invalid_object_and_ref_schemas() -> None:
+    missing_props = {
+        "type": "object",
+        "properties": {
+            "sections": {"type": "object", "additionalProperties": False},
+        },
+        "required": ["sections"],
+        "additionalProperties": False,
+    }
+    errors = validate_strict_schema(missing_props)
+    assert any("schema.properties.sections.properties" in e for e in errors)
+
+    bad_required = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": [],
+        "additionalProperties": False,
+    }
+    assert any("required" in e for e in validate_strict_schema(bad_required))
+
+    bad_ref = {
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/Missing", "description": "nope"}},
+        "required": ["x"],
+        "additionalProperties": False,
+    }
+    ref_errors = validate_strict_schema(bad_ref)
+    assert any("sibling" in e for e in ref_errors)
+    assert any("unresolved" in e for e in ref_errors)
+
+    assert any("root" in e for e in validate_strict_schema({"type": "array"}))
