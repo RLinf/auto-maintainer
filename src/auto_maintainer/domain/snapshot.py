@@ -167,6 +167,7 @@ class ThreadComment(_Model):
     author: str
     body: str = ""
     commit_sha: str | None = None
+    """The commit the comment was written on (``originalCommit`` on GitHub), when known."""
     created_at: datetime | None = None
 
 

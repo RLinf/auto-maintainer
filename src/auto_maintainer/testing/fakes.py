@@ -25,7 +25,8 @@ import base64
 import inspect
 import itertools
 import json
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -826,6 +827,35 @@ class ScriptedRunner:
         self.questions = questions
 
 
+_DIFF_HEADER = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+
+
+def _filter_diff_paths(diff: str, wanted: set[str]) -> str:
+    out: list[str] = []
+    keep = False
+    for line in diff.splitlines():
+        m = _DIFF_HEADER.match(line)
+        if m:
+            keep = m.group(1) in wanted or m.group(2) in wanted
+        if keep:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _diff_paths(diff: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in diff.splitlines():
+        m = _DIFF_HEADER.match(line)
+        if not m:
+            continue
+        for p in (m.group(2), m.group(1)):
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
+    return out
+
+
 class FakeWorkspace:
     """Implements ``Workspace`` with temporary directories and a canned diff."""
 
@@ -833,6 +863,7 @@ class FakeWorkspace:
         self.root = root
         self.diff_text = diff_text
         self.diffs_by_head: dict[str, str] = {}
+        self.diffs_by_range: dict[tuple[str, str], str | None] = {}
         self.prepared: list[tuple[str, int | None, str]] = []
         self.released: list[Path] = []
         self.merge_conflicts: dict[str, str] = {}
@@ -869,11 +900,48 @@ class FakeWorkspace:
         self.prepared.append((repo, number, sha))
         return path
 
+    def _diff_for(self, base: str, head: str) -> str | None:
+        if (base, head) in self.diffs_by_range:
+            return self.diffs_by_range[(base, head)]
+        return self.diffs_by_head.get(head, self.diff_text)
+
     async def diff(
-        self, path: Any, base: str, head: str, max_bytes: int = 200_000
+        self,
+        path: Any,
+        base: str,
+        head: str,
+        max_bytes: int = 200_000,
+        *,
+        paths: Sequence[str] | None = None,
     ) -> str:
-        text = self.diffs_by_head.get(head, self.diff_text)
+        text = self._diff_for(base, head)
+        if text is None:
+            return ""
+        if paths is not None:
+            wanted = {p for p in paths if p}
+            if not wanted:
+                return ""
+            text = _filter_diff_paths(text, wanted)
         return text[:max_bytes]
+
+    async def changed_files(
+        self,
+        path: Any,
+        base: str,
+        head: str,
+        *,
+        paths: Sequence[str] | None = None,
+    ) -> list[str] | None:
+        text = self._diff_for(base, head)
+        if text is None:
+            return None
+        found = _diff_paths(text)
+        if paths is None:
+            return found
+        wanted = {p for p in paths if p}
+        if not wanted:
+            return []
+        return [p for p in found if p in wanted]
 
     async def release(self, path: Any) -> None:
         p = Path(path)

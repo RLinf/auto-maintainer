@@ -459,9 +459,29 @@ class Workspace(Protocol):
         ...
 
     async def diff(
-        self, path: Any, base: str, head: str, max_bytes: int = 200_000
+        self,
+        path: Any,
+        base: str,
+        head: str,
+        max_bytes: int = 200_000,
+        *,
+        paths: Sequence[str] | None = None,
     ) -> str:
-        """The three-dot diff ``base...head`` in the worktree, truncated to ``max_bytes``."""
+        """The three-dot diff ``base...head`` in the worktree, truncated to ``max_bytes``.
+        When ``paths`` is given, only those repository-relative paths are diffed."""
+        ...
+
+    async def changed_files(
+        self,
+        path: Any,
+        base: str,
+        head: str,
+        *,
+        paths: Sequence[str] | None = None,
+    ) -> list[str] | None:
+        """Repository-relative paths changed in ``base...head`` (restricted to ``paths``
+        when given), without diff bodies or truncation; ``None`` when ``base`` cannot be
+        compared."""
         ...
 
     async def release(self, path: Any) -> None: ...

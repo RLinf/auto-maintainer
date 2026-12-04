@@ -194,8 +194,9 @@ class Review(_Section):
     or gets new commits."""
     scan: ReviewScan = Field(default_factory=ReviewScan)
     comments: CommentChecks = Field(default_factory=CommentChecks)
-    """Whether open review comments are addressed by the code: an agent reads only
-    each comment and the code around it (``playbooks/comment_check``)."""
+    """Whether open review comments are addressed by the code: a quick read-only run
+    checks each comment against the PR's changes and checkout
+    (``playbooks/comment_check``)."""
     skill: str = "builtin:pr-review"
     """The skill reviews follow. ``builtin:<name>``: the repository's own review skill
     when it has one (a skill whose name or folder says review), else the service's

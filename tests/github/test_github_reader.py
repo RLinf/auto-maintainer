@@ -1090,3 +1090,45 @@ async def test_ruleset_only_protected_branch_distinguishes_404_from_403_protecti
     ).respond(404)
     info = await GitHubReader(client).get_repo("acme/widget")
     assert info.service_bypasses_rules is expected
+
+
+def test_review_thread_comment_uses_original_commit_sha():
+    """GitHub advances ``commit.oid`` to the PR head for non-outdated threads;
+    ``ThreadComment.commit_sha`` keeps ``originalCommit.oid`` when present and
+    falls back to ``commit.oid`` otherwise."""
+    from auto_maintainer.forges.github.reader import _PR_FIELDS
+
+    assert "originalCommit { oid }" in _PR_FIELDS
+    node = load_fixture("pr_node.json")
+    node["reviewThreads"]["nodes"] = [
+        {
+            "id": "PRRT_live",
+            "isResolved": False,
+            "isOutdated": False,
+            "path": "widget/scheduler/ports.py",
+            "line": 12,
+            "comments": {
+                "nodes": [
+                    {
+                        "databaseId": 8101,
+                        "author": {"login": "maint"},
+                        "body": "Pin this version.",
+                        "createdAt": "2026-10-01T12:00:00Z",
+                        "originalCommit": {"oid": "1111" * 10},
+                        "commit": {"oid": "9999" * 10},
+                    },
+                    {
+                        "databaseId": 8102,
+                        "author": {"login": "alice"},
+                        "body": "Done.",
+                        "createdAt": "2026-10-01T13:00:00Z",
+                        "originalCommit": None,
+                        "commit": {"oid": "9999" * 10},
+                    },
+                ]
+            },
+        }
+    ]
+    pr = snapshot_from_graphql("acme/widget", node)
+    assert pr.threads[0].comments[0].commit_sha == "1111" * 10
+    assert pr.threads[0].comments[1].commit_sha == "9999" * 10

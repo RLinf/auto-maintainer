@@ -476,3 +476,44 @@ async def test_a_checkout_works_from_the_mirror_when_the_forge_is_out_of_reach(
     await ws.release(path)
     with pytest.raises(ProcError):
         await ws.prepare("acme/widget", 7, "f" * 40, "main")
+
+
+async def test_path_scoped_diff_and_changed_files_survive_large_base_merge(
+    tmp_path: Path,
+) -> None:
+    """Path-scoped ``diff`` and ``changed_files`` find PR changes even when merging
+    the base branch adds more than 200 KB of unrelated diffs ahead of them."""
+    forge, work, _ = _repo_with_pr(tmp_path)
+    (work / "old_helper.py").write_text("helper\n")
+    (work / "z_other.py").write_text("before\n")
+    c1 = _commit(work, "v1\n", "pr initial")
+    git(work, "checkout", "-q", "main")
+    (work / "a_huge_main_file.txt").write_text(("x" * 99 + "\n") * 2500)
+    git(work, "add", ".")
+    git(work, "commit", "-q", "-m", "large main change")
+    git(work, "push", "-q", "origin", "main")
+
+    git(work, "checkout", "-q", "feature")
+    git(work, "merge", "-q", "--no-edit", "main")
+    (work / "old_helper.py").unlink()
+    (work / "z_other.py").write_text("after\n")
+    head = _commit(work, "v2 fixed\n", "address comments")
+    git(work, "push", "-q", "origin", "feature:refs/pull/7/head")
+
+    ws = GitWorkspace(tmp_path / "data", forge_url=f"file://{forge}")
+    path = await ws.prepare("acme/widget", 7, head, "main")
+    try:
+        full = await ws.diff(path, c1, head)
+        assert "[diff truncated]" in full and "loader.py" not in full
+        scoped = await ws.diff(path, c1, head, paths=["loader.py"])
+        assert "+v2 fixed" in scoped and "a_huge_main_file.txt" not in scoped
+        assert await ws.diff(path, c1, head, paths=[]) == ""
+
+        changed = await ws.changed_files(
+            path, c1, head, paths=["loader.py", "old_helper.py", "z_other.py"]
+        )
+        assert changed == ["loader.py", "old_helper.py", "z_other.py"]
+        assert await ws.changed_files(path, c1, head, paths=[]) == []
+        assert await ws.changed_files(path, "0" * 40, head, paths=["loader.py"]) is None
+    finally:
+        await ws.release(path)

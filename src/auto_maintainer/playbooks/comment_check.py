@@ -12,24 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Comment checks (design 5.6): whether a PR's open review comments are addressed
+"""Comment checks (design 5.5): whether a PR's open review comments are addressed
 by its code now, for its review progress.
 
-``CommentCheckPlaybook`` reads only what each comment needs: the comment thread, the
-changes to its file since the comment was written, and the code around its line at
-the PR's head; one quick agent run judges every comment of the PR at once and sums
-each up in one line. It posts nothing: the results go to the store
-(``domain/review_progress.checks_key``), where the PR's review progress counts a
-comment found addressed as fixed. A check runs when someone asks on the dashboard
-(``comments.check``, for some comments or all) or from ``CommentScan`` on the
-repository's ``review.comments.schedule``; never on each push. A periodic check reads
-again only the comments whose file changed since they were last checked, so a PR
-that did not change costs nothing.
+``CommentCheckPlaybook`` gathers each comment thread, the path-scoped changes to
+its file since the comment's original commit, other PR files changed since then,
+and the code around its line at the PR's head; one quick agent run in the read-only
+checkout judges each batch and may inspect files or git history when a fix lives
+elsewhere in the file, in another file, or on shifted lines. It posts nothing: the
+results go to the store (``domain/review_progress.checks_key``), where the PR's
+review progress counts a comment found addressed as fixed. A check runs when
+someone asks on the dashboard (``comments.check``, for some comments or all) or
+from ``CommentScan`` on the repository's ``review.comments.schedule``; never on
+each push. A periodic check carries forward comments when no PR file changed since
+their last check (or an already-addressed comment whose own file did not change),
+while re-checking unaddressed comments whenever any PR file changed.
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
@@ -45,12 +46,12 @@ from ..domain.scoring import priority_key
 from ..domain.snapshot import PrSnapshot, PrState, ReviewThread
 from .base import Playbook, PlaybookContext, PlaybookResult, in_scope
 from .evaluate import rubric_of
-from .prompts import schema_hint, untrusted
+from .prompts import checkout_line, schema_hint, untrusted
 from .review_scan import scan_due
 
 SCAN_STATE = "comment_scan:{repo}"
 CONTEXT_LINES = 25
-_FILE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+MAX_PROMPT_COMMITS = 40
 
 
 class CheckedComment(BaseModel):
@@ -77,17 +78,21 @@ def open_threads(pr: PrSnapshot) -> list[ReviewThread]:
     ]
 
 
-def file_sections(diff: str) -> dict[str, str]:
-    """A unified diff split by the file each part changes (its new path)."""
-    out: dict[str, list[str]] = {}
-    current: list[str] | None = None
-    for line in diff.splitlines():
-        m = _FILE.match(line)
-        if m:
-            current = out.setdefault(m.group(2), [])
-        if current is not None:
-            current.append(line)
-    return {path: "\n".join(lines) for path, lines in out.items()}
+def _unchanged(
+    thread: ReviewThread,
+    old: CommentCheck,
+    changed: set[str] | None,
+) -> bool:
+    """Whether a previously checked comment can keep its result at the new head."""
+    if changed is None:
+        return False
+    if not changed:
+        return True
+    return (
+        old.status == "addressed"
+        and thread.path is not None
+        and thread.path not in changed
+    )
 
 
 def _around(workdir: Path, path: str | None, line: int | None) -> str:
@@ -102,7 +107,12 @@ def _around(workdir: Path, path: str | None, line: int | None) -> str:
     except OSError:
         return ""
     if line is None:
-        return ""
+        if len(lines) <= CONTEXT_LINES * 2:
+            return "\n".join(f"{i + 1:>5}  {text}" for i, text in enumerate(lines))
+        return (
+            f"(lines shifted; {len(lines)} lines at head — "
+            f"read `{path}` in the checkout if needed)"
+        )
     start = max(0, line - 1 - CONTEXT_LINES)
     end = min(len(lines), line + CONTEXT_LINES)
     return "\n".join(f"{i + 1:>5}  {lines[i]}" for i in range(start, end))
@@ -125,6 +135,7 @@ class CommentCheckPlaybook(Playbook):
         pr = await ctx.forge.get_pr(event.repo, event.number)
         if pr is None or pr.state != PrState.OPEN:
             return PlaybookResult(result={"skipped": "the PR is not open"})
+        ctx.trusted_input = await ctx.author_is_team(pr)
         wanted = set(event.payload.get("thread_ids") or [])
         key = checks_key(pr.repo, pr.number)
         known = load_checks(await ctx.store.get_state(key))
@@ -156,24 +167,44 @@ class CommentCheckPlaybook(Playbook):
                 {k: v.model_dump(mode="json") for k, v in checked.items() if k in live},
             )
 
-        try:
-            diffs: dict[str, dict[str, str]] = {}
+        scope_paths = sorted({*pr.paths, *(t.path for t in threads if t.path)})
 
-            async def sections(base: str) -> dict[str, str]:
-                if base not in diffs:
-                    diffs[base] = file_sections(
-                        await ctx.workspace.diff(workdir, base, pr.head_sha)
+        try:
+            changed_cache: dict[str, set[str] | None] = {}
+            file_diffs: dict[tuple[str, str], str] = {}
+
+            async def changed_since(base: str) -> set[str] | None:
+                if base not in changed_cache:
+                    files = await ctx.workspace.changed_files(
+                        workdir,
+                        base,
+                        pr.head_sha,
+                        paths=scope_paths or None,
                     )
-                return diffs[base]
+                    changed_cache[base] = set(files) if files is not None else None
+                return changed_cache[base]
+
+            async def file_diff(base: str, path: str | None) -> str:
+                if not path:
+                    return ""
+                pair = (base, path)
+                if pair not in file_diffs:
+                    file_diffs[pair] = await ctx.workspace.diff(
+                        workdir, base, pr.head_sha, paths=[path]
+                    )
+                return file_diffs[pair]
 
             if not wanted:
-                # A comment checked before whose file did not change since keeps
-                # its result, now as of this head: otherwise the scan takes the PR
-                # up again on every run, and PRs that did change wait behind it.
+                # A comment checked before keeps its result at this head when no PR
+                # file changed since, or when it was already addressed and its own
+                # file did not change. Unaddressed comments are re-checked whenever
+                # any PR file changed so cross-file fixes are picked up.
                 kept, carried = [], 0
                 for t in threads:
                     old = known.get(t.id)
-                    if old is not None and t.path not in await sections(old.head_sha):
+                    if old is not None and _unchanged(
+                        t, old, await changed_since(old.head_sha)
+                    ):
                         checked[t.id] = old.model_copy(update={"head_sha": pr.head_sha})
                         carried += 1
                     else:
@@ -186,7 +217,7 @@ class CommentCheckPlaybook(Playbook):
                 if not threads:
                     return PlaybookResult(
                         result={
-                            "skipped": "no commented file changed since its check",
+                            "skipped": "no relevant file changed since its check",
                             "carried": carried,
                         }
                     )
@@ -198,9 +229,16 @@ class CommentCheckPlaybook(Playbook):
                     AgentTask(
                         kind=TaskKind.COMMENT_CHECK,
                         prompt=await _prompt(
-                            ids, sections, workdir, info.default_branch, pr, profile
+                            ids,
+                            file_diff,
+                            changed_since,
+                            workdir,
+                            info.default_branch,
+                            pr,
+                            profile,
                         ),
                         workdir=workdir,
+                        mode="read_only",
                         output_schema=CommentCheckResult.model_json_schema(),
                         repo=pr.repo,
                         pr=pr.number,
@@ -240,7 +278,8 @@ class CommentCheckPlaybook(Playbook):
 
 async def _prompt(
     ids: dict[str, ReviewThread],
-    sections: Callable[[str], Awaitable[dict[str, str]]],
+    file_diff: Callable[[str, str | None], Awaitable[str]],
+    changed_since: Callable[[str], Awaitable[set[str] | None]],
     workdir: Path,
     default_branch: str,
     pr: PrSnapshot,
@@ -249,40 +288,82 @@ async def _prompt(
     """What the agent reads to check the comments ``ids`` against the code now."""
     blocks = []
     for cid, t in ids.items():
-        since = t.comments[0].commit_sha or f"origin/{default_branch}"
-        change = (await sections(since)).get(t.path or "", "")
+        orig_sha = t.comments[0].commit_sha
+        since = orig_sha or f"origin/{default_branch}"
+        since_label = orig_sha[:12] if orig_sha else f"origin/{default_branch}"
+        change = await file_diff(since, t.path)
+        changed_files = await changed_since(since)
+        other_changed = (
+            sorted(p for p in changed_files if p != t.path) if changed_files else []
+        )
         talk = "\n\n".join(f"{c.author}: {c.body}" for c in t.comments)
-        blocks.append(
-            "\n".join(
-                [
-                    f"### Item {cid}: {t.path or '(no file)'}"
-                    f"{f':{t.line}' if t.line else ' (lines changed since)'}",
-                    untrusted(f"{cid}.comments", talk, 3000),
-                    untrusted(
-                        f"{cid}.changes_since_comment",
-                        change or "(this file did not change since the comment)",
-                        6000,
-                    ),
-                    untrusted(
-                        f"{cid}.code_now",
-                        _around(workdir, t.path, t.line) or "(not shown)",
-                        4000,
-                    ),
-                ]
+        parts = [
+            f"### Item {cid}: {t.path or '(no file)'}"
+            f"{f':{t.line}' if t.line else ' (lines changed since)'}"
+            f" (comment commit: {since_label})",
+            untrusted(f"{cid}.comments", talk, 3000),
+            untrusted(
+                f"{cid}.changes_since_comment",
+                change or "(this file did not change since the comment)",
+                6000,
+            ),
+        ]
+        if other_changed:
+            parts.append(
+                untrusted(
+                    f"{cid}.other_changed_files",
+                    "\n".join(other_changed),
+                    2000,
+                )
+            )
+        parts.append(
+            untrusted(
+                f"{cid}.code_now",
+                _around(workdir, t.path, t.line) or "(not shown)",
+                4000,
             )
         )
+        blocks.append("\n".join(parts))
+
+    pr_files = "\n".join(
+        f"{f.change_type.lower():9} {f.path} (+{f.additions}/-{f.deletions})"
+        for f in pr.files
+    )
+    recent_commits = pr.commits[-MAX_PROMPT_COMMITS:]
+    commit_lines = [f"{c.sha[:7]} {c.subject}" for c in recent_commits]
+    if len(pr.commits) > MAX_PROMPT_COMMITS:
+        commit_lines.insert(
+            0,
+            f"(showing the last {MAX_PROMPT_COMMITS} of {len(pr.commits)} commits)",
+        )
+    pr_commits = "\n".join(commit_lines)
+    header = [
+        "Reviewers left these comments on a pull request. For each item, say "
+        "in one line (at most 100 characters) what the comment asks, then "
+        "whether the code as it is now does it: `addressed` (it does, or the "
+        "concern no longer applies), `partly`, `open` (not yet), or "
+        "`unclear` (a question or discussion the code cannot settle). Give a "
+        "one-line reason, and for `addressed` the commit that did it when the "
+        "changes show it.",
+        f"{checkout_line(pr.head_sha, default_branch)} "
+        "Start from the excerpts below. When an excerpt does not settle an "
+        "item — for instance, a fix may live elsewhere in the same file, in "
+        "another file of the PR, across earlier commits, or lines shifted or "
+        "the file was moved or deleted — read files or run read-only git "
+        "commands (`git diff`, `git log`, `git show`, `git grep`) in the "
+        "working directory to verify before marking it `open`, `partly`, or "
+        "`unclear`. Do not run tests, builds, scripts, or the PR's code; do "
+        "not ask questions, post, push, or edit files.",
+        f"Write the summaries and reasons in {profile.languages.internal}.",
+        f"Head: {pr.head_sha}.",
+    ]
+    if pr_files:
+        header.append(untrusted("pr.files", pr_files, 8_000))
+    if pr_commits:
+        header.append(untrusted("pr.commits", pr_commits, 4_000))
     return "\n\n".join(
         [
-            "Reviewers left these comments on a pull request. For each item, say "
-            "in one line (at most 100 characters) what the comment asks, then "
-            "whether the code as it is now does it: `addressed` (it does, or the "
-            "concern no longer applies), `partly`, `open` (not yet), or "
-            "`unclear` (a question or discussion the code cannot settle, or "
-            "what you were given does not show). Give a one-line reason, and "
-            "for `addressed` the commit that did it when the changes show it. "
-            "Judge only from what is given here; do not run anything.",
-            f"Write the summaries and reasons in {profile.languages.internal}.",
-            f"Head: {pr.head_sha}.",
+            *header,
             *blocks,
             schema_hint(CommentCheckResult.model_json_schema()),
         ]
