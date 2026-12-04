@@ -34,11 +34,17 @@ from ..domain.actions import (
 from ..domain.events import Event, EventKind
 from ..domain.ids import new_id
 from ..domain.issue_tasks import (
+    CommentTriage,
+    ResolvedComment,
     TaskUpdateOp,
     TrackingBoard,
     apply_task_updates,
+    comment_triage_key,
     extract_pr_refs,
+    load_comment_triages,
+    load_resolved_comments,
     parse_tracking_issue,
+    resolved_comments_key,
 )
 from ..domain.issues import (
     BASE_CATEGORY_SCORES,
@@ -110,6 +116,17 @@ class CommentReplyBody(BaseModel):
     task_id: str | None = None
 
 
+class CommentResolveBody(BaseModel):
+    comment_ids: list[int] = Field(min_length=1, max_length=200)
+    resolved: bool = True
+
+
+class CommentTriageBody(BaseModel):
+    comment_ids: list[int] | None = Field(default=None, max_length=200)
+    agent: str | None = None
+    force: bool = False
+
+
 class TaskNudgeDraftBody(BaseModel):
     kind: Literal["congrats", "stale", "welcome"]
     task_title: str = Field(min_length=1, max_length=200)
@@ -169,6 +186,8 @@ async def _build_tracking_board(
     ev: IssueEvaluation,
     *,
     include_local_prs: bool = True,
+    resolved: dict[int, ResolvedComment] | None = None,
+    triages: dict[int, CommentTriage] | None = None,
 ) -> TrackingBoard | None:
     if ev.effective_category != "tracking" and not is_tracking_issue(issue):
         return None
@@ -195,10 +214,22 @@ async def _build_tracking_board(
     except Exception:
         pass
     extra_prs = await _extra_prs_for_issue(service, issue) if include_local_prs else []
+    if resolved is None:
+        resolved = load_resolved_comments(
+            await service.store.get_state(
+                resolved_comments_key(issue.repo, issue.number)
+            )
+        )
+    if triages is None:
+        triages = load_comment_triages(
+            await service.store.get_state(comment_triage_key(issue.repo, issue.number))
+        )
     return parse_tracking_issue(
         issue,
         maintainers=maintainers,
         extra_prs=extra_prs,
+        resolved=resolved,
+        triages=triages,
         now=service.a.clock.now(),
     )
 
@@ -362,12 +393,39 @@ def build_router() -> APIRouter:
                 else []
             )
             now = service.a.clock.now()
-            for issue in issues:
-                ev = evals.get(issue.number) or heuristic_issue_evaluation(
-                    issue, goals, now
+            ev_by_num = {
+                issue.number: evals.get(issue.number)
+                or heuristic_issue_evaluation(issue, goals, now)
+                for issue in issues
+            }
+            tracking_nums = [
+                issue.number
+                for issue in issues
+                if ev_by_num[issue.number].effective_category == "tracking"
+                or is_tracking_issue(issue)
+            ]
+            state_keys = [
+                k
+                for num in tracking_nums
+                for k in (
+                    resolved_comments_key(rname, num),
+                    comment_triage_key(rname, num),
                 )
+            ]
+            states = await service.store.get_states(state_keys) if state_keys else {}
+            for issue in issues:
+                ev = ev_by_num[issue.number]
                 board = await _build_tracking_board(
-                    service, issue, ev, include_local_prs=False
+                    service,
+                    issue,
+                    ev,
+                    include_local_prs=False,
+                    resolved=load_resolved_comments(
+                        states.get(resolved_comments_key(rname, issue.number))
+                    ),
+                    triages=load_comment_triages(
+                        states.get(comment_triage_key(rname, issue.number))
+                    ),
                 )
                 row = _serialize_row(
                     issue,
@@ -491,6 +549,8 @@ def build_router() -> APIRouter:
                 and any("/pull/" in c.body or "#" in c.body for c in issue.comments)
             )
         )
+        prev_issue = issue
+        refreshed_fresh = False
         if needs_fetch:
             try:
                 fresh = await service.a.forge.get_issue(repo, number)
@@ -521,6 +581,7 @@ def build_router() -> APIRouter:
                         )
                 await service.store.save_issue_snapshot(fresh)
                 issue = fresh
+                refreshed_fresh = True
         if issue is None:
             raise HTTPException(404, f"{repo}#{number} not found")
 
@@ -548,6 +609,10 @@ def build_router() -> APIRouter:
             )
             await service.store.save_issue_evaluation(ev)
         diag = await service.store.get_issue_diagnosis(repo, number)
+        if refreshed_fresh and (
+            ev.effective_category == "tracking" or is_tracking_issue(issue)
+        ):
+            await service.poller.queue_tracking_comment_triage(prev_issue, issue)
         tracking = await _build_tracking_board(service, issue, ev)
 
         actions = await service.store.list_actions(
@@ -604,10 +669,16 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = repo_param(repo)
         await require_view(service, user, repo)
+        prev = await service.store.get_issue_snapshot(repo, number)
         fresh = await service.a.forge.get_issue(repo, number)
         if fresh is None:
             raise HTTPException(404, f"{repo}#{number} not found")
         await service.store.save_issue_snapshot(fresh)
+        ev = await service.store.get_issue_evaluation(repo, number)
+        if (
+            ev is not None and ev.effective_category == "tracking"
+        ) or is_tracking_issue(fresh):
+            await service.poller.queue_tracking_comment_triage(prev, fresh)
         return {"issue": fresh.model_dump(mode="json")}
 
     @r.post("/{repo:path}/{number:int}/override")
@@ -924,6 +995,120 @@ def build_router() -> APIRouter:
             "repo": repo,
             "number": number,
             "comment_id": comment_id,
+            "run": "queued",
+            "event": event.id,
+        }
+
+    @r.post("/{repo:path}/{number:int}/comments/resolve")
+    async def resolve_comments(
+        request: Request,
+        repo: str,
+        number: int,
+        body: CommentResolveBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Mark one or more tracking-issue comments resolved or reopened in the
+        service store without posting anything to the forge."""
+        service = service_of(request)
+        repo = repo_param(repo)
+        await require_grant(
+            service, user, repo, Grant.REVIEW_ANY, "resolve tracking issue comments"
+        )
+        issue = await service.store.get_issue_snapshot(
+            repo, number
+        ) or await service.a.forge.get_issue(repo, number)
+        if issue is None:
+            raise HTTPException(404, f"{repo}#{number} not found")
+
+        known_ids = {c.id for c in issue.comments}
+        unique_ids = list(dict.fromkeys(body.comment_ids))
+        target_ids = (
+            [cid for cid in unique_ids if cid in known_ids] if known_ids else unique_ids
+        )
+
+        key = resolved_comments_key(repo, number)
+        current = load_resolved_comments(await service.store.get_state(key))
+        now = service.a.clock.now()
+        if body.resolved:
+            for cid in target_ids:
+                current[cid] = ResolvedComment(comment_id=cid, by=user.login, at=now)
+        else:
+            for cid in target_ids:
+                current.pop(cid, None)
+
+        await service.store.set_state(
+            key,
+            {str(k): v.model_dump(mode="json") for k, v in current.items()},
+        )
+        if target_ids:
+            verb = "resolved" if body.resolved else "reopened"
+            await service.store.add_audit(
+                AuditEntry(
+                    kind="issue_comment_resolve",
+                    repo=repo,
+                    number=number,
+                    actor=user.login,
+                    summary=f"issue #{number}: {verb} {len(target_ids)} comment(s)",
+                )
+            )
+        return {
+            "repo": repo,
+            "number": number,
+            "resolved": body.resolved,
+            "comment_ids": target_ids,
+            "count": len(target_ids),
+        }
+
+    @r.post("/{repo:path}/{number:int}/comments/triage")
+    async def triage_comments(
+        request: Request,
+        repo: str,
+        number: int,
+        body: CommentTriageBody | None = None,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Queue quick-model reply-necessity triage for unhandled tracking-issue comments."""
+        service = service_of(request)
+        repo = repo_param(repo)
+        await require_grant(
+            service, user, repo, Grant.REVIEW_ANY, "triage tracking issue comments"
+        )
+        agent = body.agent if body else None
+        if agent:
+            check_agent(service, agent)
+        for job in await service.store.list_jobs(ACTIVE_JOBS, limit=1000):
+            if (
+                job.playbook == "issue_comment_triage"
+                and job.repo == repo
+                and job.number == number
+            ):
+                first = job.events[0].get("id") if job.events else None
+                return {
+                    "repo": repo,
+                    "number": number,
+                    "run": "joined",
+                    "event": first or job.id,
+                }
+        event = Event(
+            kind=EventKind.ISSUE_COMMENT_TRIAGE,
+            repo=repo,
+            number=number,
+            payload={
+                "by": user.login,
+                **(
+                    {"comment_ids": body.comment_ids}
+                    if body and body.comment_ids
+                    else {}
+                ),
+                **({"agent": agent} if agent else {}),
+                **({"force": True} if body and body.force else {}),
+            },
+            source="dashboard",
+        )
+        await service.bus.publish(event)
+        return {
+            "repo": repo,
+            "number": number,
             "run": "queued",
             "event": event.id,
         }

@@ -35,6 +35,7 @@ const PLAYBOOK: Record<string, { label: string; icon: IconName }> = {
   evaluate: { label: "Priority evaluation", icon: "sort" },
   issue_evaluate: { label: "Issue priority evaluation", icon: "issue" },
   issue_diagnose: { label: "Issue verification", icon: "issue" },
+  issue_comment_triage: { label: "Comment triage", icon: "issue" },
   quality: { label: "Quality score", icon: "sparkles" },
   quick_quality: { label: "Quick quality score", icon: "sparkles" },
 };
@@ -398,7 +399,13 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
               <>
                 {" "}
                 <Link
-                  to={d.playbook === "issue_evaluate" || d.playbook === "issue_diagnose" ? issuePath(d.repo ?? "", d.number) : prPath(d.repo ?? "", d.number)}
+                  to={
+                    d.playbook === "issue_evaluate" ||
+                    d.playbook === "issue_diagnose" ||
+                    d.playbook === "issue_comment_triage"
+                      ? issuePath(d.repo ?? "", d.number)
+                      : prPath(d.repo ?? "", d.number)
+                  }
                   className="small"
                 >
                   {d.repo}#{d.number}
@@ -667,7 +674,20 @@ function Step({ step, result }: { step: JobStep; result: JobStep | null }) {
  * stopped. */
 function Outcome({ job }: { job: AgentJob }) {
   const t = useT();
+  const toast = useToast();
+  const [resolvedHere, setResolvedHere] = useState(false);
+  useEffect(() => setResolvedHere(false), [job.id]);
   const r = job.result ?? {};
+  const resolveComment = useAct(
+    (payload: { repo: string; number: number; comment_id: number; resolved: boolean }) =>
+      api.post(`/api/issues/${payload.repo}/${payload.number}/comments/resolve`, {
+        comment_ids: [payload.comment_id],
+        resolved: payload.resolved,
+      }),
+    job.repo && job.number != null
+      ? [["issue", job.repo, String(job.number)], ["issues"]]
+      : [["issues"]],
+  );
   if (job.status === "failed" || job.status === "cancelled")
     return (
       <div className="outcome bad">
@@ -677,6 +697,64 @@ function Outcome({ job }: { job: AgentJob }) {
   if (job.status !== "done") return null;
   const lines: ReactNode[] = [];
   if (typeof r.skipped === "string") lines.push(<span key="s">{r.skipped}</span>);
+  if (job.playbook === "issue_comment_triage" && typeof r.triaged === "number" && r.triaged > 0) {
+    lines.push(
+      <span key="triage">
+        {r.triaged as number} {t("triaged")}
+        {typeof r.needs_reply === "number" ? ` · ${r.needs_reply as number} ${t("Needs reply")}` : ""}
+        {typeof r.no_reply_needed === "number" ? ` · ${r.no_reply_needed as number} ${t("Likely no reply needed")}` : ""}
+      </span>,
+    );
+  }
+  if (job.playbook === "issue_diagnose" && r.needs_reply === false) {
+    const reason =
+      (typeof r.no_reply_reason === "string" && r.no_reply_reason) ||
+      (typeof r.summary === "string" && r.summary) ||
+      "";
+    const commentId = typeof r.comment_id === "number" ? r.comment_id : null;
+    lines.push(
+      <span key="no-reply" className="stack" style={{ gap: 6 }}>
+        <span>
+          <strong>{t("No GitHub reply needed")}</strong>
+          {reason ? <span className="muted"> · {reason}</span> : null}
+        </span>
+        {commentId != null && job.repo && job.number != null && (
+          <span className="row" style={{ gap: 6 }}>
+            <button
+              className="primary sm"
+              disabled={resolveComment.isPending || resolvedHere}
+              onClick={() =>
+                resolveComment.mutate(
+                  { repo: job.repo!, number: job.number!, comment_id: commentId, resolved: true },
+                  {
+                    onSuccess: () => {
+                      setResolvedHere(true);
+                      toast({
+                        title: t("Comment resolved"),
+                        body: t("Hidden from pending comments without posting to GitHub."),
+                        icon: "check",
+                        action: {
+                          label: t("Undo"),
+                          onClick: () =>
+                            resolveComment.mutate(
+                              { repo: job.repo!, number: job.number!, comment_id: commentId, resolved: false },
+                              { onSuccess: () => setResolvedHere(false) },
+                            ),
+                        },
+                      });
+                    },
+                  },
+                )
+              }
+            >
+              <Icon name="check" size={13} />
+              {resolvedHere ? t("Resolved") : t("Resolve comment")}
+            </button>
+          </span>
+        )}
+      </span>,
+    );
+  }
   if (job.playbook === "evaluate" && typeof r.tier === "string")
     lines.push(
       <span key="tier">

@@ -22,3 +22,4 @@ translate:    {primary: claude-code, fallback: [codex, antigravity, opencode, ge
 comment_check: {primary: claude-code, fallback: [codex, antigravity, opencode, gemini], effort: low, timeout_seconds: 600}
 issue_evaluate: {primary: antigravity, fallback: [claude-code, codex, opencode, gemini], effort: low, timeout_seconds: 600}
 issue_diagnose: {primary: claude-code, fallback: [codex, antigravity, opencode, gemini], timeout_seconds: 1800}
+issue_comment_triage: {primary: claude-code, fallback: [codex, antigravity, opencode, gemini], effort: low, timeout_seconds: 300}

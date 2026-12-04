@@ -32,6 +32,7 @@ from .followup import Followup
 from .governance import GovernancePlaybook
 from .housekeeping import Journal, LabTest, Stale
 from .hygiene import Hygiene
+from .issue_comment_triage import IssueCommentTriagePlaybook
 from .issue_diagnose import IssueDiagnosePlaybook
 from .issue_evaluate import IssueEvaluatePlaybook
 from .learn import LearnFromRejection
@@ -92,6 +93,7 @@ def all_playbooks() -> list[Playbook]:
         PersonNotesScan(),
         IssueEvaluatePlaybook(),
         IssueDiagnosePlaybook(),
+        IssueCommentTriagePlaybook(),
     ]
 
 

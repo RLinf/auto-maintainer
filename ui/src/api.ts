@@ -443,6 +443,8 @@ export interface TrackingSummary {
   open: number;
   drift_count: number;
   pending_comments: number;
+  low_priority_comments?: number;
+  resolved_comments?: number;
   stale_count: number;
   merged_to_close_count: number;
 }
@@ -503,6 +505,12 @@ export interface AnalyzedComment {
   handled: boolean;
   handled_by: string | null;
   handled_at: string | null;
+  resolved?: boolean;
+  resolved_by?: string | null;
+  resolved_at?: string | null;
+  triage_needs_reply?: boolean | null;
+  triage_reason?: string;
+  triaged_at?: string | null;
   intents: CommentIntent[];
   matched_task_ids: string[];
   matched_task_titles: string[];

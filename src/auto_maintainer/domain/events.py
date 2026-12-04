@@ -41,6 +41,8 @@ class EventKind(StrEnum):
     """Non-completed checks appeared or changed state (for example, a fork PR
     workflow held for approval or a rerun entering the runner queue)."""
     ISSUE_OPENED = "issue.opened"
+    ISSUE_COMMENT_TRIAGE = "issue.comment_triage"
+    """Triage unhandled tracking-issue comments to classify whether each needs a reply."""
     REPO_ADDED = "repo.added"
     REPO_FILES_CHANGED = "repo.files_changed"
     SCHEDULE_TICK = "schedule.tick"

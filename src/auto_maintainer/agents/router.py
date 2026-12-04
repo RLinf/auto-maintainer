@@ -96,7 +96,15 @@ def _scrubbed(value: Any) -> Any:
 
 
 QUICK_KINDS = frozenset(
-    {"triage", "evaluate", "ci_diagnose", "comment_check", "translate", "hygiene"}
+    {
+        "triage",
+        "evaluate",
+        "ci_diagnose",
+        "comment_check",
+        "translate",
+        "hygiene",
+        "issue_comment_triage",
+    }
 )
 """Task kinds that run on an agent's ``quick_model`` (the service settings), when it
 has one: short answers from what the prompt holds, where a faster model costs less

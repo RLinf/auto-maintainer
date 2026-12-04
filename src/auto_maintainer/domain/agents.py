@@ -98,6 +98,8 @@ class TaskKind(StrEnum):
     """Classify and score an issue's priority."""
     ISSUE_DIAGNOSE = "issue_diagnose"
     """Verify an issue against the codebase and draft a reply."""
+    ISSUE_COMMENT_TRIAGE = "issue_comment_triage"
+    """Classify whether unhandled tracking-issue comments need a reply."""
 
 
 class Capabilities(BaseModel):
