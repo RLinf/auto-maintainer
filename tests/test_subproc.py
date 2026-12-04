@@ -19,10 +19,21 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
 
 import pytest
 
 from auto_maintainer.subproc import run
+
+
+def _alive(pid: int) -> bool:
+    """Whether ``pid`` is still running (missing or zombie/dead counts as gone)."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            state = f.read().rsplit(")", 1)[1].split()[0]
+            return state not in {"Z", "X", "x"}
+    except (OSError, IndexError):
+        return False
 
 
 async def test_each_line_is_heard_as_it_comes_and_the_output_is_kept() -> None:
@@ -68,8 +79,13 @@ async def test_cancelling_a_run_kills_its_process_group() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await asyncio.sleep(0.1)
-    assert not os.path.exists(f"/proc/{child_pid[0]}")
+    # The grandchild is reparented to PID 1 or a subreaper once its shell exits,
+    # so under parallel load or container subreapers it may briefly linger in
+    # /proc as a zombie (Z) or take more than 0.1s to be reaped after SIGKILL.
+    deadline = time.monotonic() + 5.0
+    while _alive(child_pid[0]) and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert not _alive(child_pid[0])
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="checks /proc")
