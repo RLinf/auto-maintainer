@@ -17,8 +17,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
+import signal
 import sys
+import time
+from pathlib import Path
 
 import pytest
 
@@ -50,26 +54,48 @@ async def test_a_failing_listener_never_stops_the_run_and_timeouts_still_kill() 
     assert slow.timed_out and slow.stdout == "start\n"
 
 
+def _alive_in_group(pid: int, pgid: int) -> bool:
+    """Whether ``pid`` is still a live (non-zombie) process in process group ``pgid``."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    # /proc/<pid>/stat: "<pid> (<comm>) <state> <ppid> <pgrp> ..."; comm may contain ')'.
+    after_comm = stat.rsplit(")", 1)[-1].split()
+    if len(after_comm) < 3:
+        return False
+    state, pgrp = after_comm[0], int(after_comm[2])
+    return pgrp == pgid and state not in {"Z", "X", "x"}
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 async def test_cancelling_a_run_kills_its_process_group() -> None:
     started = asyncio.Event()
-    child_pid: list[int] = []
+    pids: list[tuple[int, int]] = []
 
     async def hear(line: str) -> None:
-        if line.isdigit():
-            child_pid.append(int(line))
+        parts = line.split()
+        if len(parts) == 2 and all(part.isdigit() for part in parts):
+            pids.append((int(parts[0]), int(parts[1])))
             started.set()
 
     task = asyncio.create_task(
-        run(["bash", "-c", "sleep 60 & echo $!; wait"], timeout=30, on_line=hear)
+        run(["bash", "-c", "sleep 60 & echo $$ $!; wait"], timeout=30, on_line=hear)
     )
     await asyncio.wait_for(started.wait(), 5)
-    assert child_pid
+    assert pids
+    pgid, child_pid = pids[0]
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await asyncio.sleep(0.1)
-    assert not os.path.exists(f"/proc/{child_pid[0]}")
+    deadline = time.monotonic() + 5.0
+    while _alive_in_group(child_pid, pgid) and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    alive = _alive_in_group(child_pid, pgid)
+    if alive:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(child_pid, signal.SIGKILL)
+    assert not alive
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="checks /proc")

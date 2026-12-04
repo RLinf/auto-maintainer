@@ -78,8 +78,11 @@ CHECKS = (
 """What a change must pass before it becomes a PR: name, command, timeout. The code
 repository's CI (``.github/workflows/ci.yml``) runs the same."""
 
-MAX_REPAIRS = 2
+MAX_REPAIRS = 5
 """Turns the agent gets, after its first, to fix what the checks found."""
+
+MAX_STALLED_REPAIRS = 2
+"""Consecutive edited repair turns that leave the same check failures before stopping."""
 
 FAILURE_OUTPUT = 6_000
 """Characters of a failed check's output, from its end, that the agent reads."""
@@ -188,18 +191,22 @@ class SelfImprove(Playbook):
                 return PlaybookResult(result={"done": False})
             checks = await run_checks(ctx, path, mirror=mirror)
             repairs = 0
-            tried: set[str] = set()
+            stalled = 0
+            nudged_unchanged = False
+            same_failure = False
+            prev_failures = check_failures(checks)
+            prev_patch = changes.patch
             while failed_checks(checks) and repairs < MAX_REPAIRS:
-                if repairs and check_failures(checks) == tried:
-                    # The last turn changed nothing the checks see: another one,
-                    # which reads the whole session again, would not either.
-                    break
-                tried = check_failures(checks)
                 repairs += 1
                 fixed = await ctx.ask(
                     AgentTask(
                         kind=TaskKind.SELF_IMPROVE,
-                        prompt=_repair_prompt(request, checks),
+                        prompt=_repair_prompt(
+                            request,
+                            checks,
+                            unchanged_worktree=nudged_unchanged,
+                            same_failure=same_failure,
+                        ),
                         workdir=path,
                         mode="workspace_write",
                         repo=code_repo,
@@ -211,7 +218,28 @@ class SelfImprove(Playbook):
                     break
                 work = fixed
                 account = fixed.text.strip() or account
+                after = await ctx.workspace.changes(path)
+                if after.patch == prev_patch:
+                    if nudged_unchanged:
+                        break
+                    nudged_unchanged = True
+                    same_failure = False
+                    continue
+                nudged_unchanged = False
+                prev_patch = after.patch
                 checks = await run_checks(ctx, path, mirror=mirror)
+                if not failed_checks(checks):
+                    break
+                current_failures = check_failures(checks)
+                if prev_failures and current_failures == prev_failures:
+                    stalled += 1
+                    same_failure = True
+                    if stalled >= MAX_STALLED_REPAIRS:
+                        break
+                else:
+                    stalled = 0
+                    same_failure = False
+                prev_failures = current_failures
             if failed_checks(checks):
                 changes = await ctx.workspace.changes(path)
                 failing = ", ".join(failed_checks(checks))
@@ -233,6 +261,14 @@ class SelfImprove(Playbook):
                     result={"files": changes.files, "failed": failed_checks(checks)},
                 )
             changes = await ctx.workspace.changes(path)
+            if not changes.patch.strip():
+                await _tell(
+                    ctx,
+                    thread_id,
+                    "I did not change any code."
+                    + (f" {clip(account, 1500)}" if account else ""),
+                )
+                return PlaybookResult(result={"done": False})
             described = await ctx.ask(
                 AgentTask(
                     kind=TaskKind.SELF_IMPROVE,
@@ -353,20 +389,49 @@ def failure_blocks(
 
 
 def _repair_prompt(
-    request: str, checks: list[tuple[str, list[str], CommandResult]]
+    request: str,
+    checks: list[tuple[str, list[str], CommandResult]],
+    *,
+    unchanged_worktree: bool = False,
+    same_failure: bool = False,
 ) -> str:
     """The next turn of the editing agent, or a fresh agent in the same worktree:
     what was asked, and the end of each failing check's output."""
+    intro = (
+        "The service ran its checks on your change to auto-maintainer's own code, "
+        "and some failed. The worktree still holds the change, and the service will "
+        "not publish the change until every check passes. Diagnose the root cause of "
+        "every failing check and fix it in the worktree — do not leave a failure "
+        "unfixed or dismiss it as unrelated, pre-existing, or flaky. If a check fails "
+        "due to a pre-existing bug, a flaky or timing-sensitive test, or an "
+        "interaction with the check environment (such as parallel execution under "
+        "`pytest -n auto`), fix that failure with the smallest clean change and note "
+        "the separate fix in your closing message. Only leave the worktree unchanged "
+        "if an external environment error (such as a missing tool or unreachable "
+        "network) makes any code fix impossible, and state that exact blocker."
+    )
+    follow_up: list[str] = []
+    if unchanged_worktree:
+        follow_up.append(
+            "Your previous repair turn made no changes to the worktree, so the checks "
+            "were not re-run and are still failing. Do not give up or skip the "
+            "failure — inspect the failing test or check, fix the underlying bug or "
+            "flake in the worktree, and verify the fix before ending."
+        )
+    elif same_failure:
+        follow_up.append(
+            "Your previous edit left the same check failure(s). Re-examine the "
+            "failure output and root cause, and try a different fix."
+        )
     return "\n\n".join(
         [
-            "The service ran its checks on your change to auto-maintainer's own code, "
-            "and some failed. The worktree still holds the change. Fix what they report, "
-            "keeping to what was asked; if a check fails for a reason the change did not "
-            "cause, say so.",
+            intro,
+            *follow_up,
             f"What was asked:\n\n{request}",
             *failure_blocks(checks),
-            "Run what failed again (the failing tests, Ruff, the format check, or the "
-            "dashboard build) before you end. " + CLOSING,
+            "Re-run what failed (using the same flags, such as `pytest -n auto` or "
+            "repeated runs for timing-sensitive tests, Ruff, the format check, or the "
+            "dashboard build) and confirm it passes before you end. " + CLOSING,
         ]
     )
 
@@ -491,13 +556,26 @@ def _is_failure_line(line: str) -> bool:
 def check_failures(checks: list[tuple[str, list[str], CommandResult]]) -> set[str]:
     """What the failing checks report, without their timings: the same set after a
     repair turn means the turn fixed nothing."""
-    return {
-        f"{name}: {_DIGITS.sub('#', line.strip())}"
-        for name, _, result in checks
-        if result.exit_code != 0
-        for line in (result.stdout + result.stderr).splitlines()
-        if _is_failure_line(line)
-    }
+    found: set[str] = set()
+    for name, _, result in checks:
+        if result.exit_code == 0:
+            continue
+        lines = (result.stdout + result.stderr).splitlines()
+        matched = {
+            f"{name}: {_DIGITS.sub('#', line.strip())}"
+            for line in lines
+            if _is_failure_line(line)
+        }
+        if matched:
+            found.update(matched)
+            continue
+        non_empty = [line.strip() for line in lines if line.strip()]
+        if non_empty:
+            found.add(f"{name}: {_DIGITS.sub('#', non_empty[-1])}")
+        else:
+            suffix = " (timed out)" if result.timed_out else ""
+            found.add(f"{name}: exit {result.exit_code}{suffix}")
+    return found
 
 
 def failed_checks(checks: list[tuple[str, list[str], CommandResult]]) -> list[str]:

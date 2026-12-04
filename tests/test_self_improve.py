@@ -34,6 +34,7 @@ from auto_maintainer.playbooks.self_improve import (
     FORMAT,
     LINT,
     MAX_REPAIRS,
+    MAX_STALLED_REPAIRS,
     TESTS,
 )
 from auto_maintainer.testing.fakes import make_pr
@@ -266,12 +267,20 @@ async def _improve(h: Harness, thread_id: str | None = None) -> None:
 
 
 async def test_failing_checks_go_back_to_the_same_agent_session(h: Harness) -> None:
+    turns = 0
+
     def work(task: AgentTask) -> AgentResult | dict:
+        nonlocal turns
         if task.mode == "read_only":
             return {"title": "add a ping endpoint", "summary": "Adds ping()."}
+        turns += 1
         target = Path(task.workdir) / "src" / "ping.py"
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("def ping() -> str:\n    return 'pong'\n")
+        target.write_text(
+            "def ping() -> str:\n    return 'pong'\n"
+            if turns > 1
+            else "def ping() -> str:\n    return 'wrong'\n"
+        )
         return AgentResult(
             runtime="codex", ok=True, text="Added ping().", session="sess-1"
         )
@@ -296,6 +305,8 @@ async def test_failing_checks_go_back_to_the_same_agent_session(h: Harness) -> N
     )
     assert "FAILED tests/test_ping.py::test_ping" in repair.prompt
     assert "Add a ping endpoint." in repair.prompt
+    assert "do not leave a failure unfixed" in repair.prompt.lower()
+    assert "if a check fails for a reason the change did not cause" not in repair.prompt
     route = h.runner.routes[h.runner.tasks.index(repair)]
     assert route.primary == "codex" and "codex" not in route.fallback
     assert h.sandbox.runs.count(TESTS) == 2 and FORMAT in h.sandbox.runs
@@ -325,12 +336,153 @@ async def test_checks_that_keep_failing_open_no_pr(h: Harness, tmp_path: Path) -
     assert h.forge.writes_of("create_service_pr") == []
     assert h.service.a.publisher.published == []  # type: ignore[union-attr]
     edits = [t for t in h.runner.tasks if t.kind == "self_improve"]
-    assert len(edits) == 2, (
-        "one repair, then none: it left the same failure, and no summary task"
+    assert len(edits) == 3, (
+        "initial turn, one repair with no edits, one pushback turn that still makes no edits"
+    )
+    assert "made no changes to the worktree" in edits[2].prompt
+    assert h.sandbox.runs.count(LINT) == 1, (
+        "checks are not re-run when repair turns make no edits"
     )
     [told] = [m["text"] for m in messages if m["role"] == "assistant"]
     assert "I did not open a PR" in told and "lint" in told and "E501" in told
     assert "ping.py" in told
+    [job] = [
+        j for j in await h.store.list_jobs(limit=100) if j.playbook == "self_improve"
+    ]
+    assert job.status == "failed" and "lint" in (job.error or "")
+
+
+async def test_self_improve_recovers_after_unchanged_worktree_pushback(
+    h: Harness,
+) -> None:
+    """When a repair turn makes no edits, the playbook pushes back without re-running
+    checks; if the agent then fixes the failure, checks run and the PR opens."""
+    turns = 0
+
+    def work(task: AgentTask) -> AgentResult | dict:
+        nonlocal turns
+        if task.mode == "read_only":
+            return {"title": "fix(self): repair flake", "summary": "Fixes ping."}
+        turns += 1
+        target = Path(task.workdir) / "src" / "ping.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if turns == 1:
+            target.write_text("def ping() -> str:\n    return 'broken'\n")
+            return AgentResult(
+                runtime="codex", ok=True, text="Added ping().", session="sess-nudge"
+            )
+        if turns == 2:
+            return AgentResult(
+                runtime="codex",
+                ok=True,
+                text="Failure looked unrelated; left untouched.",
+                session="sess-nudge",
+            )
+        assert "made no changes to the worktree" in task.prompt
+        target.write_text("def ping() -> str:\n    return 'pong'\n")
+        return AgentResult(
+            runtime="codex", ok=True, text="Fixed failing test.", session="sess-nudge"
+        )
+
+    h.runner.on("self_improve", work)
+    h.sandbox.results = [
+        _failing("FAILED tests/test_subproc.py::test_flake"),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        *[CommandResult(exit_code=0)] * 4,
+    ]
+    await _improve(h)
+
+    assert turns == 3
+    assert h.sandbox.runs.count(TESTS) == 2
+    [pr] = h.forge.writes_of("create_service_pr")
+    assert "tests: `" in pr["body"] and "failed" not in pr["body"].split("## Checks")[1]
+
+
+async def test_self_improve_retries_same_failure_after_edits_and_repairs_past_two_turns(
+    h: Harness,
+) -> None:
+    """An edited repair turn that hits the same failure gets another attempt with a
+    follow-up hint, and sequential failures across more than two turns are repaired."""
+    turns = 0
+
+    def work(task: AgentTask) -> AgentResult | dict:
+        nonlocal turns
+        if task.mode == "read_only":
+            return {"title": "feat(self): add ping", "summary": "Fixes all checks."}
+        turns += 1
+        target = Path(task.workdir) / "src" / "ping.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"def ping() -> int:\n    return {turns}\n")
+        return AgentResult(
+            runtime="codex", ok=True, text=f"Turn {turns}.", session="sess-multi"
+        )
+
+    h.runner.on("self_improve", work)
+    h.sandbox.results = [
+        # Initial check run: test_a fails.
+        _failing("FAILED tests/test_a.py::test_one"),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        # After repair 1 (edited): test_a still fails (same failure once -> allowed).
+        _failing("FAILED tests/test_a.py::test_one"),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        # After repair 2 (edited): test_a fixed, now test_b fails (pytest -x).
+        _failing("FAILED tests/test_b.py::test_two"),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        # After repair 3 (edited): tests pass, lint fails.
+        CommandResult(exit_code=0),
+        _failing("src/ping.py:1:1: F401 unused import"),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+        # After repair 4 (edited): all checks pass.
+        *[CommandResult(exit_code=0)] * 4,
+    ]
+    await _improve(h)
+
+    edits = [
+        t for t in h.runner.tasks if t.kind == "self_improve" and t.mode != "read_only"
+    ]
+    assert len(edits) == 5  # 1 initial + 4 repairs (> old MAX_REPAIRS=2)
+    assert "left the same check failure" in edits[2].prompt
+    assert "left the same check failure" not in edits[3].prompt
+    assert h.sandbox.runs.count(TESTS) == 5
+    [pr] = h.forge.writes_of("create_service_pr")
+    assert "tests: `" in pr["body"] and "failed" not in pr["body"].split("## Checks")[1]
+
+
+async def test_self_improve_stops_after_repeated_stalled_edits(
+    h: Harness, tmp_path: Path
+) -> None:
+    """When consecutive edited repair turns leave the exact same check failure
+    ``MAX_STALLED_REPAIRS`` times in a row, the loop stops before ``MAX_REPAIRS``."""
+    turns = 0
+
+    def work(task: AgentTask) -> AgentResult:
+        nonlocal turns
+        turns += 1
+        (Path(task.workdir) / "ping.py").write_text(f"def ping(): return {turns}\n")
+        return AgentResult(runtime="codex", ok=True, text=f"Try {turns}.", session="s")
+
+    h.runner.on("self_improve", work)
+    h.sandbox.results = [
+        CommandResult(exit_code=0),
+        _failing("E501 line too long"),
+        CommandResult(exit_code=0),
+        CommandResult(exit_code=0),
+    ] * (MAX_REPAIRS + 1)
+    await _improve(h)
+
+    assert h.forge.writes_of("create_service_pr") == []
+    edits = [t for t in h.runner.tasks if t.kind == "self_improve"]
+    assert len(edits) == 1 + MAX_STALLED_REPAIRS
+    assert "left the same check failure" in edits[2].prompt
     [job] = [
         j for j in await h.store.list_jobs(limit=100) if j.playbook == "self_improve"
     ]
