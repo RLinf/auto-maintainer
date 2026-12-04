@@ -328,6 +328,135 @@ async def test_codex_approval_decisions(tmp_path: Path, talking_cli) -> None:
     assert reply["result"] == {"decision": "decline"}
 
 
+async def test_codex_strict_schema_round_trips_review_form(
+    tmp_path: Path, talking_cli
+) -> None:
+    from auto_maintainer.agents.structured import validate_strict_schema
+    from auto_maintainer.playbooks.review import REVIEW_FORM_MODEL
+
+    wire_answer = json.dumps(
+        {
+            "summary": "Ready to merge.",
+            "findings": [],
+            "dismissed": [],
+            "tests_run": [],
+            "sections": [
+                {"key": "Overview", "value": "Clean refactor."},
+                {"key": "Testing", "value": "Unit tests added."},
+            ],
+            "recommendation": "approve",
+            "remaining_actions": [],
+            "labels": [],
+            "quality": {
+                "score": 88,
+                "reason": "Clean change.",
+                "reasons": [
+                    {"key": "en", "value": "Clean change."},
+                    {"key": "zh", "value": "改动清晰。"},
+                ],
+                "checks": [
+                    {"key": "requirements", "value": True},
+                    {"key": "tests", "value": True},
+                    {"key": "docs", "value": None},
+                ],
+            },
+        },
+        ensure_ascii=False,
+    )
+    cli = talking_cli(
+        [
+            {"wait": '"initialize"', "emit": [{"id": 1, "result": {}}]},
+            {
+                "wait": '"thread/start"',
+                "emit": [{"id": 2, "result": {"thread": {"id": "t1"}}}],
+            },
+            {
+                "wait": '"turn/start"',
+                "emit": [
+                    {"id": 3, "result": {"turn": {"id": "u1", "status": "inProgress"}}},
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "item": {
+                                "type": "agentMessage",
+                                "id": "m",
+                                "text": wire_answer,
+                            }
+                        },
+                    },
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": "u1", "status": "completed"}},
+                    },
+                ],
+            },
+        ]
+    )
+    rt = CodexRuntime(binary=str(cli.path), runs_dir=tmp_path / "runs")
+    _, result = await _run(
+        rt, _task(tmp_path, output_schema=REVIEW_FORM_MODEL.model_json_schema())
+    )
+    [turn] = _sent(cli, "method", "turn/start")
+    sent_schema = turn["params"]["outputSchema"]
+    assert validate_strict_schema(sent_schema) == []
+    assert sent_schema["properties"]["sections"]["type"] == "array"
+    assert result.ok and result.structured is not None
+    parsed = REVIEW_FORM_MODEL.model_validate(result.structured)
+    assert parsed.sections == {
+        "Overview": "Clean refactor.",
+        "Testing": "Unit tests added.",
+    }
+    assert parsed.quality is not None
+    assert parsed.quality.reasons == {"en": "Clean change.", "zh": "改动清晰。"}
+    assert parsed.quality.checks == {"requirements": True, "tests": True, "docs": None}
+
+
+async def test_codex_falls_back_to_prompt_for_open_object_schema(
+    tmp_path: Path, talking_cli
+) -> None:
+    from auto_maintainer.playbooks.onboard import OnboardAnswer
+
+    cli = talking_cli(
+        [
+            {"wait": '"initialize"', "emit": [{"id": 1, "result": {}}]},
+            {
+                "wait": '"thread/start"',
+                "emit": [{"id": 2, "result": {"thread": {"id": "t1"}}}],
+            },
+            {
+                "wait": '"turn/start"',
+                "emit": [
+                    {"id": 3, "result": {"turn": {"id": "u1", "status": "inProgress"}}},
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "item": {
+                                "type": "agentMessage",
+                                "id": "m",
+                                "text": '```json\n{"profile": {"review": {"trigger": "manual"}}, "questions": [], "rationale": "ok"}\n```',
+                            }
+                        },
+                    },
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"id": "u1", "status": "completed"}},
+                    },
+                ],
+            },
+        ]
+    )
+    rt = CodexRuntime(binary=str(cli.path), runs_dir=tmp_path / "runs")
+    _, result = await _run(
+        rt, _task(tmp_path, output_schema=OnboardAnswer.model_json_schema())
+    )
+    [turn] = _sent(cli, "method", "turn/start")
+    assert "outputSchema" not in turn["params"]
+    assert "## Output format" in turn["params"]["input"][0]["text"]
+    assert result.ok and result.structured is not None
+    parsed = OnboardAnswer.model_validate(result.structured)
+    assert parsed.profile == {"review": {"trigger": "manual"}}
+
+
 # -- ACP (Antigravity) ---------------------------------------------------------------------
 
 
