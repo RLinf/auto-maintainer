@@ -268,3 +268,169 @@ async def test_resolve_all_resolves_what_the_person_may_and_names_the_rest(
     await h.settle()
     resolved = {w["thread_id"] for w in h.forge.writes_of("resolve_review_thread")}
     assert resolved == {"T_open", "T_self"}
+
+
+async def test_large_unrelated_diff_does_not_truncate_commented_file(demo) -> None:
+    """A base-branch merge producing >200 KB of unrelated diffs does not drop the
+    commented file's diff."""
+    h, app, asked = demo
+    huge_unrelated = (
+        "diff --git a/a_from_main.py b/a_from_main.py\n"
+        + ("+" + "x" * 99 + "\n") * 2500
+    )
+    h.service.a.workspace.diff_text = huge_unrelated + DIFF
+    async with _as(app, "maria") as maria:
+        res = await maria.post(f"/api/prs/{REPO}/42/comment-check", json={})
+        assert res.status_code == 200
+    await h.settle()
+    [task] = asked
+    assert "+    if not batch: return []" in task.prompt
+    assert "(this file did not change since the comment)" not in task.prompt
+    assert "a_from_main.py" not in task.prompt
+
+
+async def test_periodic_check_rechecks_unaddressed_comment_on_cross_file_change(
+    demo,
+) -> None:
+    """An unaddressed comment is carried forward when no PR file changed (such as
+    an unrelated base merge), re-checked when any PR file changed (picking up
+    cross-file fixes), and re-checked when its previous head cannot be compared."""
+    h, _, asked = demo
+    verdict = ["partly"]
+
+    def answer(task: AgentTask) -> dict[str, Any]:
+        asked.append(task)
+        return {
+            "items": [
+                {
+                    "id": "c1",
+                    "summary": "Return early when the batch is empty",
+                    "status": verdict[0],
+                    "reason": "still needs a test"
+                    if verdict[0] != "addressed"
+                    else "covered",
+                }
+            ]
+        }
+
+    h.runner.on("comment_check", answer)
+    tick = Event(kind=EventKind.SCHEDULE_TICK, payload={"name": "comment_check"})
+    await h.emit(tick)
+    assert len(asked) == 1
+
+    # Unrelated base-branch change outside PR files: unaddressed comment carries.
+    pr = await h.forge.get_pr(REPO, 42)
+    head_b = "b" * 40
+    h.forge.put_pr(pr.model_copy(update={"head_sha": head_b}))
+    await h.store.save_snapshot(pr.model_copy(update={"head_sha": head_b}))
+    h.service.a.workspace.diff_text = (
+        "diff --git a/a_from_main.py b/a_from_main.py\n+x\n"
+    )
+    h.clock.advance(hours=5)
+    await h.emit(tick.model_copy(update={"id": "evt_unrelated"}))
+    assert len(asked) == 1
+    checks = await h.store.get_state(checks_key(REPO, 42))
+    assert checks["T_open"]["head_sha"] == head_b
+    assert checks["T_open"]["status"] == "partly"
+
+    # Another PR file changes (not T_open.path): unaddressed comment MUST re-check.
+    verdict[0] = "addressed"
+    head_c = "c" * 40
+    h.forge.put_pr(pr.model_copy(update={"head_sha": head_c}))
+    await h.store.save_snapshot(pr.model_copy(update={"head_sha": head_c}))
+    h.service.a.workspace.diff_text = (
+        "diff --git a/tests/test_loader.py b/tests/test_loader.py\n"
+        "+def test_empty(): pass\n"
+    )
+    h.clock.advance(hours=5)
+    await h.emit(tick.model_copy(update={"id": "evt_cross_file"}))
+    assert len(asked) == 2
+    assert "c1.other_changed_files" in asked[-1].prompt
+    assert "tests/test_loader.py" in asked[-1].prompt
+    assert "Judge only from what is given here" not in asked[-1].prompt
+    checks = await h.store.get_state(checks_key(REPO, 42))
+    assert checks["T_open"]["status"] == "addressed"
+
+    # Unreachable previous head (e.g. force-pushed away): must re-check, not skip.
+    head_d = "d" * 40
+    h.forge.put_pr(pr.model_copy(update={"head_sha": head_d}))
+    await h.store.save_snapshot(pr.model_copy(update={"head_sha": head_d}))
+    h.service.a.workspace.diffs_by_range[(head_c, head_d)] = None
+    h.clock.advance(hours=5)
+    await h.emit(tick.model_copy(update={"id": "evt_unreachable"}))
+    assert len(asked) == 3
+
+
+async def test_outdated_deleted_and_large_files_give_checkout_guidance(demo) -> None:
+    """Outdated threads (line=None), deleted files, and distant lines let the agent
+    inspect the read-only checkout instead of stopping at an empty excerpt."""
+    h, app, asked = demo
+    pr = await h.forge.get_pr(REPO, 42)
+    checkout = (
+        h.service.a.workspace.root / f"{REPO.replace('/', '__')}-42-{pr.head_sha[:7]}"
+    )
+    (checkout / "src/small.py").write_text("line 1\nline 2\nline 3\n")
+    (checkout / "src/big.py").write_text(
+        "\n".join(f"row {i}" for i in range(80)) + "\n"
+    )
+    threads = [
+        ReviewThread(
+            id="T_deleted",
+            path="src/old.py",
+            line=None,
+            is_outdated=True,
+            comments=[
+                ThreadComment(
+                    id=701, author="bob", body="Remove dead code.", commit_sha="1" * 40
+                )
+            ],
+        ),
+        ReviewThread(
+            id="T_small",
+            path="src/small.py",
+            line=None,
+            is_outdated=True,
+            comments=[
+                ThreadComment(
+                    id=702, author="bob", body="Check small file.", commit_sha="1" * 40
+                )
+            ],
+        ),
+        ReviewThread(
+            id="T_big",
+            path="src/big.py",
+            line=None,
+            is_outdated=True,
+            comments=[
+                ThreadComment(
+                    id=703, author="bob", body="Check distant pin.", commit_sha="1" * 40
+                )
+            ],
+        ),
+    ]
+    pr = pr.model_copy(update={"threads": threads})
+    h.forge.put_pr(pr)
+    await h.store.save_snapshot(pr)
+
+    def answer_all(task: AgentTask) -> dict[str, Any]:
+        asked.append(task)
+        return {
+            "items": [
+                {"id": f"c{i}", "summary": f"Item {i}", "status": "addressed"}
+                for i in (1, 2, 3)
+            ]
+        }
+
+    h.runner.on("comment_check", answer_all)
+    async with _as(app, "maria") as maria:
+        res = await maria.post(f"/api/prs/{REPO}/42/comment-check", json={})
+        assert res.status_code == 200
+    await h.settle()
+    [task] = asked
+    assert task.mode == "read_only"
+    assert "comment commit: 111111111111" in task.prompt
+    assert "(the file is not at the head any more)" in task.prompt
+    assert "    1  line 1" in task.prompt
+    assert "lines shifted; 80 lines at head" in task.prompt
+    assert "pr.files" in task.prompt and "pr.commits" in task.prompt
+    assert "Judge only from what is given here" not in task.prompt

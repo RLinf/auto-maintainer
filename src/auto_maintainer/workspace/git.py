@@ -25,7 +25,7 @@ import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -452,13 +452,18 @@ class GitWorkspace:
                 path, "checkout", default_ref, "--", *restore[i : i + 200], check=True
             )
 
-    async def diff(
-        self, path: Any, base: str, head: str, max_bytes: int = 200_000
-    ) -> str:
-        path = Path(path)
-        result = await self._in(
-            path, "diff", "--no-color", f"{base}...{head}", timeout=300
-        )
+    async def _diff_cmd(
+        self,
+        path: Path,
+        base: str,
+        head: str,
+        args: Sequence[str],
+        paths: Sequence[str] | None = None,
+    ) -> Any:
+        cmd = ["diff", *args, f"{base}...{head}"]
+        if paths is not None:
+            cmd.extend(["--", *paths])
+        result = await self._in(path, *cmd, timeout=300)
         if not result.ok and base and len(base) >= 7:
             await self._in(
                 path,
@@ -469,13 +474,46 @@ class GitWorkspace:
                 repo=self._repo_of(path),
                 timeout=300,
             )
-            result = await self._in(
-                path, "diff", "--no-color", f"{base}...{head}", timeout=300
-            )
+            result = await self._in(path, *cmd, timeout=300)
+        return result
+
+    async def diff(
+        self,
+        path: Any,
+        base: str,
+        head: str,
+        max_bytes: int = 200_000,
+        *,
+        paths: Sequence[str] | None = None,
+    ) -> str:
+        if paths is not None:
+            paths = list(dict.fromkeys(p for p in paths if p))
+            if not paths:
+                return ""
+        result = await self._diff_cmd(Path(path), base, head, ("--no-color",), paths)
         text = result.stdout if result.ok else ""
         return text[:max_bytes] + (
             "\n[diff truncated]" if len(text) > max_bytes else ""
         )
+
+    async def changed_files(
+        self,
+        path: Any,
+        base: str,
+        head: str,
+        *,
+        paths: Sequence[str] | None = None,
+    ) -> list[str] | None:
+        if paths is not None:
+            paths = list(dict.fromkeys(p for p in paths if p))
+            if not paths:
+                return []
+        result = await self._diff_cmd(
+            Path(path), base, head, ("--name-only", "--no-renames", "-z"), paths
+        )
+        if not result.ok:
+            return None
+        return [p for p in result.stdout.split("\0") if p]
 
     async def release(self, path: Any) -> None:
         p = Path(path)

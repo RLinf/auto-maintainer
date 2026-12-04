@@ -90,7 +90,8 @@ _REVIEW = "databaseId author { login } state body submittedAt commit { oid }"
 _COMMENT = "databaseId author { login } body createdAt updatedAt"
 _THREAD = (
     "id isResolved isOutdated path line "
-    "comments(first: 20) { nodes { databaseId author { login } body createdAt commit { oid } } }"
+    "comments(first: 20) { nodes { databaseId author { login } body createdAt "
+    "originalCommit { oid } commit { oid } } }"
 )
 _RUN = "databaseId name status conclusion detailsUrl startedAt completedAt summary"
 _FORWARD = "pageInfo { hasNextPage endCursor }"
@@ -377,7 +378,10 @@ def snapshot_from_graphql(repo: str, node: dict[str, Any]) -> PrSnapshot:
                     id=int(c["databaseId"]),
                     author=_login(c.get("author")),
                     body=c.get("body") or "",
-                    commit_sha=(c.get("commit") or {}).get("oid"),
+                    commit_sha=(
+                        (c.get("originalCommit") or {}).get("oid")
+                        or (c.get("commit") or {}).get("oid")
+                    ),
                     created_at=_dt(c.get("createdAt")),
                 )
                 for c in _nodes(t.get("comments"))
