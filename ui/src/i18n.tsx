@@ -3274,6 +3274,11 @@ const zh: Record<string, string> = {
   "Self-improvement test machine": "自改进测试机",
   "Run self-improvement pytest & ruff checks on a shared test machine (CPU only, no credentials); falls back to the local sandbox when unavailable": "在指定的共享测试机上运行自改进的 pytest 与 ruff 检查（仅用 CPU、不传任何凭证）；测试机不可用时自动回退到本机沙箱",
   "Local sandbox (default)": "本机沙箱（默认）",
+  "Attach files": "上传文件",
+  "Remove file": "移除文件",
+  "A message can attach at most 10 files.": "每条消息最多附加 10 个文件。",
+  "Each file must be 10 MB or smaller.": "单个文件不能超过 10 MB。",
+  "Uploading…": "正在上传…",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

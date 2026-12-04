@@ -25,6 +25,9 @@ import contextlib
 import copy
 import functools
 import logging
+import os
+import shutil
+import stat
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -849,6 +852,7 @@ class Service:
         (``forget_outsiders``)."""
         cutoff = self.clock.now() - CONVERSATION_IDLE
         keep: set[Path] = set()
+        keep_threads: set[str] = {t.id for t in await self.store.answering_threads()}
         for thread, active in await self.store.threads_with_workdir():
             workdir = thread.workdir
             if workdir is None:
@@ -858,11 +862,20 @@ class Service:
                 thread = await self.store.get_thread(thread.id) or thread
             if active >= cutoff or thread.live_run or thread.workdir != workdir:
                 keep.add(Path(workdir))
+                keep_threads.add(thread.id)
                 continue
             await self.a.workspace.release(workdir)
             thread.workdir = None
             thread.session = None
             await self.store.save_thread(thread)
+        pruned_attachments = await asyncio.to_thread(
+            _prune_chat_attachments,
+            self.settings.scratch_dir,
+            cutoff.timestamp(),
+            frozenset(keep_threads),
+        )
+        if pruned_attachments:
+            log.info("removed %d idle chat attachment folders", pruned_attachments)
         for key, saved in (
             await self.store.get_states(prefix=JOB_WORKDIR_PREFIX)
         ).items():
@@ -2383,3 +2396,51 @@ class _JobRunner:
 
     async def health(self, fresh: bool = False) -> Any:
         return await self._inner.health(fresh)
+
+
+def _changed_since(path: Path, cutoff_ts: float) -> bool:
+    """Whether ``path`` or any entry inside it was modified after ``cutoff_ts``,
+    without following symlinks."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if info.st_mtime >= cutoff_ts:
+        return True
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    for folder, dirs, files in os.walk(path):
+        for name in [*dirs, *files]:
+            try:
+                if os.lstat(os.path.join(folder, name)).st_mtime >= cutoff_ts:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _prune_chat_attachments(
+    scratch_dir: Path, cutoff_ts: float, keep_threads: frozenset[str]
+) -> int:
+    """Remove per-thread chat attachment folders idle past ``cutoff_ts`` (design 7.3),
+    skipping active threads and never following symlinks."""
+    removed = 0
+    for folder_name in ("chat-attachments", "chat-attachments-meta"):
+        root = scratch_dir / folder_name
+        if root.is_symlink() or not root.is_dir():
+            continue
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink() or entry.name in keep_threads:
+                continue
+            if _changed_since(entry, cutoff_ts):
+                continue
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+            removed += 1
+    return removed

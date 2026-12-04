@@ -17,7 +17,15 @@ import {
 } from "react";
 import { Link, matchPath, useLocation, useNavigate } from "react-router-dom";
 import { AgentPicker, agentName } from "./agentPicker";
-import { api, type ChatMessage, type ChatRequest, type ChatSendResult, type ChatSteps, type ChatThread } from "./api";
+import {
+  api,
+  type ChatAttachment,
+  type ChatMessage,
+  type ChatRequest,
+  type ChatSendResult,
+  type ChatSteps,
+  type ChatThread,
+} from "./api";
 import { ErrorBox, GrowingTextarea, StopButton } from "./components";
 import { MessageBubble } from "./copy";
 import { useProposals } from "./data";
@@ -307,6 +315,41 @@ function AgentPanel({
 /** The newest draft already applied, so a conversation that mounts again does not resend it. */
 let consumedDraft = 0;
 
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_ATTACHMENTS_PER_MESSAGE = 10;
+const INLINE_IMAGES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function AttachmentList({ threadId, attachments, hasText }: { threadId: string; attachments: ChatAttachment[]; hasText: boolean }) {
+  return (
+    <div className={`chat-att-list${hasText ? "" : " only"}`}>
+      {attachments.map((att) => {
+        const url = `/api/chat/threads/${threadId}/attachments/${att.id}`;
+        const isImage = INLINE_IMAGES.has(att.content_type);
+        return (
+          <Fragment key={att.id}>
+            {isImage && (
+              <a className="chat-att-thumb" href={url} target="_blank" rel="noopener noreferrer" title={att.name}>
+                <img src={url} alt={att.name} loading="lazy" />
+              </a>
+            )}
+            <a className="chat-att" href={`${url}?download=1`} download={att.name} title={att.name}>
+              <Icon name="file" size={13} />
+              <span className="att-name">{att.name}</span>
+              <span className="att-size">{formatSize(att.size)}</span>
+            </a>
+          </Fragment>
+        );
+      })}
+    </div>
+  );
+}
+
 /** Per-send idempotency key; works on plain HTTP origins where ``crypto.randomUUID`` is absent. */
 function newClientMessageId(): string {
   if (typeof crypto !== "undefined") {
@@ -355,19 +398,46 @@ export function Conversation({
   const proposals = useProposals();
   const byAction = new Map((proposals.data ?? []).map((p) => [p.action_id, p]));
   const [text, setText] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
   const [pickedAgent, setPickedAgent] = useState<string | undefined>(undefined);
   const agent = pickedAgent ?? thread?.agent ?? thread?.runtime ?? "";
   const body = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const ctx = { page: context.page, repo: context.repo, number: context.number };
+
+  const addFiles = (incoming: FileList | File[]) => {
+    const picked = Array.from(incoming);
+    if (!picked.length) return;
+    let problem: string | null = null;
+    const sized = picked.filter((f) => {
+      if (f.size > MAX_ATTACHMENT_BYTES) {
+        problem = t("Each file must be 10 MB or smaller.");
+        return false;
+      }
+      return true;
+    });
+    const combined = [...files, ...sized];
+    if (combined.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+      problem = t("A message can attach at most 10 files.");
+      setFiles(combined.slice(0, MAX_ATTACHMENTS_PER_MESSAGE));
+    } else {
+      setFiles(combined);
+    }
+    setAttachError(problem);
+  };
 
   const send = useMutation({
     mutationFn: async ({
       message,
+      attached,
       chosen,
       clientMessageId,
     }: {
       message: string;
+      attached: File[];
       chosen: string | undefined;
       clientMessageId: string;
     }) => {
@@ -375,14 +445,27 @@ export function Conversation({
       let id = threadId;
       let created: ChatThread | null = null;
       if (!id) {
-        created = await api.post<ChatThread>("/api/chat/threads", { text: message, context: ctx, ...agentField });
+        created = await api.post<ChatThread>("/api/chat/threads", {
+          text: message || attached[0]?.name || "",
+          context: ctx,
+          ...agentField,
+        });
         id = created.id;
         onThread(id);
+      }
+      const uploadedIds: string[] = [];
+      for (const file of attached) {
+        const up = await api.upload<ChatAttachment>(
+          `/api/chat/threads/${id}/attachments?filename=${encodeURIComponent(file.name || "file")}`,
+          file,
+        );
+        uploadedIds.push(up.id);
       }
       const res = await api.post<ChatSendResult>(`/api/chat/threads/${id}/messages`, {
         text: message,
         context: ctx,
         client_message_id: clientMessageId,
+        ...(uploadedIds.length ? { attachments: uploadedIds } : {}),
         ...agentField,
       });
       return { id, res, created, chosen };
@@ -424,7 +507,9 @@ export function Conversation({
         for (const key of ["proposals", "settings", "memory"]) void client.invalidateQueries({ queryKey: [key] });
       }
     },
-    onError: () => {
+    onError: (_err, vars) => {
+      setText((prev) => prev || vars.message);
+      setFiles((prev) => (prev.length ? prev : vars.attached));
       if (threadId) {
         void client.invalidateQueries({ queryKey: ["chat", "messages", threadId] });
         void client.invalidateQueries({ queryKey: ["chat", "steps", threadId, "live"] });
@@ -433,17 +518,19 @@ export function Conversation({
   });
   // A message sent while the agent answers interrupts it: the service stops that
   // turn and answers this one.
-  const submit = (message: string) => {
+  const submit = (message: string, attached: File[] = files) => {
     const m = message.trim();
-    if (!m) return;
+    if ((!m && !attached.length) || send.isPending) return;
     setText("");
-    send.mutate({ message: m, chosen: pickedAgent, clientMessageId: newClientMessageId() });
+    setFiles([]);
+    setAttachError(null);
+    send.mutate({ message: m, attached, chosen: pickedAgent, clientMessageId: newClientMessageId() });
   };
 
   useEffect(() => {
     if (!draft || draft.nonce <= consumedDraft) return;
     consumedDraft = draft.nonce;
-    if (draft.send) submit(draft.text);
+    if (draft.send) submit(draft.text, []);
     else {
       setText(draft.text);
       input.current?.focus();
@@ -476,9 +563,12 @@ export function Conversation({
     wasRunning.current = running;
   }, [running, client, threadId]);
   const list = messages.data ?? [];
-  const pendingText = send.isPending ? send.variables.message : null;
+  const pending = send.isPending ? send.variables : null;
   const last = list[list.length - 1];
-  const showPending = pendingText && !(last && last.role === "user" && last.text === pendingText);
+  const showPending =
+    !!pending &&
+    (!!pending.message || pending.attached.length > 0) &&
+    !(last && last.role === "user" && last.client_message_id === pending.clientMessageId);
   // Follows the conversation and the agent's live steps; sending a message jumps back down.
   const stick = useFollowBottom(body);
   useEffect(() => {
@@ -492,7 +582,7 @@ export function Conversation({
   return (
     <>
       <div className="agent-body" ref={body}>
-        {!list.length && !pendingText && (
+        {!list.length && !showPending && (
           <div className="agent-welcome">
             <strong>{t("Ask about")} {context.label}</strong>
             <span className="small">
@@ -510,7 +600,16 @@ export function Conversation({
                 text={m.text}
                 meta={m.role !== "user" && m.runtime ? agentName(m.runtime) : undefined}
               >
-                {m.role === "user" ? m.text : <Rich text={m.text} />}
+                {m.role === "user" ? (
+                  <>
+                    {m.text}
+                    {(m.attachments ?? []).length > 0 && (
+                      <AttachmentList threadId={m.thread_id} attachments={m.attachments!} hasText={!!m.text} />
+                    )}
+                  </>
+                ) : (
+                  <Rich text={m.text} />
+                )}
               </MessageBubble>
             )}
             {m.run_id && threadId && <RunSteps threadId={threadId} run={m.run_id} />}
@@ -536,9 +635,20 @@ export function Conversation({
             })}
           </Fragment>
         ))}
-        {showPending && pendingText && (
-          <MessageBubble role="user" text={pendingText}>
-            {pendingText}
+        {showPending && pending && (
+          <MessageBubble role="user" text={pending.message}>
+            {pending.message}
+            {pending.attached.length > 0 && (
+              <div className={`chat-att-list${pending.message ? "" : " only"}`}>
+                {pending.attached.map((f, idx) => (
+                  <span key={`${f.name}-${idx}`} className="att-chip att-pending">
+                    <Icon name="file" size={13} />
+                    <span className="att-name">{f.name}</span>
+                    <span className="att-size">{t("Uploading…")}</span>
+                  </span>
+                ))}
+              </div>
+            )}
           </MessageBubble>
         )}
         {running &&
@@ -555,15 +665,56 @@ export function Conversation({
               </span>
             </div>
           ))}
-        <ErrorBox error={send.error || messages.error} />
+        <ErrorBox error={attachError || send.error || messages.error} />
       </div>
-      <div className="agent-foot">
+      <div
+        className={`agent-foot${dragging ? " dragging" : ""}`}
+        onDragOver={(e) => {
+          if (Array.from(e.dataTransfer.types).includes("Files")) {
+            e.preventDefault();
+            setDragging(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false);
+        }}
+        onDrop={(e) => {
+          setDragging(false);
+          if (e.dataTransfer.files?.length) {
+            e.preventDefault();
+            addFiles(e.dataTransfer.files);
+          }
+        }}
+      >
         {!list.length && !running && (
           <div className="suggestions">
             {suggestions.map((s) => (
-              <button key={s} className="suggestion" onClick={() => submit(t(s))}>
+              <button key={s} className="suggestion" onClick={() => submit(t(s), [])}>
                 {t(s)}
               </button>
+            ))}
+          </div>
+        )}
+        {files.length > 0 && (
+          <div className="att-queue">
+            {files.map((f, idx) => (
+              <span key={`${f.name}-${f.size}-${idx}`} className="att-chip" title={f.name}>
+                <Icon name="file" size={12} />
+                <span className="att-name">{f.name}</span>
+                <span className="att-size">{formatSize(f.size)}</span>
+                <button
+                  type="button"
+                  className="ghost icon sm"
+                  aria-label={t("Remove file")}
+                  title={t("Remove file")}
+                  onClick={() => {
+                    setFiles((prev) => prev.filter((_, i) => i !== idx));
+                    setAttachError(null);
+                  }}
+                >
+                  <Icon name="x" size={11} />
+                </button>
+              </span>
             ))}
           </div>
         )}
@@ -574,12 +725,38 @@ export function Conversation({
             submit(text);
           }}
         >
+          <input
+            ref={fileInput}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              if (e.target.files?.length) addFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            className="ghost icon sm"
+            disabled={send.isPending}
+            title={t("Attach files")}
+            aria-label={t("Attach files")}
+            onClick={() => fileInput.current?.click()}
+          >
+            <Icon name="paperclip" size={15} />
+          </button>
           <GrowingTextarea
             ref={input}
             value={text}
             placeholder={t("Ask the agent…")}
             aria-label={t("Message")}
             onChange={(e) => setText(e.target.value)}
+            onPaste={(e) => {
+              if (e.clipboardData.files?.length) {
+                addFiles(e.clipboardData.files);
+                if (!e.clipboardData.getData("text/plain")) e.preventDefault();
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
@@ -597,7 +774,12 @@ export function Conversation({
               }}
             />
           )}
-          <button className="primary icon" disabled={!text.trim()} aria-label={t("Send")} title={running ? t("Stop the agent and send this instead") : undefined}>
+          <button
+            className="primary icon"
+            disabled={(!text.trim() && !files.length) || send.isPending}
+            aria-label={t("Send")}
+            title={running ? t("Stop the agent and send this instead") : undefined}
+          >
             <Icon name="send" size={15} />
           </button>
         </form>

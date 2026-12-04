@@ -603,11 +603,27 @@ label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; 
 .context-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 2px 9px; border-radius: 999px; background: var(--surface-2); color: var(--text-2); max-width: 100%; }
 .agent-body { flex: 1; min-height: 0; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
 .agent-foot { border-top: 1px solid var(--border); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.agent-foot.dragging { background: var(--accent-soft); }
 .composer { display: flex; align-items: flex-end; gap: 8px; border: 1px solid var(--border-strong); border-radius: 14px; padding: 6px 6px 6px 12px; background: var(--surface); }
 .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
 .composer textarea { flex: 1; min-width: 0; border: none; box-shadow: none; padding: 6px 0; min-height: 22px; max-height: min(40vh, 320px); font-family: var(--sans); font-size: 14px; resize: none; background: transparent; }
 .composer textarea:focus { box-shadow: none; }
 .composer button { flex-shrink: 0; }
+.att-queue, .chat-att-list { display: flex; flex-wrap: wrap; gap: 6px; white-space: normal; }
+.chat-att-list { margin-top: 6px; }
+.chat-att-list.only { margin-top: 0; }
+.att-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 3px 8px; border-radius: 999px; font-size: 12px; line-height: 1.3; background: var(--surface-2); border: 1px solid var(--border); color: var(--text-2); }
+.att-chip .att-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
+.att-chip .att-size { opacity: 0.72; flex-shrink: 0; }
+.att-chip button { width: 18px; height: 18px; padding: 0; }
+a.chat-att { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 9px; border-radius: 10px; font-size: 12px; line-height: 1.3; text-decoration: none; background: var(--surface-2); border: 1px solid var(--border); color: var(--text); }
+a.chat-att:hover { text-decoration: none; filter: brightness(0.96); }
+a.chat-att .att-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+a.chat-att .att-size { opacity: 0.75; flex-shrink: 0; }
+.bubble.user a.chat-att, .bubble.user .att-pending { background: color-mix(in srgb, var(--accent-text) 16%, transparent); border-color: color-mix(in srgb, var(--accent-text) 24%, transparent); color: var(--accent-text); }
+.bubble.user a.chat-att:hover { background: color-mix(in srgb, var(--accent-text) 24%, transparent); filter: none; }
+.chat-att-thumb { display: block; border-radius: 8px; overflow: hidden; border: 1px solid color-mix(in srgb, var(--accent-text) 24%, transparent); max-width: 220px; }
+.chat-att-thumb img { display: block; max-width: 100%; max-height: 180px; object-fit: contain; background: var(--surface); }
 .suggestions { display: flex; gap: 6px; flex-wrap: wrap; }
 .suggestion { height: auto; min-height: 28px; font-size: 12.5px; border-radius: 14px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text-2); padding: 4px 11px; box-shadow: none; white-space: normal; text-align: left; max-width: 100%; }
 .bubble { position: relative; padding: 9px 12px; border-radius: 14px; white-space: pre-wrap; word-break: break-word; max-width: 92%; line-height: 1.5; user-select: text; }

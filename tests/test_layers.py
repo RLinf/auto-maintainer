@@ -148,7 +148,21 @@ def _profile_names() -> set[str]:
         ):
             if re.fullmatch(r"[a-z0-9-]+/[a-z0-9_.-]+", m.group(1)) and not m.group(
                 1
-            ).startswith(("src/", "tests/", "docs/", "ci/", ".")):
+            ).startswith(
+                (
+                    "src/",
+                    "tests/",
+                    "docs/",
+                    "ci/",
+                    ".",
+                    "text/",
+                    "image/",
+                    "application/",
+                    "audio/",
+                    "video/",
+                    "multipart/",
+                )
+            ):
                 names.add(m.group(1))
     return {n for n in names if "." not in n.split("/")[1] and n.count("/") == 1}
 
