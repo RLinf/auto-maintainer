@@ -360,23 +360,25 @@ export function Diff({ text }: { text: string | null | undefined }) {
   if (!text) return <Empty icon="check">No differences.</Empty>;
   return (
     <pre className="diff">
-      {text.split("\n").map((line, i) => {
-        const cls =
-          line.startsWith("+++") || line.startsWith("---")
-            ? "diff-file"
-            : line.startsWith("@@")
-              ? "diff-hunk"
-              : line.startsWith("+")
-                ? "diff-add"
-                : line.startsWith("-")
-                  ? "diff-del"
-                  : "";
-        return (
-          <div key={i} className={cls}>
-            {line || " "}
-          </div>
-        );
-      })}
+      <div className="diff-body">
+        {text.split("\n").map((line, i) => {
+          const cls =
+            line.startsWith("+++") || line.startsWith("---")
+              ? "diff-file"
+              : line.startsWith("@@")
+                ? "diff-hunk"
+                : line.startsWith("+")
+                  ? "diff-add"
+                  : line.startsWith("-")
+                    ? "diff-del"
+                    : "";
+          return (
+            <div key={i} className={`diff-line${cls ? ` ${cls}` : ""}`}>
+              {line || " "}
+            </div>
+          );
+        })}
+      </div>
     </pre>
   );
 }
