@@ -160,7 +160,7 @@ RUNNING_POLL_SECONDS = 120
 event arrives, so mid-run failures are diagnosed promptly."""
 CANCEL_POLL_SECONDS = 30
 """How quickly the schedule checks back after cancelling an in-progress workflow
-run for a flaky failure, so the rerun starts as soon as GitHub marks it cancelled."""
+run to retry it, so the rerun starts as soon as GitHub marks it cancelled."""
 BLOCKED_SECONDS = 900
 """How often a PR blocked on something only a person mends is looked at again."""
 RATE_LIMIT_SECONDS = 600
@@ -757,6 +757,17 @@ class MergePlaybook(Playbook):
         if stopped:
             # Cancelled while another PR held the turn: run again, past the budget.
             targets = rerun_targets(stopped)
+            resumed_runs = {t.run_id for t in targets}
+            if resumed_runs and state.wait_to_rerun:
+                state.wait_to_rerun = [
+                    rid for rid in state.wait_to_rerun if rid not in resumed_runs
+                ]
+                resumed_ids = {
+                    c.id for c in latest_checks(pr.checks) if c.run_id in resumed_runs
+                }
+                state.wait_to_rerun_checks = [
+                    cid for cid in state.wait_to_rerun_checks if cid not in resumed_ids
+                ]
             state.rerun_of = [c.id for c in stopped]
             await self._set(
                 ctx,
@@ -897,6 +908,117 @@ class MergePlaybook(Playbook):
                 # Cancel did not land within LANDING_SECONDS: clear and reassess.
                 state.cancel_to_rerun = []
                 state.retry = False
+        if state.wait_to_rerun:
+            if state.sha and not same_commit(state.sha, pr.head_sha):
+                state.wait_to_rerun = []
+                state.wait_to_rerun_checks = []
+            else:
+                latest = latest_checks(pr.checks)
+                unfinished_now = unfinished_runs(pr.checks)
+                current_failing = failing_checks(pr, profile)
+                handled_set = set(state.wait_to_rerun_checks) & {
+                    c.id for c in current_failing
+                }
+                active_runs = {
+                    c.run_id
+                    for c in current_failing
+                    if c.run_id and c.id in handled_set
+                }
+                state.wait_to_rerun = [
+                    rid for rid in state.wait_to_rerun if rid in active_runs
+                ]
+                state.wait_to_rerun_checks = [
+                    cid for cid in state.wait_to_rerun_checks if cid in handled_set
+                ]
+                still_running = [
+                    rid for rid in state.wait_to_rerun if rid in unfinished_now
+                ]
+                finished_wait = [
+                    rid for rid in state.wait_to_rerun if rid not in unfinished_now
+                ]
+                if finished_wait:
+                    finished_set = set(finished_wait)
+                    undiagnosed_runs = {
+                        c.run_id
+                        for c in current_failing
+                        if c.run_id in finished_set
+                        and c.id not in handled_set
+                        and c.id not in state.rerun_of
+                    }
+                    ready_set = finished_set - undiagnosed_runs
+                    if ready_set:
+                        stopped_now = stopped_runs(latest, profile.ci.start)
+                        targets = [
+                            t
+                            for t in rerun_targets(latest)
+                            if t.run_id in ready_set and t.run_id not in stopped_now
+                        ]
+                        again_wait: list[Action] = []
+                        rerun_run_ids: set[int] = set()
+                        for target in targets:
+                            done = await reruns_at_head(ctx, pr, target.run_id)
+                            if done < profile.ci.rerun.max_per_sha:
+                                rerun_run_ids.add(target.run_id)
+                                again_wait.append(
+                                    step(
+                                        ActionKind.CI_RERUN_FAILED,
+                                        RerunPayload(
+                                            run_id=target.run_id,
+                                            workflow=target.workflow,
+                                            attempt=target.attempt,
+                                        ),
+                                        f"rerun:{target.run_id}:{done}",
+                                        "rerunning flaky/infra failure after workflow completed",
+                                    )
+                                )
+                        state.wait_to_rerun = [
+                            rid for rid in state.wait_to_rerun if rid not in ready_set
+                        ]
+                        drop_ids = {c.id for c in latest if c.run_id in ready_set}
+                        state.wait_to_rerun_checks = [
+                            cid
+                            for cid in state.wait_to_rerun_checks
+                            if cid not in drop_ids
+                        ]
+                        if again_wait:
+                            handled_ids = [
+                                c.id
+                                for c in latest
+                                if c.run_id in rerun_run_ids
+                                and (
+                                    c.failed
+                                    or c.conclusion == CheckConclusion.CANCELLED
+                                )
+                            ]
+                            state.rerun_of = list(
+                                dict.fromkeys([*state.rerun_of, *handled_ids])
+                            )[-200:]
+                            names = ", ".join(
+                                c.name
+                                for c in current_failing
+                                if c.run_id in rerun_run_ids
+                            )
+                            detail = (
+                                f"rerunning {names} after workflow completed"
+                                if names
+                                else "rerunning flaky/infra failure after workflow completed"
+                            )
+                            state.since = now
+                            await self._set(
+                                ctx, profile, info, pr, state, "rerunning", detail
+                            )
+                            return PlaybookResult(
+                                actions=again_wait,
+                                wait=wait.model_copy(
+                                    update={
+                                        "seconds": RUNNING_POLL_SECONDS
+                                        if still_running
+                                        else WAIT_SECONDS,
+                                        "reason": "rerunning after workflow completed",
+                                    }
+                                ),
+                                result={"phase": "rerunning"},
+                            )
         view = ci_view(pr, profile.label_for("ci_gate"), profile.ci.start)
         start = profile.ci.start
         prior = (
@@ -988,13 +1110,18 @@ class MergePlaybook(Playbook):
                 result={"phase": "starting"},
             )
         if view.state == "failed":
-            failing = {c.id for c in failing_checks(pr, profile)} | {
-                c.id for c in view.cancelled
+            failed_all = failing_checks(pr, profile)
+            failing = {c.id for c in failed_all} | {c.id for c in view.cancelled}
+            failing_runs = {c.id for c in failed_all if c.run_id} | {
+                c.id for c in view.cancelled if c.run_id
             }
             if (
                 state.phase == "rerunning"
-                and failing <= set(state.rerun_of)
                 and landing
+                and (
+                    failing <= set(state.rerun_of)
+                    or (failing_runs and failing_runs <= set(state.rerun_of))
+                )
             ):
                 # The rerun was asked for and its new attempt has not started yet.
                 return PlaybookResult(
@@ -1003,7 +1130,27 @@ class MergePlaybook(Playbook):
                     ),
                     result={"phase": "rerunning"},
                 )
-            return await self._failed_ci(ctx, profile, info, pr, arm, state, wait, step)
+            checks_to_judge: list | None = None
+            if not state.retry and failed_all:
+                skip_ids = set(state.wait_to_rerun_checks)
+                if state.phase == "rerunning" and landing:
+                    skip_ids |= set(state.rerun_of)
+                if skip_ids:
+                    remaining = [c for c in failed_all if c.id not in skip_ids]
+                    if remaining:
+                        checks_to_judge = remaining
+            return await self._failed_ci(
+                ctx,
+                profile,
+                info,
+                pr,
+                arm,
+                state,
+                wait,
+                step,
+                checks=checks_to_judge,
+                partial=False,
+            )
         pending = [i for i in gate.items if not i.ok and i.pending]
         waiting = [
             i
@@ -1033,26 +1180,42 @@ class MergePlaybook(Playbook):
             )
         if view.state == "running":
             # Diagnose any failed workflow job immediately without waiting for the
-            # rest of the workflow (or other long-tail jobs) to finish: flakes cancel
-            # the still-running workflow and rerun it; real failures surface at once
-            # and alert the scheduler.
+            # rest of the workflow (or other long-tail jobs) to finish: flaky/infra
+            # failures within budget let their still-running workflow finish so
+            # passing jobs are preserved and rerun only the failed jobs once it
+            # completes; real failures surface at once and alert the scheduler.
             failed_now = [
                 c
                 for c in failing_checks(pr, profile)
                 if c.run_id
                 and c.id not in state.rerun_of
+                and c.id not in state.wait_to_rerun_checks
                 and c.run_id not in state.cancel_to_rerun
             ]
             if failed_now:
                 return await self._failed_ci(
-                    ctx, profile, info, pr, arm, state, wait, step, checks=failed_now
+                    ctx,
+                    profile,
+                    info,
+                    pr,
+                    arm,
+                    state,
+                    wait,
+                    step,
+                    checks=failed_now,
+                    partial=True,
                 )
             asked = {c.id for c in failing_checks(pr, profile)} & set(state.rerun_of)
             if state.phase == "rerunning" and asked and landing:
                 # A rerun was asked for while the rest runs and has not started yet.
                 return PlaybookResult(
                     wait=wait.model_copy(
-                        update={"seconds": LANDING_SECONDS, "reason": "rerunning"}
+                        update={
+                            "seconds": RUNNING_POLL_SECONDS
+                            if state.wait_to_rerun
+                            else LANDING_SECONDS,
+                            "reason": "rerunning",
+                        }
                     ),
                     result={"phase": "rerunning"},
                 )
@@ -1088,7 +1251,11 @@ class MergePlaybook(Playbook):
             actions += await self._look_into(
                 ctx, profile, pr, arm, state, what, minutes, step
             )
-        detail = state.finding or ("" if phase == "running" else what)
+        detail = state.finding or (
+            self._waiting_rerun_detail(pr, profile, state)
+            if phase == "running" and state.wait_to_rerun
+            else ("" if phase == "running" else what)
+        )
         await self._set(ctx, profile, info, pr, state, phase, detail)
         # Read again at the limit, and frequently while CI is running so mid-run
         # failures are caught promptly even without a webhook.
@@ -1111,6 +1278,17 @@ class MergePlaybook(Playbook):
             state.running_since = None
             state.finding = ""
 
+    def _waiting_rerun_detail(
+        self, pr: PrSnapshot, profile: RepoProfile, state: ScheduleState
+    ) -> str:
+        """One-line status while a still-running workflow finishes before rerunning
+        its already-diagnosed flaky/infra jobs."""
+        ids = set(state.wait_to_rerun_checks)
+        names = ", ".join(c.name for c in failing_checks(pr, profile) if c.id in ids)
+        if names:
+            return f"waiting for running CI to finish before rerunning {names}"
+        return "waiting for running CI to finish before rerunning"
+
     async def _failed_ci(
         self,
         ctx: PlaybookContext,
@@ -1122,17 +1300,24 @@ class MergePlaybook(Playbook):
         wait: Wait,
         step: Any,
         checks: list | None = None,
+        partial: bool | None = None,
     ) -> PlaybookResult:
         """Rerun what flaked within the budget; otherwise the failure lane.
 
-        ``checks`` are the failures of workflow runs that ended while others still
-        run, judged now; ``None`` for every failure once all of CI ended. A failed
-        check of an outside service (no run here to rerun, such as Read the Docs)
-        never holds back the reruns of the others: unless the PR caused it, it is
-        judged once they end."""
-        partial = checks is not None
+        ``checks`` are the failures judged now (mid-run failures while other CI
+        still runs, or undiagnosed failures beside already-handled ones); ``None``
+        for every failure once all of CI ended. Flaky/infra failures in a workflow
+        run that is still in progress wait for that run to finish before calling
+        ``ci.rerun_failed`` so passing jobs are preserved. A failed check of an
+        outside service (no run here to rerun, such as Read the Docs) never holds
+        back the reruns of the others: unless the PR caused it, it is judged once
+        they end."""
+        subset = checks is not None
+        partial = subset if partial is None else partial
         checks = checks if checks is not None else failing_checks(pr, profile)
         if state.retry:
+            state.wait_to_rerun = []
+            state.wait_to_rerun_checks = []
             # A maintainer sent it back from the failure lane: run what failed
             # again, past the budget, before judging it anew. If a failed run still
             # has jobs in flight, cancel it first and rerun once it stops.
@@ -1248,8 +1433,8 @@ class MergePlaybook(Playbook):
         failures = await first_looks(ctx, pr, profile, checks)
         unfinished = unfinished_runs(pr.checks)
         reruns: list[Action] = []
-        to_cancel: dict[int, str] = {}
-        cancel_done: dict[int, int] = {}
+        to_wait: dict[int, str] = {}
+        waiting_ids: set[int] = set()
         retrying: set[int] = set()
         rerun = profile.ci.rerun
 
@@ -1259,8 +1444,8 @@ class MergePlaybook(Playbook):
                 return
             retrying.add(f.check.id)
             if rid in unfinished:
-                to_cancel[rid] = unfinished[rid]
-                cancel_done[rid] = min(cancel_done.get(rid, done), done)
+                to_wait[rid] = unfinished[rid]
+                waiting_ids.add(f.check.id)
             elif rid not in {a.payload["run_id"] for a in reruns}:
                 reruns.append(
                     step(
@@ -1333,56 +1518,85 @@ class MergePlaybook(Playbook):
         # An outside service's failed check (no run here to rerun) that the PR did
         # not cause waits for the reruns of the others, and is judged after them.
         later = [f for f in stuck if not f.check.run_id and not caused_here(f)]
-        if len(later) < len(stuck) or (not reruns and not to_cancel):
+        if len(later) < len(stuck) or (not reruns and not to_wait):
             jobs = ", ".join(f.check.name for f in stuck or failures) or "CI"
             return await self._fail(
                 ctx, profile, pr, arm, state, f"{jobs} failed", failures, found
             )
         await record(ctx, pr, failures, found[0] if found else None)
-        handled = [f.check.id for f in failures if f.check.id in retrying] + [
-            f.check.id for f in later
-        ]
-        # Until their new attempts replace them, these are not failures to act on
-        # again (a rerun asked for twice would run twice).
-        state.rerun_of = [*state.rerun_of, *handled][-200:] if partial else handled
-        names = ", ".join(f.check.name for f in failures if f.check.id in retrying)
-        actions: list[Action] = [*reruns]
-        if to_cancel:
-            state.cancel_to_rerun = sorted({*state.cancel_to_rerun, *to_cancel})
-            tag = f"flaky:{min(cancel_done.values())}"
-            actions.append(
-                cancel_runs_action(
-                    pr,
-                    to_cancel,
-                    f"cancelling running CI to rerun flaky {names}",
-                    by=arm.armed_by,
-                    scheduled=int(arm.armed_at.timestamp()),
-                    tag=tag,
-                )
+        rerun_run_ids = {int(a.payload["run_id"]) for a in reruns}
+        if rerun_run_ids:
+            latest = latest_checks(pr.checks)
+            run_check_ids = [
+                c.id
+                for c in latest
+                if c.run_id in rerun_run_ids
+                and (c.failed or c.conclusion == CheckConclusion.CANCELLED)
+            ]
+            handled = list(
+                dict.fromkeys([*run_check_ids, *(f.check.id for f in later)])
             )
-            detail = f"cancelling running CI to rerun {names} (flaky)"
-        else:
-            detail = f"rerunning {names}"
-            if later:
+            # Until their new attempts replace them, these are not failures to act
+            # on again (a rerun asked for twice would run twice).
+            state.rerun_of = (
+                list(dict.fromkeys([*state.rerun_of, *handled]))[-200:]
+                if subset
+                else handled
+            )
+            if state.wait_to_rerun:
+                state.wait_to_rerun = [
+                    rid for rid in state.wait_to_rerun if rid not in rerun_run_ids
+                ]
+                drop_ids = {c.id for c in latest if c.run_id in rerun_run_ids}
+                state.wait_to_rerun_checks = [
+                    cid for cid in state.wait_to_rerun_checks if cid not in drop_ids
+                ]
+        if to_wait:
+            state.wait_to_rerun = sorted({*state.wait_to_rerun, *to_wait})
+            state.wait_to_rerun_checks = list(
+                dict.fromkeys([*state.wait_to_rerun_checks, *waiting_ids])
+            )[-200:]
+        if reruns:
+            rerun_names = ", ".join(
+                f.check.name
+                for f in failures
+                if f.check.id in retrying and f.check.run_id in rerun_run_ids
+            )
+            detail = f"rerunning {rerun_names}"
+            if to_wait:
+                detail += "; " + self._waiting_rerun_detail(pr, profile, state)
+            elif later:
                 detail += (
                     "; " + ", ".join(f.check.name for f in later) + " cannot be rerun "
                     "from here and is judged once the reruns end"
                 )
             elif partial:
                 detail += " while the rest of CI runs"
-        await self._set(ctx, profile, info, pr, state, "rerunning", detail)
-        next_wait = (
-            wait.model_copy(
-                update={
-                    "seconds": CANCEL_POLL_SECONDS,
-                    "reason": "cancelling running CI to rerun flaky failure",
-                }
+            await self._set(ctx, profile, info, pr, state, "rerunning", detail)
+            next_wait = (
+                wait.model_copy(
+                    update={
+                        "seconds": RUNNING_POLL_SECONDS,
+                        "reason": "rerunning while other CI finishes",
+                    }
+                )
+                if to_wait
+                else wait
             )
-            if to_cancel
-            else wait
-        )
+            return PlaybookResult(
+                actions=reruns, wait=next_wait, result={"phase": "rerunning"}
+            )
+        state.running_since = state.running_since or ctx.clock.now()
+        detail = self._waiting_rerun_detail(pr, profile, state)
+        await self._set(ctx, profile, info, pr, state, "running", detail)
         return PlaybookResult(
-            actions=actions, wait=next_wait, result={"phase": "rerunning"}
+            wait=wait.model_copy(
+                update={
+                    "seconds": RUNNING_POLL_SECONDS,
+                    "reason": "waiting for running CI to finish before rerunning",
+                }
+            ),
+            result={"phase": "running"},
         )
 
     async def _look_into(
@@ -1622,6 +1836,8 @@ class MergePlaybook(Playbook):
         """Put the PR in the failure lane, with what ``state`` says failed, remind
         the scheduler to fix it, and pass the turn on."""
         state.cancel_to_rerun = []
+        state.wait_to_rerun = []
+        state.wait_to_rerun_checks = []
         alert = f"{why} — @{arm.armed_by}, please fix or intervene"
         if state.causes:
             alert += "\n" + "\n".join(state.causes[:3])
@@ -2479,6 +2695,9 @@ class MergePlaybook(Playbook):
             arm = arm.model_copy(update={"sha": pr.head_sha})
             await ctx.store.save_arm(arm)
             state.updated_from = None
+            state.cancel_to_rerun = []
+            state.wait_to_rerun = []
+            state.wait_to_rerun_checks = []
             return arm
         pushed = await self._scheduler_pushed(ctx, pr, arm)
         if pushed == "pushing" and event.kind != EventKind.JOB_TIMEOUT:
@@ -2515,6 +2734,8 @@ class MergePlaybook(Playbook):
             state.updated_from = None
             state.cancelled = []
             state.cancel_to_rerun = []
+            state.wait_to_rerun = []
+            state.wait_to_rerun_checks = []
             return arm
         await ctx.store.delete_arm(pr.repo, pr.number)
         left = await self._leave(ctx, profile, pr.repo, pr.number)

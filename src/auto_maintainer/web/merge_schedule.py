@@ -1147,6 +1147,8 @@ def build_router() -> APIRouter:
         state.running_since = None
         state.looked_into = []
         state.cancel_to_rerun = []
+        state.wait_to_rerun = []
+        state.wait_to_rerun_checks = []
         state.finding = ""
         state.not_before = None
         await service.store.set_state(

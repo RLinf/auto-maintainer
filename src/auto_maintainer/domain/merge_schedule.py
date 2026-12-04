@@ -190,9 +190,18 @@ class ScheduleState(BaseModel):
     turn (``playbooks/merge.py:_quiet``): its own turn runs them again, whatever the
     rerun budget."""
     cancel_to_rerun: list[int] = Field(default_factory=list)
-    """Workflow runs at its head cancelled on an early flaky failure while other
-    jobs were still running: rerun within ``ci.rerun.max_per_sha`` as soon as
+    """Workflow runs at its head cancelled to rerun (for example when a maintainer
+    retries from the failure lane while jobs are still in flight): rerun as soon as
     GitHub finishes cancelling them."""
+    wait_to_rerun: list[int] = Field(default_factory=list)
+    """Workflow runs at its head that had a mid-run flaky/infra failure while other
+    jobs in the same run were still in progress: let the run finish so passing jobs
+    are preserved, then call ``ci.rerun_failed`` within ``ci.rerun.max_per_sha``
+    once the workflow completes."""
+    wait_to_rerun_checks: list[int] = Field(default_factory=list)
+    """Check IDs of the already-diagnosed mid-run failures in ``wait_to_rerun``, so
+    subsequent polls do not re-diagnose them while waiting for the workflow to
+    finish."""
     blocked_rule: str = ""
     """The forge's own merge verdict (``PrSnapshot.merge_state``) held back a merge
     that the service's merge gate allowed, at this head."""
