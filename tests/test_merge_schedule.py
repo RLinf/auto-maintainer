@@ -3217,15 +3217,29 @@ async def test_not_ready_view_reports_all_blockers_checks_hygiene_details_and_dr
     )
 
 
-async def test_early_flaky_failure_in_running_workflow_cancels_then_reruns(
+async def test_early_flaky_failure_in_running_workflow_waits_then_reruns(
     harness: Harness,
 ) -> None:
     """When a job fails with a flake while long-tail jobs in the SAME workflow run
-    are still running, diagnose immediately, cancel the running workflow, and rerun
-    once GitHub finishes cancelling it — up to max_per_sha."""
+    are still running, diagnose immediately, do NOT cancel the running workflow,
+    do not re-diagnose the same failed check on intermediate polls, and call
+    rerun-failed-jobs once the workflow run completes — up to max_per_sha."""
     h = harness
-    _flaky(h)
+    diagnose_calls = 0
+
+    def _on_diagnose(task: Any) -> dict[str, Any]:
+        nonlocal diagnose_calls
+        diagnose_calls += 1
+        return {
+            "category": "flaky",
+            "confidence": 0.9,
+            "explanation": "NCCL timeout",
+        }
+
+    h.runner.on("ci_diagnose", _on_diagnose)
     h.runner.on("ci_root_cause", lambda t: {"causes": []})
+    # Log with no error keyword so fingerprint is None: proves skipping re-diagnosis
+    # does not rely on observation fingerprint caching.
     h.forge.job_logs[420] = "NCCL timeout on the runner\n"
     pr = _ready(
         42,
@@ -3239,73 +3253,104 @@ async def test_early_flaky_failure_in_running_workflow_cancels_then_reruns(
     await _schedule(h, 42)
     await h.settle()
 
-    # Diagnosed immediately while e2e-long is still in flight; workflow cancelled,
-    # NOT rerun yet because GitHub rejects rerun-failed-jobs on in-progress runs.
-    assert h.forge.writes_of("cancel_run") == [{"repo": REPO, "run_id": 4200}]
+    # Diagnosed immediately while e2e-long is still in flight; workflow is NOT
+    # cancelled and NOT rerun yet so healthy running/queued jobs can finish.
+    assert diagnose_calls == 1
+    assert h.forge.writes_of("cancel_run") == []
     assert h.forge.writes_of("rerun_failed_jobs") == []
     state = await _phase(h, 42)
-    assert state.phase == "rerunning"
-    assert state.cancel_to_rerun == [4200]
-    assert "cancelling running CI to rerun" in state.detail
+    assert state.phase == "running"
+    assert state.cancel_to_rerun == []
+    assert state.wait_to_rerun == [4200]
+    assert state.wait_to_rerun_checks == [420]
+    assert "waiting for running CI to finish before rerunning unit" in state.detail
 
-    # While GitHub is still stopping the run, another wake waits without rerunning.
-    h.clock.advance(seconds=15)
-    await h.emit(Event(kind=EventKind.CHECKS_COMPLETED, repo=REPO, number=42))
+    # Intermediate polls while e2e-long is still running do not cancel, rerun,
+    # or re-diagnose check 420.
+    h.clock.advance(minutes=2)
+    await h.emit(Event(kind=EventKind.CHECKS_UPDATED, repo=REPO, number=42))
     await h.settle()
+    h.clock.advance(minutes=2)
+    await h.service.engine.tick()
+    await h.settle()
+    assert diagnose_calls == 1
+    assert h.forge.writes_of("cancel_run") == []
     assert h.forge.writes_of("rerun_failed_jobs") == []
-    assert (await _phase(h, 42)).cancel_to_rerun == [4200]
+    state = await _phase(h, 42)
+    assert state.phase == "running"
+    assert state.wait_to_rerun == [4200]
+    assert state.wait_to_rerun_checks == [420]
+    assert "waiting for running CI to finish before rerunning unit" in state.detail
 
-    # Once GitHub finishes cancelling run 4200, rerun-failed-jobs fires immediately.
-    h.clock.advance(seconds=15)
+    # Once e2e-long finishes (passing), rerun-failed-jobs fires immediately
+    # without re-diagnosing check 420, preserving the passing e2e-long job.
+    h.clock.advance(minutes=10)
     h.forge.put_pr(
         pr.model_copy(
             update={
                 "checks": [
                     _job(420, "unit", "failure", 4200, workflow="CI", attempt=1),
-                    _job(421, "e2e-long", "cancelled", 4200, workflow="CI", attempt=1),
+                    _job(421, "e2e-long", "success", 4200, workflow="CI", attempt=1),
                 ]
             }
         )
     )
     await h.emit(Event(kind=EventKind.CHECKS_COMPLETED, repo=REPO, number=42))
     await h.settle()
+    assert diagnose_calls == 1
+    assert h.forge.writes_of("cancel_run") == []
     assert h.forge.writes_of("rerun_failed_jobs") == [{"repo": REPO, "run_id": 4200}]
     state = await _phase(h, 42)
-    assert state.phase == "rerunning" and state.cancel_to_rerun == []
+    assert state.phase == "rerunning"
+    assert state.wait_to_rerun == []
+    assert state.wait_to_rerun_checks == []
 
-    # Attempt 2 flakes again mid-run: distinct cancel key -> cancels & reruns again.
+    # Attempt 2 flakes again mid-run while another rerun job is still running:
+    # still no cancel; waits for attempt 2 to complete, then reruns again.
     h.clock.advance(minutes=5)
     h.forge.job_logs[422] = "NCCL timeout on the runner\n"
     h.forge.put_pr(
         pr.model_copy(
             update={
                 "checks": [
+                    _job(421, "e2e-long", "success", 4200, workflow="CI", attempt=1),
                     _job(422, "unit", "failure", 4200, workflow="CI", attempt=2),
-                    _job(423, "e2e-long", None, 4200, workflow="CI", attempt=2),
+                    _job(423, "unit-2", None, 4200, workflow="CI", attempt=2),
                 ]
             }
         )
     )
     await h.emit(Event(kind=EventKind.CHECKS_COMPLETED, repo=REPO, number=42))
     await h.settle()
-    assert len(h.forge.writes_of("cancel_run")) == 2
-    assert (await _phase(h, 42)).cancel_to_rerun == [4200]
+    assert diagnose_calls == 2
+    assert h.forge.writes_of("cancel_run") == []
+    assert len(h.forge.writes_of("rerun_failed_jobs")) == 1
+    state = await _phase(h, 42)
+    assert state.phase == "running"
+    assert state.wait_to_rerun == [4200]
+    assert state.wait_to_rerun_checks == [422]
 
-    h.clock.advance(seconds=30)
+    h.clock.advance(minutes=5)
     h.forge.put_pr(
         pr.model_copy(
             update={
                 "checks": [
+                    _job(421, "e2e-long", "success", 4200, workflow="CI", attempt=1),
                     _job(422, "unit", "failure", 4200, workflow="CI", attempt=2),
-                    _job(423, "e2e-long", "cancelled", 4200, workflow="CI", attempt=2),
+                    _job(423, "unit-2", "success", 4200, workflow="CI", attempt=2),
                 ]
             }
         )
     )
     await h.emit(Event(kind=EventKind.CHECKS_COMPLETED, repo=REPO, number=42))
     await h.settle()
+    assert diagnose_calls == 2
+    assert h.forge.writes_of("cancel_run") == []
     assert len(h.forge.writes_of("rerun_failed_jobs")) == 2
-    assert (await _phase(h, 42)).cancel_to_rerun == []
+    state = await _phase(h, 42)
+    assert state.phase == "rerunning"
+    assert state.wait_to_rerun == []
+    assert state.wait_to_rerun_checks == []
 
     # Attempt 3 flakes past max_per_sha (2): moves to failure lane without cancelling.
     h.clock.advance(minutes=5)
@@ -3314,17 +3359,301 @@ async def test_early_flaky_failure_in_running_workflow_cancels_then_reruns(
         pr.model_copy(
             update={
                 "checks": [
+                    _job(421, "e2e-long", "success", 4200, workflow="CI", attempt=1),
                     _job(424, "unit", "failure", 4200, workflow="CI", attempt=3),
-                    _job(425, "e2e-long", None, 4200, workflow="CI", attempt=3),
+                    _job(425, "unit-2", None, 4200, workflow="CI", attempt=3),
                 ]
             }
         )
     )
     await h.emit(Event(kind=EventKind.CHECKS_COMPLETED, repo=REPO, number=42))
     await h.settle()
-    assert len(h.forge.writes_of("cancel_run")) == 2
+    assert h.forge.writes_of("cancel_run") == []
     assert len(h.forge.writes_of("rerun_failed_jobs")) == 2
     assert (await _phase(h, 42)).phase == "failed"
+
+
+async def test_mid_run_flaky_then_second_flaky_and_real_failure_in_same_workflow(
+    harness: Harness,
+) -> None:
+    """While waiting for a workflow with a mid-run flaky failure to finish:
+    - a second flaky/infra job in the same run is diagnosed once (without
+      re-diagnosing the first) and both wait for completion;
+    - a real mid-run failure in the same run still surfaces immediately to the
+      failure lane without cancelling or rerunning."""
+    h = harness
+    diagnosed_prompts: list[str] = []
+
+    def _on_diagnose(task: Any) -> dict[str, Any]:
+        diagnosed_prompts.append(task.prompt)
+        if "unit-flaky" in task.prompt:
+            return {
+                "category": "flaky",
+                "confidence": 0.9,
+                "explanation": "NCCL timeout",
+            }
+        if "gpu-infra" in task.prompt:
+            return {
+                "category": "infra",
+                "confidence": 0.9,
+                "explanation": "runner lost connection",
+            }
+        return {
+            "category": "pr_caused",
+            "confidence": 0.9,
+            "explanation": "assertion breaks",
+        }
+
+    h.runner.on("ci_diagnose", _on_diagnose)
+    h.runner.on(
+        "ci_root_cause",
+        lambda t: {
+            "causes": [
+                {
+                    "jobs": ["real-bug"],
+                    "failing": "tests/test_m.py::test_x",
+                    "origin": "change",
+                    "cause": "Return value changed from int to None.",
+                    "confidence": 0.9,
+                }
+            ]
+        },
+    )
+    h.forge.job_logs[420] = "NCCL timeout\n"
+    h.forge.job_logs[421] = "runner lost connection\n"
+    h.forge.job_logs[422] = "FAILED tests/test_m.py::test_x\n"
+    pr = _ready(
+        42,
+        "a" * 40,
+        [
+            _job(420, "unit-flaky", "failure", 4200, workflow="CI", attempt=1),
+            _job(421, "gpu-infra", None, 4200, workflow="CI", attempt=1),
+            _job(422, "real-bug", None, 4200, workflow="CI", attempt=1),
+            _job(423, "e2e-long", None, 4200, workflow="CI", attempt=1),
+        ],
+    )
+    h.forge.put_pr(pr)
+    await _schedule(h, 42)
+    await h.settle()
+    assert len(diagnosed_prompts) == 1
+    assert "unit-flaky" in diagnosed_prompts[0]
+    state = await _phase(h, 42)
+    assert state.phase == "running"
+    assert state.wait_to_rerun == [4200]
+    assert state.wait_to_rerun_checks == [420]
+
+    # Second job fails with an infra error: only gpu-infra is diagnosed;
+    # unit-flaky is not re-diagnosed; still no cancel or rerun.
+    h.clock.advance(minutes=2)
+    h.forge.put_pr(
+        pr.model_copy(
+            update={
+                "checks": [
+                    _job(420, "unit-flaky", "failure", 4200, workflow="CI", attempt=1),
+                    _job(421, "gpu-infra", "failure", 4200, workflow="CI", attempt=1),
+                    _job(422, "real-bug", None, 4200, workflow="CI", attempt=1),
+                    _job(423, "e2e-long", None, 4200, workflow="CI", attempt=1),
+                ]
+            }
+        )
+    )
+    await h.emit(Event(kind=EventKind.CHECKS_UPDATED, repo=REPO, number=42))
+    await h.settle()
+    assert len(diagnosed_prompts) == 2
+    assert "gpu-infra" in diagnosed_prompts[1]
+    assert "unit-flaky" not in diagnosed_prompts[1]
+    assert h.forge.writes_of("cancel_run") == []
+    assert h.forge.writes_of("rerun_failed_jobs") == []
+    state = await _phase(h, 42)
+    assert state.phase == "running"
+    assert state.wait_to_rerun == [4200]
+    assert state.wait_to_rerun_checks == [420, 421]
+
+    # Third job fails with a real bug while e2e-long still runs: surfaces to the
+    # failure lane immediately without re-diagnosing unit-flaky or gpu-infra.
+    h.clock.advance(minutes=2)
+    h.forge.put_pr(
+        pr.model_copy(
+            update={
+                "checks": [
+                    _job(420, "unit-flaky", "failure", 4200, workflow="CI", attempt=1),
+                    _job(421, "gpu-infra", "failure", 4200, workflow="CI", attempt=1),
+                    _job(422, "real-bug", "failure", 4200, workflow="CI", attempt=1),
+                    _job(423, "e2e-long", None, 4200, workflow="CI", attempt=1),
+                ]
+            }
+        )
+    )
+    await h.emit(Event(kind=EventKind.CHECKS_UPDATED, repo=REPO, number=42))
+    await h.settle()
+    assert len(diagnosed_prompts) == 3
+    assert "real-bug" in diagnosed_prompts[2]
+    assert "unit-flaky" not in diagnosed_prompts[2]
+    assert "gpu-infra" not in diagnosed_prompts[2]
+    assert h.forge.writes_of("cancel_run") == []
+    assert h.forge.writes_of("rerun_failed_jobs") == []
+    state = await _phase(h, 42)
+    assert state.phase == "failed"
+    assert state.failed_jobs == ["real-bug"]
+    assert state.wait_to_rerun == []
+    assert state.wait_to_rerun_checks == []
+
+
+async def test_real_failure_arriving_on_workflow_completion_blocks_deferred_rerun(
+    harness: Harness,
+) -> None:
+    """When a workflow with a deferred mid-run flake completes with an additional
+    undiagnosed real failure, diagnose the new failure before rerunning and send
+    the PR to the failure lane instead of issuing a wasted rerun."""
+    h = harness
+    diagnosed_prompts: list[str] = []
+
+    def _on_diagnose(task: Any) -> dict[str, Any]:
+        diagnosed_prompts.append(task.prompt)
+        if "unit-flaky" in task.prompt:
+            return {
+                "category": "flaky",
+                "confidence": 0.9,
+                "explanation": "NCCL timeout",
+            }
+        return {
+            "category": "pr_caused",
+            "confidence": 0.9,
+            "explanation": "assertion breaks",
+        }
+
+    h.runner.on("ci_diagnose", _on_diagnose)
+    h.runner.on(
+        "ci_root_cause",
+        lambda t: {
+            "causes": [
+                {
+                    "jobs": ["e2e-real"],
+                    "failing": "tests/test_e2e.py::test_y",
+                    "origin": "change",
+                    "cause": "Regression in e2e.",
+                    "confidence": 0.9,
+                }
+            ]
+        },
+    )
+    h.forge.job_logs[420] = "NCCL timeout\n"
+    h.forge.job_logs[421] = "FAILED tests/test_e2e.py::test_y\n"
+    pr = _ready(
+        42,
+        "a" * 40,
+        [
+            _job(420, "unit-flaky", "failure", 4200, workflow="CI", attempt=1),
+            _job(421, "e2e-real", None, 4200, workflow="CI", attempt=1),
+        ],
+    )
+    h.forge.put_pr(pr)
+    await _schedule(h, 42)
+    await h.settle()
+    assert (await _phase(h, 42)).wait_to_rerun == [4200]
+    assert len(diagnosed_prompts) == 1
+
+    # Workflow finishes because e2e-real failed (real bug).
+    h.clock.advance(minutes=10)
+    h.forge.put_pr(
+        pr.model_copy(
+            update={
+                "checks": [
+                    _job(420, "unit-flaky", "failure", 4200, workflow="CI", attempt=1),
+                    _job(421, "e2e-real", "failure", 4200, workflow="CI", attempt=1),
+                ]
+            }
+        )
+    )
+    await h.emit(Event(kind=EventKind.CHECKS_COMPLETED, repo=REPO, number=42))
+    await h.settle()
+    assert len(diagnosed_prompts) == 2
+    assert "e2e-real" in diagnosed_prompts[1]
+    assert "unit-flaky" not in diagnosed_prompts[1]
+    assert h.forge.writes_of("cancel_run") == []
+    assert h.forge.writes_of("rerun_failed_jobs") == []
+    state = await _phase(h, 42)
+    assert state.phase == "failed"
+    assert state.failed_jobs == ["e2e-real"]
+    assert state.wait_to_rerun == []
+    assert state.wait_to_rerun_checks == []
+
+
+async def test_finished_workflow_reruns_immediately_while_running_workflow_waits(
+    harness: Harness,
+) -> None:
+    """When one workflow finished with a flake and another workflow has an
+    in-progress infra failure, rerun the finished workflow at once and let the
+    still-running workflow finish before rerunning it."""
+    h = harness
+    h.runner.on(
+        "ci_diagnose",
+        lambda t: {
+            "jobs": [
+                {
+                    "job": "lint",
+                    "category": "flaky",
+                    "confidence": 0.9,
+                    "explanation": "transient registry blip",
+                },
+                {
+                    "job": "unit",
+                    "category": "infra",
+                    "confidence": 0.9,
+                    "explanation": "runner disconnected",
+                },
+            ]
+        },
+    )
+    h.forge.job_logs[430] = "transient registry blip\n"
+    h.forge.job_logs[420] = "runner disconnected\n"
+    pr = _ready(
+        42,
+        "a" * 40,
+        [
+            _job(430, "lint", "failure", 4300, workflow="Lint", attempt=1),
+            _job(420, "unit", "failure", 4200, workflow="CI", attempt=1),
+            _job(421, "e2e-long", None, 4200, workflow="CI", attempt=1),
+        ],
+    )
+    h.forge.put_pr(pr)
+    await _schedule(h, 42)
+    await h.settle()
+
+    # Finished workflow 4300 reruns immediately; still-running workflow 4200 is
+    # NOT cancelled and waits to finish.
+    assert h.forge.writes_of("cancel_run") == []
+    assert h.forge.writes_of("rerun_failed_jobs") == [{"repo": REPO, "run_id": 4300}]
+    state = await _phase(h, 42)
+    assert state.phase == "rerunning"
+    assert state.wait_to_rerun == [4200]
+    assert state.wait_to_rerun_checks == [420]
+
+    # Once workflow 4200 completes (even while Lint attempt 2 is still running),
+    # workflow 4200 reruns immediately.
+    h.clock.advance(minutes=5)
+    h.forge.put_pr(
+        pr.model_copy(
+            update={
+                "checks": [
+                    _job(431, "lint", None, 4300, workflow="Lint", attempt=2),
+                    _job(420, "unit", "failure", 4200, workflow="CI", attempt=1),
+                    _job(421, "e2e-long", "success", 4200, workflow="CI", attempt=1),
+                ]
+            }
+        )
+    )
+    await h.emit(Event(kind=EventKind.CHECKS_COMPLETED, repo=REPO, number=42))
+    await h.settle()
+    assert h.forge.writes_of("cancel_run") == []
+    assert h.forge.writes_of("rerun_failed_jobs") == [
+        {"repo": REPO, "run_id": 4300},
+        {"repo": REPO, "run_id": 4200},
+    ]
+    state = await _phase(h, 42)
+    assert state.phase == "rerunning"
+    assert state.wait_to_rerun == []
+    assert state.wait_to_rerun_checks == []
 
 
 async def test_early_real_failure_in_running_workflow_surfaces_and_reminds_scheduler(
