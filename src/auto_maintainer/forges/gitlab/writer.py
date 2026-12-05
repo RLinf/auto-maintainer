@@ -73,9 +73,16 @@ class GitLabWriter:
     def _mr(self, repo: str, number: int) -> str:
         return f"/projects/{project_id(repo)}/merge_requests/{number}"
 
+    def _issue(self, repo: str, number: int) -> str:
+        return f"/projects/{project_id(repo)}/issues/{number}"
+
     def _note_url(self, repo: str, number: int, note_id: int) -> str:
         path = repo.partition(":")[2] if ":" in repo else repo
         return f"{self._web}/{path}/-/merge_requests/{number}#note_{note_id}"
+
+    def _issue_note_url(self, repo: str, number: int, note_id: int) -> str:
+        path = repo.partition(":")[2] if ":" in repo else repo
+        return f"{self._web}/{path}/-/issues/{number}#note_{note_id}"
 
     async def add_labels(self, repo: str, number: int, labels: list[str]) -> None:
         if labels:
@@ -94,6 +101,16 @@ class GitLabWriter:
         )
         return CommentRef(
             id=int(note["id"]), url=self._note_url(repo, number, note["id"])
+        )
+
+    async def create_issue_comment(
+        self, repo: str, number: int, body: PublicText
+    ) -> CommentRef:
+        note = await self._client.post(
+            f"{self._issue(repo, number)}/notes", {"body": _public(body, repo, "body")}
+        )
+        return CommentRef(
+            id=int(note["id"]), url=self._issue_note_url(repo, number, note["id"])
         )
 
     async def update_comment(
@@ -297,7 +314,7 @@ class GitLabWriter:
         self, repo: str, number: int, title: PublicText, body: PublicText
     ) -> None:
         await self._client.put(
-            f"/projects/{project_id(repo)}/issues/{number}",
+            self._issue(repo, number),
             {
                 "title": _public(title, repo, "title"),
                 "description": _public(body, repo, "body"),

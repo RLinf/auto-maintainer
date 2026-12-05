@@ -41,8 +41,10 @@ from pydantic import BaseModel, Field
 
 from ..domain.access import Grant
 from ..domain.actions import (
+    Action,
     ActionKind,
     CommentUpsertPayload,
+    IssueCommentPayload,
     LabelPayload,
     MemoryChangePayload,
     NudgePayload,
@@ -477,9 +479,15 @@ class ProposedAction(BaseModel):
     )
     number: int | None = Field(
         default=None,
-        description="The PR; for kind=evaluate, empty means every open PR of the "
+        description="The PR (or issue, for kind=comment); for kind=evaluate, empty means every open PR of the "
         "repository; for kind=change, empty opens a new PR against the repository's "
         "default branch.",
+    )
+    target: Literal["pr", "issue"] | None = Field(
+        default=None,
+        description="For kind=comment: whether number is a PR ('pr') or an issue ('issue'); "
+        "optional on GitHub where numbers are unique, needed on GitLab where merge requests "
+        "and issues have separate numbering.",
     )
     draft: bool = Field(
         default=False,
@@ -1048,7 +1056,7 @@ async def _run_turn(
                 f"You are the maintainers' assistant for {', '.join(repos) or 'no repositories yet'}. You are talking to {user.login}. "
                 "You cannot act directly: put any change you suggest in `proposals`. "
                 "Each proposal appears as a card under your answer, and they differ in what happens next: actions on a PR "
-                "(label, comment, rerun, close with an optional comment, ...) and configuration changes wait for the maintainer to approve the card; "
+                "(label, comment, rerun, close with an optional comment, ...; comment also targets issues, with target='issue' on GitLab) and configuration changes wait for the maintainer to approve the card; "
                 "review and evaluate (score a PR's priority again, or every open PR's when number is empty, with "
                 "the repository's lessons as they are now) start at once; "
                 "change starts at once too: when the person asks for a change to a PR's code, "
@@ -1914,6 +1922,44 @@ async def save_lesson(service: Any, user: User, p: ProposedAction) -> str:
     return change.id
 
 
+async def _comment_action(
+    service: Any, user: User, p: ProposedAction, disc: str
+) -> Action | None:
+    """Build a PR or issue comment action for a chat ``comment`` proposal.
+
+    Respects ``p.target`` when set (needed on GitLab, where merge requests and
+    issues have separate number spaces); otherwise tries the PR first and falls
+    back to an issue of the same number.
+    """
+    assert p.number is not None
+    body = p.body.strip()
+    if not body:
+        return None
+    pr = None if p.target == "issue" else await service.a.forge.get_pr(p.repo, p.number)
+    if pr is not None:
+        return make_action(
+            ActionKind.COMMENT_UPSERT,
+            p.repo,
+            CommentUpsertPayload(purpose=f"chat-{disc}", body=p.body),
+            number=pr.number,
+            head_sha=pr.head_sha,
+            discriminator=disc,
+        )
+    if p.target == "pr":
+        return None
+    issue = await service.a.forge.get_issue(p.repo, p.number)
+    if issue is None:
+        return None
+    return make_action(
+        ActionKind.ISSUE_COMMENT,
+        p.repo,
+        IssueCommentPayload(body=body),
+        number=issue.number,
+        discriminator=disc,
+        draft_for=user.login,
+    )
+
+
 async def _propose(
     service: Any, user: User, p: ProposedAction, *, agent: str | None = None
 ) -> list[str]:
@@ -1934,66 +1980,64 @@ async def _propose(
             )
         )
         return []
-    pr = await service.a.forge.get_pr(p.repo, p.number) if p.number else None
-    if pr is None:
+    if not p.number:
         return []
     disc = f"chat:{service.clock.now().timestamp()}"
-    if p.kind == "label":
-        action = make_action(
-            ActionKind.LABEL_APPLY,
-            p.repo,
-            LabelPayload(labels=p.labels),
-            number=pr.number,
-            head_sha=pr.head_sha,
-            discriminator=disc,
-        )
-    elif p.kind == "rerun" and p.run_id:
-        action = make_action(
-            ActionKind.CI_RERUN_FAILED,
-            p.repo,
-            RerunPayload(run_id=p.run_id, requested=True),
-            number=pr.number,
-            head_sha=pr.head_sha,
-            discriminator=disc,
-        )
-    elif p.kind == "request_reviewers":
-        action = make_action(
-            ActionKind.PR_REQUEST_REVIEWERS,
-            p.repo,
-            RequestReviewersPayload(logins=p.logins),
-            number=pr.number,
-            head_sha=pr.head_sha,
-            discriminator=disc,
-        )
-    elif p.kind == "comment" and p.body:
-        action = make_action(
-            ActionKind.COMMENT_UPSERT,
-            p.repo,
-            CommentUpsertPayload(purpose=f"chat-{disc}", body=p.body),
-            number=pr.number,
-            head_sha=pr.head_sha,
-            discriminator=disc,
-        )
-    elif p.kind == "nudge" and p.body:
-        action = make_action(
-            ActionKind.PR_NUDGE,
-            p.repo,
-            NudgePayload(body=p.body),
-            number=pr.number,
-            head_sha=pr.head_sha,
-            discriminator=disc,
-        )
-    elif p.kind == "close":
-        action = make_action(
-            ActionKind.PR_CLOSE,
-            p.repo,
-            PrStatePayload(body=p.body),
-            number=pr.number,
-            head_sha=pr.head_sha,
-            discriminator=disc,
-        )
+    if p.kind == "comment":
+        action = await _comment_action(service, user, p, disc)
+        if action is None:
+            return []
     else:
-        return []
+        pr = await service.a.forge.get_pr(p.repo, p.number)
+        if pr is None:
+            return []
+        if p.kind == "label":
+            action = make_action(
+                ActionKind.LABEL_APPLY,
+                p.repo,
+                LabelPayload(labels=p.labels),
+                number=pr.number,
+                head_sha=pr.head_sha,
+                discriminator=disc,
+            )
+        elif p.kind == "rerun" and p.run_id:
+            action = make_action(
+                ActionKind.CI_RERUN_FAILED,
+                p.repo,
+                RerunPayload(run_id=p.run_id, requested=True),
+                number=pr.number,
+                head_sha=pr.head_sha,
+                discriminator=disc,
+            )
+        elif p.kind == "request_reviewers":
+            action = make_action(
+                ActionKind.PR_REQUEST_REVIEWERS,
+                p.repo,
+                RequestReviewersPayload(logins=p.logins),
+                number=pr.number,
+                head_sha=pr.head_sha,
+                discriminator=disc,
+            )
+        elif p.kind == "nudge" and p.body:
+            action = make_action(
+                ActionKind.PR_NUDGE,
+                p.repo,
+                NudgePayload(body=p.body),
+                number=pr.number,
+                head_sha=pr.head_sha,
+                discriminator=disc,
+            )
+        elif p.kind == "close":
+            action = make_action(
+                ActionKind.PR_CLOSE,
+                p.repo,
+                PrStatePayload(body=p.body),
+                number=pr.number,
+                head_sha=pr.head_sha,
+                discriminator=disc,
+            )
+        else:
+            return []
     action.provenance.requested_by = user.login
     action.rationale = f"requested by {user.login} in chat"
     record = await service.pipeline.submit(action, force_propose=True)

@@ -49,6 +49,8 @@ async def test_comment_create_update_delete(client, router):
     writer = GitHubWriter(client)
     ref = await writer.create_comment("acme/widget", 3, public("hi"))
     assert ref.id == 11 and _json(create) == {"body": "hi"}
+    issue_ref = await writer.create_issue_comment("acme/widget", 3, public("issue hi"))
+    assert issue_ref.id == 11 and _json(create, 1) == {"body": "issue hi"}
     await writer.update_comment("acme/widget", 42, 11, public("edited"))
     assert _json(update) == {"body": "edited"}
     await writer.delete_comment("acme/widget", 42, 11)
