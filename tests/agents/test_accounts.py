@@ -392,6 +392,54 @@ async def test_opencode_runs_only_on_a_model_it_was_given(
     assert await runtime.signed_in(home) is True
 
 
+async def test_opencode_v2_sqlite_credentials_count_as_signed_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OpenCode 2.x keeps stored credentials and accounts in ``opencode.db`` rather
+    than ``auth.json``; an empty database still counts as not signed in, and a link
+    or corrupt database yields ``None``."""
+    import sqlite3
+
+    from auto_maintainer.agents.adapters.opencode import OPENCODE_KEYS, OpenCodeRuntime
+
+    for key in OPENCODE_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    home = tmp_path / "home"
+    share = home / ".local/share/opencode"
+    share.mkdir(parents=True)
+    db = share / "opencode.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE credential (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("CREATE TABLE account (id TEXT PRIMARY KEY, email TEXT NOT NULL)")
+    conn.commit()
+    conn.close()
+
+    runtime = OpenCodeRuntime()
+    assert await runtime.signed_in(home) is False, "empty tables are not signed in"
+
+    conn = sqlite3.connect(db)
+    conn.execute("INSERT INTO credential VALUES ('c1', '{\"type\":\"key\"}')")
+    conn.commit()
+    conn.close()
+    assert await runtime.signed_in(home) is True
+
+    conn = sqlite3.connect(db)
+    conn.execute("DELETE FROM credential")
+    conn.execute("INSERT INTO account VALUES ('a1', 'a@example.com')")
+    conn.commit()
+    conn.close()
+    assert await runtime.signed_in(home) is True
+
+    db.write_bytes(b"not a sqlite database")
+    assert await runtime.signed_in(home) is None
+
+    elsewhere = tmp_path / "other.db"
+    elsewhere.write_bytes(b"")
+    db.unlink()
+    db.symlink_to(elsewhere)
+    assert await runtime.signed_in(home) is None
+
+
 async def test_a_cli_that_stays_up_after_signing_in_is_stopped_and_done(
     tmp_path: Path,
 ) -> None:
