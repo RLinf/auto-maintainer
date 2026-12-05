@@ -96,6 +96,11 @@ class GitHubWriter:
         )
         return CommentRef(id=int(data["id"]), url=data.get("html_url") or "")
 
+    async def create_issue_comment(
+        self, repo: str, number: int, body: PublicText
+    ) -> CommentRef:
+        return await self.create_comment(repo, number, body)
+
     async def update_comment(
         self, repo: str, number: int, comment_id: int, body: PublicText
     ) -> None:

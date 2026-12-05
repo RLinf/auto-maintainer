@@ -192,6 +192,13 @@ class ForgeWriter(Protocol):
         self, repo: str, number: int, body: PublicText
     ) -> CommentRef: ...
 
+    async def create_issue_comment(
+        self, repo: str, number: int, body: PublicText
+    ) -> CommentRef:
+        """Post a comment on an issue (distinct from ``create_comment`` on forges
+        where issues and merge requests have separate endpoints and numbering)."""
+        ...
+
     async def update_comment(
         self, repo: str, number: int, comment_id: int, body: PublicText
     ) -> None: ...

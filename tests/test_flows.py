@@ -1038,6 +1038,163 @@ async def test_the_chat_agent_proposes_closing_a_pr_with_a_comment(
     assert harness.forge.writes_of("close") == [{"repo": "acme/widget", "number": 42}]
 
 
+async def test_the_chat_agent_proposes_commenting_on_an_issue(
+    harness: Harness, tmp_path: Path
+) -> None:
+    """A chat comment proposal targeting an issue becomes an issue.comment draft
+    that posts once approved, even when the repository keeps issue.comment at shadow."""
+    import httpx
+
+    from auto_maintainer.domain.actions import ActionKind
+    from auto_maintainer.domain.ports import UserToken
+    from auto_maintainer.domain.snapshot import IssueSnapshot
+    from auto_maintainer.web.app import create_app
+
+    await harness.service.a.user_tokens.set("maria", UserToken(token="m"))  # type: ignore[union-attr]
+    harness.forge.issues[("acme/widget", 2021)] = IssueSnapshot(
+        repo="acme/widget",
+        number=2021,
+        title="Bug report",
+        body="Steps to reproduce",
+        author="alice",
+        url="https://github.com/acme/widget/issues/2021",
+    )
+    harness.runner.on(
+        "chat",
+        lambda t: {
+            "reply": "I drafted a confirmation comment for issue #2021.",
+            "proposals": [
+                {
+                    "kind": "comment",
+                    "repo": "acme/widget",
+                    "number": 2021,
+                    "body": "Confirmed this bug on main; thanks @alice for the report.",
+                }
+            ],
+        },
+    )
+    app = create_app(harness.service, data_dir=tmp_path, allow_dev_login=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as maria:
+        await maria.get("/auth/dev?login=maria")
+        maria.headers["x-am-csrf"] = maria.cookies.get("am_csrf") or ""
+        thread = (await maria.post("/api/chat/threads", json={"text": "hi"})).json()
+        sent = (
+            await maria.post(
+                f"/api/chat/threads/{thread['id']}/messages",
+                json={"text": "confirm the bug on issue #2021"},
+            )
+        ).json()
+        await app.state.live_turns.wait(sent["run"], timeout=5)
+        answer = (await maria.get(f"/api/chat/threads/{thread['id']}/messages")).json()[
+            -1
+        ]
+        await harness.settle()
+        [proposal_id] = answer["proposals"]
+        prop = await harness.store.get_proposal(proposal_id)
+        assert prop is not None
+        rec = await harness.store.get_action(prop.action_id)
+        assert rec is not None and rec.action.kind == ActionKind.ISSUE_COMMENT
+        assert rec.action.draft_for == "maria"
+        assert harness.forge.writes_of("create_comment") == []
+
+        out = await maria.post(
+            f"/api/proposals/{proposal_id}/approve", json={"post_as_me": True}
+        )
+        assert out.status_code == 200, out.text
+        await harness.settle()
+    [comment] = harness.forge.writes_of("create_comment")
+    assert comment["number"] == 2021 and comment["target"] == "issue"
+    assert "Confirmed this bug on main" in comment["body"]
+    assert len(harness.forge.issues[("acme/widget", 2021)].comments) == 1
+
+
+async def test_chat_comment_target_disambiguates_pr_and_issue_with_same_number(
+    harness: Harness, tmp_path: Path
+) -> None:
+    """When a PR and an issue share a number (as on GitLab), target='issue'
+    creates an issue.comment and target='pr' creates a PR comment."""
+    import httpx
+
+    from auto_maintainer.domain.actions import ActionKind
+    from auto_maintainer.domain.snapshot import IssueSnapshot
+    from auto_maintainer.web.app import create_app
+
+    await _auto(harness, comment_upsert="auto", issue_comment="auto")
+    harness.forge.put_pr(_pr(number=42))
+    harness.forge.issues[("acme/widget", 42)] = IssueSnapshot(
+        repo="acme/widget",
+        number=42,
+        title="Same-numbered issue",
+        body="Issue body",
+        author="alice",
+        url="https://gitlab.example/acme/widget/-/issues/42",
+    )
+    harness.runner.on(
+        "chat",
+        lambda t: {
+            "reply": "Drafted comments.",
+            "proposals": [
+                {
+                    "kind": "comment",
+                    "repo": "acme/widget",
+                    "number": 42,
+                    "target": "issue",
+                    "body": "Confirmed on issue 42.",
+                },
+                {
+                    "kind": "comment",
+                    "repo": "acme/widget",
+                    "number": 42,
+                    "target": "pr",
+                    "body": "Looks good on PR 42.",
+                },
+                {
+                    "kind": "comment",
+                    "repo": "acme/widget",
+                    "number": 999,
+                    "body": "Nonexistent target.",
+                },
+            ],
+        },
+    )
+    app = create_app(harness.service, data_dir=tmp_path, allow_dev_login=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as maria:
+        await maria.get("/auth/dev?login=maria")
+        maria.headers["x-am-csrf"] = maria.cookies.get("am_csrf") or ""
+        thread = (await maria.post("/api/chat/threads", json={"text": "hi"})).json()
+        sent = (
+            await maria.post(
+                f"/api/chat/threads/{thread['id']}/messages",
+                json={"text": "comment on both"},
+            )
+        ).json()
+        await app.state.live_turns.wait(sent["run"], timeout=5)
+        answer = (await maria.get(f"/api/chat/threads/{thread['id']}/messages")).json()[
+            -1
+        ]
+        await harness.settle()
+        issue_prop_id, pr_prop_id = answer["proposals"]
+        issue_prop = await harness.store.get_proposal(issue_prop_id)
+        pr_prop = await harness.store.get_proposal(pr_prop_id)
+        assert issue_prop is not None and pr_prop is not None
+        issue_rec = await harness.store.get_action(issue_prop.action_id)
+        pr_rec = await harness.store.get_action(pr_prop.action_id)
+        assert (
+            issue_rec is not None and issue_rec.action.kind == ActionKind.ISSUE_COMMENT
+        )
+        assert pr_rec is not None and pr_rec.action.kind == ActionKind.COMMENT_UPSERT
+
+        out = await maria.post(f"/api/proposals/{issue_prop_id}/approve", json={})
+        assert out.status_code == 200, out.text
+        await harness.settle()
+    assert len(harness.forge.issues[("acme/widget", 42)].comments) == 1
+    assert harness.forge.prs[("acme/widget", 42)].comments == []
+
+
 async def test_a_review_ranking_findings_p0_to_p3_posts(harness: Harness) -> None:
     """Review guides often rank findings P0 to P3; the review agent never sees the
     PR's priority, so those labels are not its tier and the review posts."""

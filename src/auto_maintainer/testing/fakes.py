@@ -324,6 +324,23 @@ class FakeForge:
                 updated_at=utc_now(),
             )
             self._update_pr(repo, number, comments=[*pr.comments, comment])
+        return CommentRef(
+            id=cid, url=f"https://example.test/{repo}/pull/{number}#issuecomment-{cid}"
+        )
+
+    async def create_issue_comment(
+        self, repo: str, number: int, body: PublicText
+    ) -> CommentRef:
+        text = self._text(body)
+        cid = next(self._ids)
+        self._record(
+            "create_comment",
+            repo=repo,
+            number=number,
+            body=text,
+            id=cid,
+            target="issue",
+        )
         iss = self.issues.get((repo, number))
         if iss:
             now = utc_now()
@@ -343,7 +360,8 @@ class FakeForge:
                 }
             )
         return CommentRef(
-            id=cid, url=f"https://example.test/{repo}/pull/{number}#issuecomment-{cid}"
+            id=cid,
+            url=f"https://example.test/{repo}/issues/{number}#issuecomment-{cid}",
         )
 
     async def update_comment(

@@ -442,6 +442,18 @@ async def test_approving_rebasing_and_merging() -> None:
     }
 
 
+async def test_gitlab_writer_posts_issue_comments_to_issues_notes() -> None:
+    fake = FakeGitLab()
+    notes_path = f"/projects/{PID}/issues/7/notes"
+    fake.on("POST", notes_path, {"id": 91})
+    writer = GitLabWriter(fake.client(), "https://gitlab.corp.com")
+    ref = await writer.create_issue_comment(REPO, 7, public("Confirmed bug."))
+    assert ("POST", notes_path, {"body": "Confirmed bug."}) in fake.sent
+    assert ref.id == 91 and ref.url.endswith("/grp/sub/proj/-/issues/7#note_91")
+    with pytest.raises(ValueError, match="checked for"):
+        await writer.create_issue_comment(REPO, 7, public("x", repo="acme/widget"))
+
+
 async def test_ci_retries_a_pipeline_and_reads_a_job_log() -> None:
     fake = FakeGitLab()
     fake.on("POST", f"/projects/{PID}/pipelines/900/retry", {"id": 900})

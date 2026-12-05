@@ -773,7 +773,7 @@ async def _issue_comment(
         approver=approver,
         also_mention=also,
     )
-    ref = await x.writer.create_comment(action.repo, action.number, body)
+    ref = await x.writer.create_issue_comment(action.repo, action.number, body)
     await _save_issue_after_comment(
         x, action.repo, action.number, ref.id, body.text, issue
     )
