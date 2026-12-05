@@ -1089,6 +1089,358 @@ async def test_schedulers_pr_fix_clears_unseen_after_author_commits(
     assert not (await _phase(h, 42)).approval_needed
 
 
+async def test_schedulers_merge_base_pr_fix_clears_unseen_and_resumes_auto_approval(
+    harness: Harness,
+) -> None:
+    """When ``arm.unseen`` became True after author commits and the schedule's
+    ``merge_base`` resolution produces a ``pr.fix`` (``Merge main into #42``)
+    that the scheduler manually approves and pushes as themselves, the
+    ``only_base_merged`` branch in ``_new_head`` clears ``arm.unseen`` so held
+    CI at the resolved head auto-approves as the scheduler."""
+    from auto_maintainer.domain.ports import ConflictSides
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h = harness
+    pr = _ready(42, "a" * 40, _ci(42, None))
+    h.forge.put_pr(pr)
+    await _schedule(h, 42)
+    await h.settle()
+
+    # Author pushes b*40, which conflicts with main: arm becomes unseen, the
+    # schedule sets updated_from=b*40, runs merge_base, and proposes pr.fix.
+    h.service.a.workspace.merge_conflicts = {"README.md": CONFLICTED}  # type: ignore[attr-defined]
+    h.service.a.workspace.merge_sides = {  # type: ignore[attr-defined]
+        "README.md": ConflictSides(
+            base="intro\n", ours="intro\nours line\n", theirs="intro\ntheirs line\n"
+        )
+    }
+    h.runner.on("fix", _resolving("intro\nours line\ntheirs line\n"))
+    pr_b = pr.model_copy(
+        update={
+            "head_sha": "b" * 40,
+            "mergeable": Mergeable.CONFLICTING,
+            "commits": [*pr.commits, Commit(sha="b" * 40, message="author commit")],
+        }
+    )
+    h.forge.put_pr(pr_b)
+    await h.emit(
+        Event(kind=EventKind.PR_SYNCHRONIZED, repo=REPO, number=42, sha="b" * 40)
+    )
+    await h.settle()
+    arm = await h.store.get_arm(REPO, 42)
+    assert arm is not None and arm.sha == "b" * 40 and arm.unseen
+    state = await _phase(h, 42)
+    assert state.updated_from == "b" * 40 and state.phase == "resolving"
+    [fix] = await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+    assert fix.status == ActionStatus.PROPOSED
+    assert fix.action.payload["title"] == "Merge main into #42"
+    assert fix.action.payload["target"] == "branch"
+
+    # Maria manually approves and pushes the conflict-resolution pr.fix as herself.
+    proposal = await h.store.proposal_for_action(fix.action.id)
+    assert proposal is not None
+    await h.service.pipeline.approve(proposal.id, "maria", post_as="maria")
+    await h.settle()
+    [fix_after] = await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+    assert fix_after.status == ActionStatus.EXECUTED
+    assert fix_after.external_ref["sha"] == "c" * 40
+    publisher = await h.service.a.publisher_for_user("maria", None)  # type: ignore[misc]
+    [pushed] = publisher.published
+    assert pushed["message"].startswith("Merge main into #42")
+
+    # The resolved head lands with held CI: only_base_merged matches, _scheduler_pushed
+    # clears arm.unseen, and held CI auto-approves as maria.
+    held = _job(421, "unit", None, 4301, workflow="CI").model_copy(
+        update={
+            "status": CheckStatus.QUEUED,
+            "conclusion": CheckConclusion.ACTION_REQUIRED,
+        }
+    )
+    h.forge.put_pr(
+        pr_b.model_copy(
+            update={
+                "head_sha": "c" * 40,
+                "mergeable": Mergeable.MERGEABLE,
+                "commits": [
+                    *pr_b.commits,
+                    Commit(
+                        sha="c" * 40,
+                        message=pushed["message"],
+                        author_login="maria",
+                    ),
+                ],
+                "checks": [held],
+            }
+        )
+    )
+    await h.emit(
+        Event(kind=EventKind.PR_SYNCHRONIZED, repo=REPO, number=42, sha="c" * 40)
+    )
+    await h.settle()
+    arm = await h.store.get_arm(REPO, 42)
+    assert arm is not None and arm.sha == "c" * 40 and not arm.unseen
+    assert h.forge.writes_of("approve_workflow_run") == [
+        {"repo": REPO, "run_id": 4301, "by": "maria"}
+    ]
+    assert not (await _phase(h, 42)).approval_needed
+
+
+async def test_only_base_merged_waits_for_pushing_pr_fix_before_clearing_unseen(
+    harness: Harness,
+) -> None:
+    """If ``PR_SYNCHRONIZED`` arrives for a ``merge_base`` ``pr.fix`` while the
+    action is still ``INTENT``, the ``only_base_merged`` branch waits for the push
+    to be recorded so ``arm.unseen`` clears once ``ACTION_EXECUTED`` arrives."""
+    from auto_maintainer.domain.actions import FixPrPayload, make_action
+    from auto_maintainer.domain.merge_schedule import state_key
+    from auto_maintainer.domain.records import ActionRecord
+
+    h = harness
+    pr = _ready(42, "a" * 40, _ci(42, None))
+    h.forge.put_pr(pr)
+    await _schedule(h, 42)
+    await h.settle()
+
+    # Author pushes b*40: arm becomes unseen.
+    pr_b = pr.model_copy(
+        update={
+            "head_sha": "b" * 40,
+            "commits": [*pr.commits, Commit(sha="b" * 40, message="author commit")],
+        }
+    )
+    h.forge.put_pr(pr_b)
+    await h.emit(
+        Event(kind=EventKind.PR_SYNCHRONIZED, repo=REPO, number=42, sha="b" * 40)
+    )
+    await h.settle()
+    arm = await h.store.get_arm(REPO, 42)
+    assert arm is not None and arm.sha == "b" * 40 and arm.unseen
+
+    # Simulate updated_from=b*40 and an in-flight (INTENT) merge_base pr.fix by maria.
+    state = await _phase(h, 42)
+    state.updated_from = "b" * 40
+    await h.store.set_state(state_key(REPO, 42), state.model_dump(mode="json"))
+    fix = make_action(
+        ActionKind.PR_FIX,
+        REPO,
+        FixPrPayload(
+            title="Merge main into #42",
+            body="",
+            patch="",
+            base_sha="b" * 40,
+            target="branch",
+            merge_ref="main",
+        ),
+        number=42,
+        head_sha="b" * 40,
+        discriminator="resolve-in-flight",
+    )
+    await h.store.add_action(
+        ActionRecord(
+            action=fix,
+            status=ActionStatus.INTENT,
+            post_as="maria",
+        )
+    )
+    held = _job(421, "unit", None, 4301, workflow="CI").model_copy(
+        update={
+            "status": CheckStatus.QUEUED,
+            "conclusion": CheckConclusion.ACTION_REQUIRED,
+        }
+    )
+    h.forge.put_pr(
+        pr_b.model_copy(
+            update={
+                "head_sha": "c" * 40,
+                "commits": [
+                    *pr_b.commits,
+                    Commit(
+                        sha="c" * 40,
+                        message="Merge main into #42",
+                        author_login="maria",
+                    ),
+                ],
+                "checks": [held],
+            }
+        )
+    )
+    await h.emit(
+        Event(kind=EventKind.PR_SYNCHRONIZED, repo=REPO, number=42, sha="c" * 40)
+    )
+    await h.settle()
+    arm = await h.store.get_arm(REPO, 42)
+    assert arm is not None and arm.sha == "b" * 40 and arm.unseen
+    assert not h.forge.writes_of("approve_workflow_run")
+
+    # Executor finishes recording the push: arm advances, unseen clears, CI approves.
+    await h.store.save_action(
+        ActionRecord(
+            action=fix,
+            status=ActionStatus.EXECUTED,
+            post_as="maria",
+            external_ref={"sha": "c" * 40},
+        )
+    )
+    await h.emit(
+        Event(
+            kind=EventKind.ACTION_EXECUTED,
+            repo=REPO,
+            number=42,
+            sha="b" * 40,
+            payload={"action_id": fix.id, "kind": ActionKind.PR_FIX},
+        )
+    )
+    await h.settle()
+    arm = await h.store.get_arm(REPO, 42)
+    assert arm is not None and arm.sha == "c" * 40 and not arm.unseen
+    assert h.forge.writes_of("approve_workflow_run") == [
+        {"repo": REPO, "run_id": 4301, "by": "maria"}
+    ]
+
+
+async def test_only_base_merged_keeps_unseen_for_update_branch_and_auto_arm(
+    harness: Harness,
+) -> None:
+    """Automatic ``pr.update_branch`` base merges keep ``arm.unseen`` intact on an
+    unseen hand-made arm, and an automatic arm (``arm.auto``) never clears
+    ``arm.unseen`` even after a ``merge_base`` ``pr.fix`` pushed as ``armed_by``."""
+    from auto_maintainer.domain.actions import FixPrPayload, make_action
+    from auto_maintainer.domain.merge_schedule import state_key
+    from auto_maintainer.domain.records import ActionRecord
+
+    h = harness
+    held = _job(421, "unit", None, 4301, workflow="CI").model_copy(
+        update={
+            "status": CheckStatus.QUEUED,
+            "conclusion": CheckConclusion.ACTION_REQUIRED,
+        }
+    )
+
+    # 1. Hand-made arm, unseen after author commit, then automatic pr.update_branch.
+    pr = _ready(42, "a" * 40, _ci(42, None))
+    h.forge.put_pr(pr)
+    await _schedule(h, 42)
+    await h.settle()
+
+    pr_b = pr.model_copy(
+        update={
+            "head_sha": "b" * 40,
+            "behind_base": True,
+            "commits": [*pr.commits, Commit(sha="b" * 40, message="author commit")],
+        }
+    )
+    h.forge.put_pr(pr_b)
+    await h.emit(
+        Event(kind=EventKind.PR_SYNCHRONIZED, repo=REPO, number=42, sha="b" * 40)
+    )
+    await h.settle()
+    arm = await h.store.get_arm(REPO, 42)
+    assert arm is not None and arm.sha == "b" * 40 and arm.unseen
+    assert h.forge.writes_of("update_branch")
+
+    h.forge.put_pr(
+        pr_b.model_copy(
+            update={
+                "head_sha": "c" * 40,
+                "behind_base": False,
+                "commits": [
+                    *pr_b.commits,
+                    Commit(
+                        sha="c" * 40,
+                        message="Merge branch 'main' into change-42",
+                        author_login="maria",
+                    ),
+                ],
+                "checks": [held],
+            }
+        )
+    )
+    await h.emit(
+        Event(kind=EventKind.PR_SYNCHRONIZED, repo=REPO, number=42, sha="c" * 40)
+    )
+    await h.settle()
+    arm = await h.store.get_arm(REPO, 42)
+    assert arm is not None and arm.sha == "c" * 40 and arm.unseen
+    assert not h.forge.writes_of("approve_workflow_run")
+    assert (await _phase(h, 42)).approval_needed
+
+    # 2. Automatic arm (arm.auto=True): even a merge_base pr.fix pushed as maria
+    # leaves arm.unseen=True and keeps held CI manual.
+    pr2 = _ready(43, "d" * 40, _ci(43, None))
+    h.forge.put_pr(pr2)
+    await _schedule(h, 43, auto=True)
+    await h.settle()
+    pr2_e = pr2.model_copy(
+        update={
+            "head_sha": "e" * 40,
+            "commits": [*pr2.commits, Commit(sha="e" * 40, message="author commit")],
+        }
+    )
+    h.forge.put_pr(pr2_e)
+    await h.emit(
+        Event(kind=EventKind.PR_SYNCHRONIZED, repo=REPO, number=43, sha="e" * 40)
+    )
+    await h.settle()
+    arm2 = await h.store.get_arm(REPO, 43)
+    assert arm2 is not None and arm2.sha == "e" * 40 and arm2.unseen and arm2.auto
+
+    state2 = await _phase(h, 43)
+    state2.updated_from = "e" * 40
+    await h.store.set_state(state_key(REPO, 43), state2.model_dump(mode="json"))
+    fix2 = make_action(
+        ActionKind.PR_FIX,
+        REPO,
+        FixPrPayload(
+            title="Merge main into #43",
+            body="",
+            patch="",
+            base_sha="e" * 40,
+            target="branch",
+            merge_ref="main",
+        ),
+        number=43,
+        head_sha="e" * 40,
+        discriminator="resolve-auto-arm",
+    )
+    await h.store.add_action(
+        ActionRecord(
+            action=fix2,
+            status=ActionStatus.EXECUTED,
+            post_as="maria",
+            external_ref={"sha": "f" * 40},
+        )
+    )
+    held2 = _job(431, "unit", None, 4302, workflow="CI").model_copy(
+        update={
+            "status": CheckStatus.QUEUED,
+            "conclusion": CheckConclusion.ACTION_REQUIRED,
+        }
+    )
+    h.forge.put_pr(
+        pr2_e.model_copy(
+            update={
+                "head_sha": "f" * 40,
+                "commits": [
+                    *pr2_e.commits,
+                    Commit(
+                        sha="f" * 40,
+                        message="Merge main into #43",
+                        author_login="maria",
+                    ),
+                ],
+                "checks": [held2],
+            }
+        )
+    )
+    await h.emit(
+        Event(kind=EventKind.PR_SYNCHRONIZED, repo=REPO, number=43, sha="f" * 40)
+    )
+    await h.settle()
+    arm2 = await h.store.get_arm(REPO, 43)
+    assert arm2 is not None and arm2.sha == "f" * 40 and arm2.unseen and arm2.auto
+    assert not h.forge.writes_of("approve_workflow_run")
+
+
 @pytest.mark.parametrize("auto,approver", [(False, "walt"), (True, "maria")])
 async def test_other_approver_and_auto_arm_keep_manual_ci_approval_required(
     harness: Harness, auto: bool, approver: str

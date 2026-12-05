@@ -2683,16 +2683,31 @@ class MergePlaybook(Playbook):
         ``requires_last_push_approval``), and the merge gate reads that, with CI at
         the new head. Only a follow-up review at the new head that finds a critical
         or major problem unschedules it. A base merge the schedule asked for keeps
-        the arm's seen state; a push its scheduler approved onto the branch as
-        themselves (``_scheduler_pushed``) or held CI they already ran at the new
-        head as themselves (``_scheduler_approved_ci``) marks a hand-made arm seen;
-        other commits mark it unseen (``MergeArm.unseen``)."""
+        the arm's seen state, unless it is an unseen hand-made arm whose new head
+        was pushed by its scheduler's own ``pr.fix`` (``_scheduler_pushed``), which
+        marks it seen; on other commits, a push its scheduler approved onto the
+        branch as themselves (``_scheduler_pushed``) or held CI they already ran at
+        the new head as themselves (``_scheduler_approved_ci``) marks a hand-made
+        arm seen, and any other commit marks it unseen (``MergeArm.unseen``)."""
         if (
             state.updated_from
             and same_commit(state.updated_from, arm.sha)
             and only_base_merged(pr, arm.sha, {arm.armed_by, *ctx.identities()})
         ):
-            arm = arm.model_copy(update={"sha": pr.head_sha})
+            unseen = arm.unseen
+            if unseen and not arm.auto:
+                pushed = await self._scheduler_pushed(ctx, pr, arm)
+                if pushed == "pushing" and event.kind != EventKind.JOB_TIMEOUT:
+                    return PlaybookResult(
+                        wait=Wait(
+                            kinds=WAIT_KINDS,
+                            seconds=LANDING_SECONDS,
+                            reason="waiting for the scheduler's push to be recorded",
+                        )
+                    )
+                if pushed == "pushed":
+                    unseen = False
+            arm = arm.model_copy(update={"sha": pr.head_sha, "unseen": unseen})
             await ctx.store.save_arm(arm)
             state.updated_from = None
             state.cancel_to_rerun = []
