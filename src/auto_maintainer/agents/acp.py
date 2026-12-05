@@ -21,7 +21,7 @@ calls; the ``session/prompt`` response carries ``stopReason`` and, for some agen
 ``usage``. The agent's ``session/request_permission`` requests become questions: the
 automatic rules in ``approver`` settle the clearly safe ones and a reviewer the rest.
 The client declares no file-system or terminal capabilities, so the agent uses its
-own tools. Checked against Antigravity 1.5.1 (``agy acp``); OpenCode 2.0.32 passed
+own tools. Checked against Antigravity 1.5.1 (``agy acp``); OpenCode 2.4.5 passed
 the handshake.
 """
 
