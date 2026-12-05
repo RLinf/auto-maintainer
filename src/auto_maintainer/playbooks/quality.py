@@ -52,6 +52,7 @@ from ..domain.review import (
     review_chain,
     review_quality,
 )
+from ..domain.run_ci import latest_checks
 from ..domain.scoring import priority_key
 from ..domain.snapshot import PrSnapshot, PrState
 from ..profiles.layers import content_hash
@@ -326,7 +327,8 @@ def checklist_block(items: list[ChecklistItem]) -> str:
 
 def quick_facts(pr: PrSnapshot, hygiene: dict | None) -> str:
     """What the service knows about ``pr`` that bears on its basics: its size, whether
-    it touches tests and docs, its CI, and the repository's hygiene checks on it."""
+    it touches tests and docs, its latest CI checks, and the repository's hygiene
+    checks on it."""
     adds = sum(f.additions for f in pr.files)
     dels = sum(f.deletions for f in pr.files)
     paths = [f.path.lower() for f in pr.files]
@@ -336,11 +338,12 @@ def quick_facts(pr: PrSnapshot, hygiene: dict | None) -> str:
         f"Size: {len(pr.files)} files, +{adds}/-{dels}, {len(pr.commits)} commits.",
         f"Files that look like tests: {len(tests)}. Files that look like docs: {len(docs)}.",
     ]
-    failing = [c.name for c in pr.checks if (c.conclusion or "").lower() == "failure"]
-    pending = [c.name for c in pr.checks if not c.conclusion]
-    held = [c.name for c in pr.checks if c.awaiting_approval]
+    checks = latest_checks(pr.checks)
+    failing = [c.name for c in checks if c.failed]
+    pending = [c.name for c in checks if not c.conclusion]
+    held = [c.name for c in checks if c.awaiting_approval]
     lines.append(
-        f"CI: {len(pr.checks)} checks"
+        f"CI: {len(checks)} checks"
         + (f"; failing: {', '.join(failing[:10])}" if failing else "")
         + (f"; still running: {len(pending)}" if pending else "")
         + (
@@ -349,7 +352,7 @@ def quick_facts(pr: PrSnapshot, hygiene: dict | None) -> str:
             else ""
         )
         + "."
-        if pr.checks
+        if checks
         else "CI: no checks ran on this head."
     )
     results = (hygiene or {}).get("results") or []

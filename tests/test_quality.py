@@ -357,6 +357,134 @@ def test_quick_facts_name_the_basics_the_service_checked() -> None:
     assert verdict.checks == {"tests": False, "docs": None}
 
 
+def test_quick_facts_uses_latest_ci_checks() -> None:
+    pr = make_pr(
+        number=8,
+        sha="d" * 40,
+        checks=[
+            # Older failed workflow run superseded by a newer passing run.
+            CheckRun(
+                id=1,
+                name="select-targets",
+                workflow="Sim CI",
+                run_id=100,
+                run_attempt=1,
+                status=CheckStatus.COMPLETED,
+                conclusion=CheckConclusion.FAILURE,
+            ),
+            CheckRun(
+                id=2,
+                name="sim-ci",
+                workflow="Sim CI",
+                run_id=100,
+                run_attempt=1,
+                status=CheckStatus.COMPLETED,
+                conclusion=CheckConclusion.FAILURE,
+            ),
+            CheckRun(
+                id=3,
+                name="select-targets",
+                workflow="Sim CI",
+                run_id=200,
+                run_attempt=1,
+                status=CheckStatus.COMPLETED,
+                conclusion=CheckConclusion.SUCCESS,
+            ),
+            CheckRun(
+                id=4,
+                name="sim-ci",
+                workflow="Sim CI",
+                run_id=200,
+                run_attempt=1,
+                status=CheckStatus.COMPLETED,
+                conclusion=CheckConclusion.SUCCESS,
+            ),
+            # Earlier failed attempt of the same run superseded by attempt 2.
+            CheckRun(
+                id=5,
+                name="unit",
+                workflow="Tests",
+                run_id=300,
+                run_attempt=1,
+                status=CheckStatus.COMPLETED,
+                conclusion=CheckConclusion.FAILURE,
+            ),
+            CheckRun(
+                id=6,
+                name="unit",
+                workflow="Tests",
+                run_id=300,
+                run_attempt=2,
+                status=CheckStatus.COMPLETED,
+                conclusion=CheckConclusion.SUCCESS,
+            ),
+            # Non-workflow check superseded by a newer passing one of the same name.
+            CheckRun(
+                id=7,
+                name="lint",
+                status=CheckStatus.COMPLETED,
+                conclusion=CheckConclusion.FAILURE,
+            ),
+            CheckRun(
+                id=8,
+                name="lint",
+                status=CheckStatus.COMPLETED,
+                conclusion=CheckConclusion.SUCCESS,
+            ),
+            # Earlier held run superseded by a newer passing run.
+            CheckRun(
+                id=9,
+                name="e2e",
+                workflow="E2E",
+                run_id=400,
+                run_attempt=1,
+                status=CheckStatus.COMPLETED,
+                conclusion=CheckConclusion.ACTION_REQUIRED,
+            ),
+            CheckRun(
+                id=10,
+                name="e2e",
+                workflow="E2E",
+                run_id=401,
+                run_attempt=1,
+                status=CheckStatus.COMPLETED,
+                conclusion=CheckConclusion.SUCCESS,
+            ),
+        ],
+    )
+    facts = quick_facts(pr, None)
+    assert "- CI: 5 checks." in facts
+    assert "failing:" not in facts
+    assert "waiting for a maintainer's approval" not in facts
+
+    regressed = make_pr(
+        number=9,
+        sha="d" * 40,
+        checks=[
+            CheckRun(
+                id=11,
+                name="sim-ci",
+                workflow="Sim CI",
+                run_id=100,
+                run_attempt=1,
+                status=CheckStatus.COMPLETED,
+                conclusion=CheckConclusion.SUCCESS,
+            ),
+            CheckRun(
+                id=12,
+                name="sim-ci",
+                workflow="Sim CI",
+                run_id=200,
+                run_attempt=1,
+                status=CheckStatus.COMPLETED,
+                conclusion=CheckConclusion.TIMED_OUT,
+            ),
+        ],
+    )
+    regressed_facts = quick_facts(regressed, None)
+    assert "- CI: 1 checks; failing: sim-ci." in regressed_facts
+
+
 def test_a_quick_score_reads_a_condensed_diff() -> None:
     def block(path: str, size: int) -> str:
         return f"diff --git a/{path} b/{path}\n+" + "x" * size + "\n"
