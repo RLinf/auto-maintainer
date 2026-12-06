@@ -94,8 +94,12 @@ async def test_rejected_labels_stay_out_and_the_reason_reaches_the_next_review(
 
     await h.emit(_request())
     second = _tasks(h, "review")[-1]
-    assert REASON in second.prompt and "turned these proposals down" in second.prompt
+    assert (
+        REASON not in second.prompt
+        and "turned these proposals down" not in second.prompt
+    )
     form = _tasks(h, "form")[-1]
+    assert REASON in form.prompt and "turned these proposals down" in form.prompt
     offered = form.prompt.split("source='repository.labels'")[1].split("</untrusted")[0]
     assert "feature" in offered and "enhancement" not in offered
     again, _ = await _labels_proposal(h)
@@ -335,3 +339,44 @@ async def test_rejected_ci_gate_role_is_tracked_and_not_proposed_again(
         == ActionKind.LABEL_CI_GATE
     ]
     assert again == []
+
+
+async def test_fresh_full_review_is_not_biased_by_rejected_review_drafts(
+    h: Harness,
+) -> None:
+    """Rejecting an earlier ``review.post`` draft never injects its excerpt or reason
+    into a fresh full review's audit turn or its form turn, keeping blind architecture
+    audits unanchored while label rejections still reach the form turn."""
+    await h.emit(_request())
+    review_prop = [
+        p
+        for p in await h.store.list_proposals(ProposalState.PENDING, REPO)
+        if (await h.store.get_action(p.action_id)).action.kind == ActionKind.REVIEW_POST
+    ][0]
+    label_prop, _ = await _labels_proposal(h)
+    assert label_prop is not None
+    await h.service.pipeline.reject(
+        review_prop.id, "maria", "Previous draft missed the root architectural issue."
+    )
+    await h.service.pipeline.reject(label_prop.id, "maria", REASON)
+    await h.settle()
+
+    await h.emit(
+        Event(
+            kind=EventKind.DASHBOARD_COMMAND,
+            repo=REPO,
+            number=42,
+            payload={
+                "command": "review",
+                "by": "maria",
+                "source": "dashboard",
+                "full": True,
+            },
+        )
+    )
+    audit = _tasks(h, "review")[-1]
+    form = _tasks(h, "form")[-1]
+    assert "turned these proposals down" not in audit.prompt
+    assert "Previous draft missed" not in audit.prompt
+    assert "Previous draft missed" not in form.prompt
+    assert REASON in form.prompt

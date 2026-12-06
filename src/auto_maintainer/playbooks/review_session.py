@@ -19,7 +19,8 @@ tests it, as it sees fit, on a test machine the repository uses, whether or not
 someone asked for the review. Before the agent starts, the playbook asks for a session
 with a ``lab.review`` action (on by default, ``domain.actions.ON_BY_DEFAULT``; a
 repository sets it lower like any level) and waits until the actuator has opened it:
-the base and head code copied over, no GPU until a check takes one. The agent then
+the base and head code copied over, exposing idle GPUs on demand for targeted GPU
+unit tests without deferring when all GPUs are busy. The agent then
 reaches the machine with ``lab``, every command checked against the machine's rules:
 it runs the skill's checks and its own small experiments to confirm or rule out what
 it suspects. Without a machine, or when a rule holds the PR back, the review runs
@@ -74,12 +75,12 @@ and when."""
 MACHINE = """Test machine {lab} is yours while you work: run on it whatever your skill has you run.
 - `lab -- 'COMMAND'` (one quoted string) runs COMMAND in a fresh shell in a real git worktree of the PR's head on the machine, after the machine's own setup; `lab --side base -- 'COMMAND'` runs it in the code before the PR. Chain what needs one shell with `&&`.
 - Keep environments, downloaded checkpoints and datasets, and caches in `$AM_LAB_KEEP`, this PR's folder on the machine: later sessions of the PR get it too, while the copies of the code are fresh each session and removed with it. Look there first; an earlier session may have left what you need.
-- Idle GPUs visible now via `CUDA_VISIBLE_DEVICES`: {gpus}. `lab --gpus N` refreshes idle GPUs (waiting up to `--wait MINUTES` until N are idle); `lab --info` shows status, `lab --timeout MINUTES -- 'COMMAND'` sets a per-command limit (active downloads and runs extend the session automatically), and `lab --reset` cancels stuck commands, stops leftover session processes, and reconnects without losing your files or `$AM_LAB_KEEP`.
+- Idle GPUs visible now via `CUDA_VISIBLE_DEVICES`: {gpus}. Use idle GPUs on demand for targeted GPU unit tests or focused experiments rather than limiting checks to CPU-only probes; `lab --gpus N` refreshes idle GPUs (waiting up to `--wait MINUTES` until N are idle), `lab --gpus 0` clears them when not needed, `lab --info` shows status, `lab --timeout MINUTES -- 'COMMAND'` sets a per-command limit (active downloads and runs extend the session automatically), and `lab --reset` cancels stuck commands, stops leftover session processes, and reconnects without losing your files or `$AM_LAB_KEEP`.
 - Run each `lab` command in the foreground until it exits, even when it takes many minutes; if your tool moves it to the background, wait on it there. The end of your turn ends the session and stops everything it started, servers in the background too.
 - The working directory here is a checkout of the PR's head to read; the PR's code runs on the machine, through `lab`. To read GitHub (this PR, its reviews and CI, other PRs and issues), use gh; it reads only.
 - The machine is shared: it refuses commands that would reach beyond the session (sudo, shutting it down, killing processes it did not start, stopping every Ray job, writing system folders).{setup}{about}"""
 
-EXPERIMENTS = """Use the machine to test what you read, not only to run the skill's checks: when you suspect a bug, a regression, or a claim that may not hold, write a small script or test that shows it, run it on the head (and with `--side base` to compare), and give what it showed as the finding's evidence. Report only what you ran and saw."""
+EXPERIMENTS = """Use the machine to test what you read, not only to run the skill's checks: when you suspect a bug, a regression, or a claim that may not hold, write a small script or targeted unit test—using idle GPUs on demand via `CUDA_VISIBLE_DEVICES` or `lab --gpus N` for GPU/distributed code paths instead of relying only on CPU-only probes—run it on the head (and with `--side base` to compare), and give what it showed as the finding's evidence. Report only what you ran and saw."""
 
 REPRODUCTION = """Whether this PR needs a reproduction is yours to decide, as the skill says. When it needs one (end-to-end training, GPU smoke/curve run, or following the documented workflow), start the skill's reproduction agent with `lab --reproduce` in the background, giving it on standard input the brief the skill describes (`lab --reproduce <<'EOF'` ... `EOF`), as soon as you know — do not block or wait for the full reproduction inside this review turn. Finish your full code audit and fast targeted checks with `lab --`, note in the Reproduction section that the reproduction is underway, and deliver your complete review right away; once the reproduction finishes, an agent will automatically revise your review as a whole with its results and any newly uncovered problems. Do not quit a reproduction over temporary or solvable blockers:
 - Busy GPUs: do CPU setup (venv, downloads) first and wait with `lab --gpus N --wait MINUTES` (repeating as needed; waiting keeps the session alive automatically) rather than giving up because GPUs are currently occupied.
@@ -88,7 +89,7 @@ REPRODUCTION = """Whether this PR needs a reproduction is yours to decide, as th
 
 EARLIER = """What earlier agents did on test machines for this PR, newest first: when, at which commit, what they concluded, and the commands they ran with their exit codes. Start from it: what they set up for this PR may still be in `$AM_LAB_KEEP`; what they established at the same commit need not be shown again; what failed for a reason that still holds need not be tried the same way. It is a record of what ran, not a verdict: report only what you saw yourself."""
 
-EARLIER_PLAYBOOKS = ("reproduce", "review", "followup", "fix_ci")
+EARLIER_PLAYBOOKS = ("reproduce", "review", "followup", "fix_ci", "fix")
 EARLIER_RUNS = 2
 """How many earlier runs on a machine a fallback session is told about."""
 EARLIER_COMMANDS = 8
@@ -324,9 +325,10 @@ async def review_machine(
                 summary=f"Review #{pr.number}: test and reproduce it as the reviewing "
                 "agent sees fit",
                 sides=["base", "head"],
-                # No GPU until a check needs one: the reproduction agent beside the
-                # review may need every GPU the machine has.
-                wants_gpu=False,
+                # Expose idle GPUs on demand for targeted GPU unit tests without
+                # deferring the review session when all GPUs are busy.
+                wants_gpu=True,
+                needs_gpu=False,
                 timeout_seconds=time_limit(machine, profile.labs.get(lab)),
                 hard_timeout_seconds=route.timeout_seconds if route else None,
                 requested_by=by,

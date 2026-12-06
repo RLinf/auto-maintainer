@@ -70,7 +70,7 @@ from ..exec import (
     RunFiles,
     Step,
 )
-from . import loads_object, partial, short
+from . import loads_object, partial, short, waiting_on_background
 
 READ_ONLY_TOOLS = ("Read", "Grep", "Glob", "Bash")
 READ_ONLY_ALLOWED = (
@@ -493,20 +493,61 @@ def claude_quota(name: str, text: str, now: datetime) -> AgentQuota:
     )
 
 
+MAX_CONTINUATIONS = 3
+"""Silent wakeup timeouts before a Claude Code run stops waiting."""
+
+MAX_BACKGROUND_WAITS = 20
+"""Background wait yields a Claude Code run may take before ending."""
+
+WAKEUP_SETTLE_SECONDS = 15.0
+"""Seconds after all tracked background tasks notify completion before prompting
+Claude Code to continue if it did not start its next turn automatically."""
+
+WAKEUP_TIMEOUT_SECONDS = 600.0
+"""Seconds a Claude Code session waits for background subagents without output
+before asking Claude Code to check on them and finish."""
+
+WAKEUP_CONTINUE = (
+    "Check the status and results of any background subagent or task you started "
+    "(or continue without them if they cannot finish), and finish with the complete "
+    "result your task asks for."
+)
+
+_TASK_ID_RE = re.compile(r"<task-id>\s*([^<\s]+)\s*</task-id>", re.IGNORECASE)
+
+
 class ClaudeConversation(Conversation):
     """Claude Code's stream-json control protocol for one task.
 
     A reviewer's message (``tell``) waits for the turn in progress to end and then
     goes as the next user message of the same session; the run ends with the last
-    turn's result.
+    turn's result. When Claude Code ends a turn while waiting for background
+    subagents or tasks, standard input stays open for their completion and the
+    follow-up turn that writes the final result.
     """
 
     takes_messages = True
 
-    def __init__(self, runtime: ClaudeCodeRuntime, task: AgentTask) -> None:
+    def __init__(
+        self,
+        runtime: ClaudeCodeRuntime,
+        task: AgentTask,
+        *,
+        wakeup_settle: float = WAKEUP_SETTLE_SECONDS,
+        wakeup_timeout: float = WAKEUP_TIMEOUT_SECONDS,
+    ) -> None:
         self.runtime = runtime
         self.task = task
         self.told: list[str] = []
+        self.wakeup_settle = wakeup_settle
+        self.wakeup_timeout = wakeup_timeout
+        self.active_tasks: set[str] = set()
+        self.background_explicit = False
+        self.subagent_used = False
+        self.awaiting_wakeup = False
+        self.task_notified = False
+        self.continuations = 0
+        self.background_waits = 0
 
     def opening(self) -> list[str]:
         return [
@@ -529,16 +570,136 @@ class ClaudeConversation(Conversation):
             "control_cancel_request",
         ):
             return Step()
+        if data is not None:
+            self._track_background(data)
         ended = data is not None and data.get("type") == "result"
-        if ended and self.told and data.get("subtype") == "success":
+        if not ended:
+            return Step(events=self.runtime.parse_line(line))
+        assert data is not None
+        events = self.runtime.parse_line(line)
+        ok = data.get("subtype") == "success" and not data.get("is_error")
+        if ok and self.told:
             text = "\n\n".join(self.told)
             self.told = []
-            return Step(events=self.runtime.parse_line(line), send=[self._user(text)])
-        return Step(events=self.runtime.parse_line(line), done=ended)
+            self.awaiting_wakeup = False
+            self.task_notified = False
+            return Step(events=events, send=[self._user(text)])
+        result_text = data.get("result") if isinstance(data.get("result"), str) else ""
+        has_structured = isinstance(data.get("structured_output"), dict)
+        explicit_bg = bool(self.active_tasks) or self.background_explicit
+        waiting = (
+            explicit_bg and waiting_on_background(result_text, allow_empty=True)
+        ) or (
+            self.subagent_used and waiting_on_background(result_text, allow_empty=False)
+        )
+        if (
+            ok
+            and not has_structured
+            and waiting
+            and self.background_waits < MAX_BACKGROUND_WAITS
+        ):
+            self.background_waits += 1
+            self.awaiting_wakeup = True
+            self.task_notified = False
+            return Step(
+                events=[
+                    *events,
+                    AgentEvent(
+                        type=AgentEventType.MESSAGE,
+                        text="[waiting for background subagent to finish]",
+                    ),
+                ],
+                done=False,
+            )
+        self.awaiting_wakeup = False
+        self.task_notified = False
+        self.background_explicit = False
+        self.subagent_used = False
+        self.active_tasks.clear()
+        return Step(events=events, done=True)
 
     def tell(self, text: str) -> list[str]:
+        if self.awaiting_wakeup:
+            self.awaiting_wakeup = False
+            self.task_notified = False
+            return [self._user(text)]
         self.told.append(text)
         return []
+
+    def idle_timeout(self) -> float | None:
+        if not self.awaiting_wakeup:
+            return None
+        if self.task_notified and not self.active_tasks:
+            return self.wakeup_settle
+        return self.wakeup_timeout
+
+    def on_idle(self) -> Step:
+        if not self.awaiting_wakeup:
+            return Step()
+        self.awaiting_wakeup = False
+        notified = self.task_notified and not self.active_tasks
+        self.task_notified = False
+        if notified or self.continuations < MAX_CONTINUATIONS:
+            if not notified:
+                self.continuations += 1
+            note = (
+                "[background subagent finished; asking Claude Code to continue]"
+                if notified
+                else "[no background wakeup arrived; asking Claude Code to continue]"
+            )
+            return Step(
+                events=[AgentEvent(type=AgentEventType.MESSAGE, text=note)],
+                send=[self._user(WAKEUP_CONTINUE)],
+            )
+        return Step(done=True)
+
+    def _track_background(self, data: dict[str, Any]) -> None:
+        kind = data.get("type")
+        if kind == "system":
+            subtype = data.get("subtype")
+            if subtype == "task_started":
+                self.background_explicit = True
+                if data.get("task_id"):
+                    self.active_tasks.add(str(data["task_id"]))
+            elif subtype == "task_notification":
+                if data.get("task_id"):
+                    self.active_tasks.discard(str(data["task_id"]))
+                if self.awaiting_wakeup:
+                    self.task_notified = True
+            return
+        if kind == "assistant":
+            if self.awaiting_wakeup:
+                self.awaiting_wakeup = False
+                self.task_notified = False
+            for block in (data.get("message") or {}).get("content") or []:
+                if not isinstance(block, dict) or block.get("type") != "tool_use":
+                    continue
+                name = str(block.get("name") or "")
+                if name in ("Agent", "Task"):
+                    self.subagent_used = True
+                inp = block.get("input")
+                if isinstance(inp, dict) and (
+                    inp.get("run_in_background") or inp.get("background")
+                ):
+                    self.background_explicit = True
+            return
+        if kind == "user":
+            content = (data.get("message") or {}).get("content")
+            chunks: list[str] = []
+            if isinstance(content, str):
+                chunks.append(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict):
+                        val = block.get("text") or block.get("content")
+                        if isinstance(val, str):
+                            chunks.append(val)
+            text = "\n".join(chunks)
+            if "<task-notification>" in text:
+                for match in _TASK_ID_RE.finditer(text):
+                    self.active_tasks.discard(match.group(1))
+                if self.awaiting_wakeup:
+                    self.task_notified = True
 
     def _user(self, text: str) -> str:
         return json.dumps(

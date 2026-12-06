@@ -1517,3 +1517,244 @@ async def test_acp_awaiting_wakeup_times_out_and_prompts_when_no_wakeup_arrives(
     assert conv.idle_timeout() == 0.15
     step = conv.on_idle()
     assert step.done is True and not conv.awaiting_wakeup
+
+
+async def test_claude_waits_for_background_subagents_before_finishing(
+    tmp_path: Path,
+) -> None:
+    """When Claude Code launches background subagents and ends a turn saying it is
+    waiting for their results (seen on ``job_3ab05dfc4197429c``), ``ClaudeConversation``
+    keeps standard input open instead of treating that interim message as the final
+    report."""
+    import sys
+
+    from auto_maintainer.agents.adapters import waiting_on_background
+    from auto_maintainer.agents.adapters.claude_code import ClaudeConversation
+    from auto_maintainer.agents.exec import RunFiles
+
+    interim = (
+        "The reproduction agent and the shared-layer audit are both still running. "
+        "I'll wait for their results before writing the review."
+    )
+    assert waiting_on_background(interim)
+
+    script = tmp_path / "fake_claude.py"
+    script.write_text(
+        f"""
+import json, sys, time
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        emit({{"type": "control_response", "response": {{"subtype": "success", "request_id": msg["request_id"], "response": {{}}}}}})
+    elif msg.get("type") == "user":
+        emit({{"type": "system", "subtype": "init", "session_id": "s-bg"}})
+        emit({{"type": "assistant", "message": {{"content": [
+            {{"type": "tool_use", "id": "t1", "name": "Agent", "input": {{"description": "repro", "run_in_background": True}}}},
+            {{"type": "tool_use", "id": "t2", "name": "Agent", "input": {{"description": "audit", "run_in_background": True}}}}
+        ]}}}})
+        emit({{"type": "system", "subtype": "task_started", "task_id": "bg1"}})
+        emit({{"type": "system", "subtype": "task_started", "task_id": "bg2"}})
+        emit({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": {interim!r}}}]}}}})
+        emit({{"type": "result", "subtype": "success", "is_error": False, "result": {interim!r}, "session_id": "s-bg"}})
+        time.sleep(0.1)
+        emit({{"type": "system", "subtype": "task_notification", "task_id": "bg1"}})
+        emit({{"type": "system", "subtype": "task_notification", "task_id": "bg2"}})
+        emit({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "# Complete Review\\n\\nAll subagent findings included."}}]}}}})
+        emit({{"type": "result", "subtype": "success", "is_error": False, "result": "# Complete Review\\n\\nAll subagent findings included.", "session_id": "s-bg"}})
+        break
+""",
+        encoding="utf-8",
+    )
+
+    class _FakeClaude(ClaudeCodeRuntime):
+        def build_invocation(self, task: AgentTask, files: RunFiles, binary: str):
+            from auto_maintainer.agents.exec import Invocation
+
+            return Invocation(argv=[binary, str(script)])
+
+        def conversation(self, task: AgentTask, files: RunFiles):
+            return ClaudeConversation(self, task, wakeup_settle=0.2, wakeup_timeout=0.5)
+
+    rt = _FakeClaude(binary=sys.executable, runs_dir=tmp_path / "runs")
+    events, result = await _run(rt, _task(tmp_path))
+    assert result.ok, result.error
+    assert "# Complete Review" in result.text
+    assert "All subagent findings included." in result.text
+    assert any("waiting for background subagent" in e.text for e in events)
+
+
+async def test_claude_prompts_continuation_after_task_notification_if_idle(
+    tmp_path: Path, talking_cli
+) -> None:
+    """If Claude Code emits ``task_notification`` for all tracked tasks but does not
+    start a follow-up turn automatically, ``on_idle`` prompts it to collect results
+    and finish."""
+    from auto_maintainer.agents.adapters.claude_code import ClaudeConversation
+    from auto_maintainer.agents.exec import RunFiles
+
+    interim = (
+        "The reproduction agent is still running. "
+        "I'll wait for its results before writing the review."
+    )
+    cli = talking_cli(
+        [
+            {
+                "wait": '"type": "user"',
+                "emit": [
+                    {"type": "system", "subtype": "init", "session_id": "s-bg2"},
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "t1",
+                                    "name": "Agent",
+                                    "input": {"run_in_background": True},
+                                }
+                            ]
+                        },
+                    },
+                    {"type": "system", "subtype": "task_started", "task_id": "bg1"},
+                    {
+                        "type": "result",
+                        "subtype": "success",
+                        "is_error": False,
+                        "result": interim,
+                        "session_id": "s-bg2",
+                    },
+                    {
+                        "type": "system",
+                        "subtype": "task_notification",
+                        "task_id": "bg1",
+                    },
+                ],
+            },
+            {
+                "wait": "Check the status and results",
+                "emit": [
+                    {
+                        "type": "result",
+                        "subtype": "success",
+                        "is_error": False,
+                        "result": "# Final Review\n\nCollected background result.",
+                        "session_id": "s-bg2",
+                    }
+                ],
+            },
+        ]
+    )
+
+    class _ShortClaude(ClaudeCodeRuntime):
+        def conversation(self, task: AgentTask, files: RunFiles):
+            return ClaudeConversation(self, task, wakeup_settle=0.1, wakeup_timeout=0.5)
+
+    rt = _ShortClaude(binary=str(cli.path), runs_dir=tmp_path / "runs")
+    events, result = await _run(rt, _task(tmp_path, timeout_seconds=5))
+    assert result.ok, result.error
+    assert "# Final Review" in result.text
+    assert any("background subagent finished" in e.text for e in events)
+
+
+async def test_acp_handles_schedule_and_multiple_polling_turns_for_subagents(
+    tmp_path: Path,
+) -> None:
+    """When an ACP agent (such as Antigravity on ``job_0f6e4bf16c7f41d6``) launches
+    subagents and spends multiple ``schedule``/polling turns waiting for them,
+    ``AcpConversation`` stays alive across every polling turn until the final report."""
+    import sys
+
+    from auto_maintainer.agents.acp import (
+        AcpConversation,
+        AcpRuntime,
+        _is_background_tool,
+    )
+    from auto_maintainer.agents.exec import RunFiles
+
+    assert _is_background_tool({"name": "schedule", "kind": "other"})
+    assert _is_background_tool({"title": "Run schedule", "kind": "other"})
+
+    script = tmp_path / "fake_acp_poll.py"
+    script.write_text(
+        """
+import json, sys, time
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-poll"}})
+    elif method == "session/prompt":
+        # Turn 1: launch 1 subagent and schedule a timer, then yield.
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call", "toolCallId": "tc1",
+            "name": "invoke_subagent", "kind": "other",
+        }}})
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed",
+        }}})
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Waiting for the subagent to finish."},
+        }}})
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+
+        # Polling wake 1: subagent still running, sets a schedule timer.
+        time.sleep(0.08)
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call", "toolCallId": "tc2",
+            "name": "schedule", "kind": "other",
+        }}})
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "tc2", "status": "completed",
+        }}})
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Subagent is still running; I'll wait for the timer check."},
+        }}})
+
+        # Polling wake 2 (after settle): still running, no new invoke_subagent.
+        time.sleep(0.22)
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Still running; waiting on the subagent's results before writing the review."},
+        }}})
+
+        # Final wake: subagent completes and writes the review.
+        time.sleep(0.22)
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "# Complete Architecture Review\\n\\nAll subagents completed."},
+        }}})
+""",
+        encoding="utf-8",
+    )
+
+    class _FakePollAcp(AcpRuntime):
+        name = "fake_poll_acp"
+
+        def acp_argv(self, task: AgentTask, files: RunFiles, binary: str) -> list[str]:
+            return [binary, str(script)]
+
+        def conversation(self, task: AgentTask, files: RunFiles):
+            return AcpConversation(
+                self, task, files, wakeup_settle=0.15, wakeup_timeout=1.0
+            )
+
+    rt = _FakePollAcp(binary=sys.executable, runs_dir=tmp_path / "runs")
+    _, result = await _run(rt, _task(tmp_path, timeout_seconds=5))
+    assert result.ok, result.error
+    assert "# Complete Architecture Review" in result.text
+    assert "All subagents completed." in result.text

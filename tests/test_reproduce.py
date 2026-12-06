@@ -683,8 +683,8 @@ async def test_a_review_tests_its_pr_in_its_own_session(demo) -> None:
         await _review(h, maria, 42)  # alice is not on the team: on by default
     [opened] = _review_sessions(runner)
     assert set(opened["code"]) == {"base", "head"}
-    assert not opened["payload"].wants_gpu and not opened["payload"].needs_gpu, (
-        "no GPU until a check needs one: its reproduction may need them all"
+    assert opened["payload"].wants_gpu and not opened["payload"].needs_gpu, (
+        "exposes idle GPUs on demand without deferring when all GPUs are busy"
     )
     records = await h.store.list_actions(repo=REPO, number=42, kinds=["lab.review"])
     assert {(r.status, r.approver) for r in records} == {("executed", None)}, (

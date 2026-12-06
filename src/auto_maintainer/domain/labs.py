@@ -79,6 +79,10 @@ FIX_CI_SESSION = "fix-ci:"
 """How a ``lab.reproduce`` that only holds a machine for fixing CI starts its
 discriminator: it is no reproduction of the PR."""
 
+FIX_SESSION = "fix:"
+"""How a ``lab.reproduce`` that holds a machine for verifying a PR fix starts its
+discriminator: it is no reproduction of the PR."""
+
 
 PERSONAL = "/"
 """What joins a person's login and their machine's name: ``<login>/<name>``."""
