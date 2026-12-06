@@ -57,7 +57,6 @@ from .base import (
     keeps_session,
 )
 from .feedback import (
-    Rejection,
     declined_labels,
     declined_roles,
     rejections_block,
@@ -258,7 +257,6 @@ class ReviewPlaybook(Playbook):
                             info.default_branch,
                             workdir,
                             machine,
-                            turned_down,
                         ),
                         workdir=workdir,
                         skill_dirs=ctx.skill_dirs(),
@@ -273,6 +271,17 @@ class ReviewPlaybook(Playbook):
             await close(ctx, machine)
             await ctx.keep_work_session(answer, workdir)
             lessons = await ctx.knowledge.review_lessons(pr.repo, profile)
+            review_kinds = {
+                str(ActionKind.REVIEW_POST),
+                str(ActionKind.REVIEW_UPDATE),
+            }
+            fresh_full = request is not None and request.full
+            form_rejections = [
+                r
+                for r in turned_down
+                if r.kind not in review_kinds
+                or (not fresh_full and bool(r.reason.strip()))
+            ]
             form = await fill_form(
                 ctx,
                 answer,
@@ -289,6 +298,7 @@ class ReviewPlaybook(Playbook):
                         f"The maintainers' lessons for writing reviews of this repository:\n{lessons}"
                         if lessons
                         else "",
+                        rejections_block(form_rejections),
                     ],
                 ),
                 workdir,
@@ -486,11 +496,11 @@ async def review_prompt(
     base_ref: str,
     workdir: Path,
     machine: ReviewMachine,
-    turned_down: list[Rejection],
 ) -> str:
     """What the review agent reads: the skill to use on the PR, as a person asks for a
     review, then only what the skill cannot know: who it works for, the test machine,
-    and what the maintainers taught or turned down."""
+    and operational lessons. Prior rejected proposals stay out of this audit turn so
+    fresh full reviews remain unanchored."""
     if machine.token:
         testing = machine.testing(ctx, reproduce=True)
     else:
@@ -499,9 +509,14 @@ async def review_prompt(
         )
     full_scope = (
         f"This is a full review of the entire PR diff (`origin/{base_ref}...HEAD`), "
-        "not only the latest commit. Even when earlier review comments exist on the PR, "
-        "audit every changed area thoroughly for bugs, regressions, and design issues; "
-        "check existing PR comments only so you do not repeat issues already posted."
+        "not only the latest commit. Audit every changed area independently and "
+        "thoroughly for bugs, regressions, contract/invariant violations, and "
+        "design issues before reading earlier PR comments. When earlier review "
+        "comments or unresolved threads raise issues that are still unresolved at "
+        "HEAD, keep them in your review and structured findings (briefly noting "
+        "they remain unresolved from earlier feedback) rather than dropping them "
+        "for deduplication, so subsequent fixes do not miss them; omit only issues "
+        "that are already fixed or resolved."
     )
     return "\n\n".join(
         part
@@ -522,7 +537,6 @@ async def review_prompt(
                     pr.repo, [machine.lab] if machine.lab else []
                 )
             ),
-            rejections_block(turned_down),
             forge_note(pr),
         ]
         if part

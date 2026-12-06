@@ -52,7 +52,7 @@ from ..domain.agents import (
     QuestionKind,
     QuestionOption,
 )
-from .adapters import loads_object, partial, short
+from .adapters import loads_object, partial, short, waiting_on_background
 from .approver import auto_answer
 from .exec import (
     Ask,
@@ -85,36 +85,21 @@ WAKEUP_SETTLE_SECONDS = 30.0
 """Seconds of silence after a background subagent wakes an ACP session before
 treating the follow-up message as complete."""
 
-WAKEUP_TIMEOUT_SECONDS = 300.0
+WAKEUP_TIMEOUT_SECONDS = 600.0
 """Seconds an ACP session waits in ``awaiting_wakeup`` without any wakeup message
 before asking the agent to continue instead of hanging until the task deadline."""
+
+MAX_BACKGROUND_WAITS = 20
+"""Background wait/polling yields an ACP session may take before ending."""
 
 _BACKGROUND_TOOL_CUES = (
     "invoke_subagent",
     "run_workflow",
     "swarm",
+    "schedule",
 )
 _BACKGROUND_TITLE_RE = re.compile(
     r"^(?:run\s+)?(" + "|".join(_BACKGROUND_TOOL_CUES) + r")(?=$|[\s:(])",
-    re.IGNORECASE,
-)
-_WAIT_RE = re.compile(
-    r"\b("
-    r"waiting\s+(for|on)\b|"
-    r"awaiting\b|"
-    r"standing\s+by\b|"
-    r"will\s+(wait|finalize|complete|report|summarize|update)\b.*\b(once|when|after)\b|"
-    r"(once|when)\s+(it|they|the\s+\w+(?:\s+\w+){0,4})\s+"
-    r"(completes?|finish(?:es)?|returns?|replies?|reports?\s+back)\b|"
-    r"before\s+finaliz(ing|e)\b|"
-    r"wait\s+for\s+(its|their|the)\s+"
-    r"(reply|response|result|completion|output|reproduction|subagent|run)\b"
-    r")",
-    re.IGNORECASE,
-)
-_BG_CUE_RE = re.compile(
-    r"\b(subagent|sub-agent|background|reproduc\w*|workflow|swarm|"
-    r"conversation://|reply|report\s+back|finaliz\w*)\b",
     re.IGNORECASE,
 )
 
@@ -428,7 +413,11 @@ class AcpConversation(Conversation):
         """Whether ``session/load`` is under way: the agent replays the session's
         history, which is not this run's work and is not reported again."""
         self.background_launched = 0
-        """Background subagents or workflows launched during the session."""
+        """Background subagents, workflows, or timers launched during the current turn."""
+        self.background_active = False
+        """Whether background work was launched and has not yet concluded."""
+        self.background_waits = 0
+        """How many times this session has yielded while waiting for background work."""
         self.active_tools: set[str] = set()
         """In-flight tool call IDs."""
         self.awaiting_wakeup = False
@@ -515,6 +504,7 @@ class AcpConversation(Conversation):
             self.awaiting_wakeup = False
             self.wakeup_spoke = False
             self.background_launched = 0
+            self.background_active = False
             return self._told_turn().send
         if self.cancelling or "session/prompt" not in self.pending.values():
             # Before the first turn the message goes with the task; between turns
@@ -552,16 +542,24 @@ class AcpConversation(Conversation):
                             text="[no background wakeup arrived; asking the agent to continue]",
                         )
                     ],
-                    send=[self._prompt(WAKEUP_CONTINUE)],
+                    send=[self._prompt(WAKEUP_CONTINUE, keep_background=True)],
                 )
+            self.background_active = False
             return Step(events=[partial(text=self.last_message)], done=True)
-        if self.background_launched > 0 and _waiting_on_background(self.last_message):
-            self.background_launched -= 1
+        if (
+            (self.background_launched > 0 or self.background_active)
+            and self.background_waits < MAX_BACKGROUND_WAITS
+            and _waiting_on_background(self.last_message)
+        ):
+            if self.background_launched > 0:
+                self.background_launched -= 1
+            self.background_waits += 1
             self.wakeup_spoke = False
             return Step()
         self.awaiting_wakeup = False
         self.wakeup_spoke = False
         self.background_launched = 0
+        self.background_active = False
         return Step(events=[partial(text=self.last_message)], done=True)
 
     def on_eof(self) -> Step:
@@ -571,6 +569,7 @@ class AcpConversation(Conversation):
         self.awaiting_wakeup = False
         self.wakeup_spoke = False
         self.background_launched = 0
+        self.background_active = False
         return (
             Step(events=[partial(text=self.last_message)])
             if self.last_message
@@ -727,14 +726,17 @@ class AcpConversation(Conversation):
             )
             if (
                 stop == "end_turn"
-                and self.background_launched > 0
-                and self.continuations < MAX_CONTINUATIONS
+                and (self.background_launched > 0 or self.background_active)
+                and self.background_waits < MAX_BACKGROUND_WAITS
                 and _waiting_on_background(self.last_message)
             ):
                 # Some ACP agents (Antigravity) return end_turn when yielding to a
-                # background subagent, then stream the wakeup reply asynchronously
-                # via session/update notifications with no new session/prompt response.
-                self.background_launched -= 1
+                # background subagent or timer, then stream the wakeup reply
+                # asynchronously via session/update notifications with no new
+                # session/prompt response.
+                if self.background_launched > 0:
+                    self.background_launched -= 1
+                self.background_waits += 1
                 self.awaiting_wakeup = True
                 self.wakeup_spoke = False
                 self.active_tools.clear()
@@ -748,6 +750,7 @@ class AcpConversation(Conversation):
                     ],
                     done=False,
                 )
+            self.background_active = False
             error = (
                 None if stop in _OK_STOPS else f"the agent stopped: {stop or 'unknown'}"
             )
@@ -791,13 +794,15 @@ class AcpConversation(Conversation):
             return [self._prompt(first)]
         return []
 
-    def _prompt(self, text: str) -> str:
+    def _prompt(self, text: str, *, keep_background: bool = False) -> str:
         """A turn of the session; what the service refused, whether the agent
         spoke, and what it asked are counted per turn."""
         self.refused = []
         self.spoke = False
         self.asking = []
         self.background_launched = 0
+        if not keep_background:
+            self.background_active = False
         return self._request(
             "session/prompt",
             {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]},
@@ -880,6 +885,7 @@ class AcpConversation(Conversation):
             self._flush()
             if _is_background_tool(update):
                 self.background_launched += 1
+                self.background_active = True
             tool_id = update.get("toolCallId")
             if tool_id:
                 self.active_tools.add(str(tool_id))
@@ -986,12 +992,8 @@ def _sentinel_error(text: str) -> str | None:
 
 def _waiting_on_background(text: str) -> bool:
     """Whether ``text`` looks like an agent yielding its turn while a background
-    subagent or workflow finishes."""
-    stripped = text.strip()
-    if not stripped:
-        return True
-    tail = stripped.rsplit("\n\n", 1)[-1][-600:]
-    return bool(_WAIT_RE.search(tail) and _BG_CUE_RE.search(tail))
+    subagent, timer, or workflow finishes."""
+    return waiting_on_background(text)
 
 
 def _asked_questions(update: dict[str, Any]) -> list[dict[str, Any]]:

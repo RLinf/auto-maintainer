@@ -330,6 +330,8 @@ async def test_review_prompt_is_clean_with_and_without_test_machine(
         [form_task] = [t for t in h.runner.tasks if str(t.kind) == "form"]
         assert "No test machine is set up for this repository" in review_task.prompt
         assert "This is a full review of the entire PR diff" in review_task.prompt
+        assert "keep them in your review and structured findings" in review_task.prompt
+        assert "do not repeat issues already posted" not in review_task.prompt
         assert "earlier.work" not in review_task.prompt
         assert "Keep review comments concise." not in review_task.prompt
         assert "Keep review comments concise." in form_task.prompt
@@ -356,6 +358,7 @@ async def test_review_prompt_is_clean_with_and_without_test_machine(
         )
         [lab_review] = [t for t in h.runner.tasks if str(t.kind) == "review"]
         assert "Test machine gpu-01 is yours while you work" in lab_review.prompt
+        assert "targeted GPU unit tests" in lab_review.prompt
         assert "real git worktree" in lab_review.prompt
         assert "You do not reproduce it yourself" not in lab_review.prompt
         assert (

@@ -17,9 +17,43 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from ...domain.agents import AgentEvent, AgentEventType
+
+_WAIT_RE = re.compile(
+    r"\b("
+    r"waiting\s+(?:for|on)\b|"
+    r"awaiting\b|"
+    r"standing\s+by\b|"
+    r"still\s+running\b|"
+    r"(?:i'?ll|will)\s+(?:wait|pause|hold|check\s+back|finalize|complete|report|summarize|update|write)\b"
+    r".*\b(?:once|when|after|until|before|results?|finish(?:es)?|completes?|returns?|replies?|reports?\s+back)\b|"
+    r"(?:once|when)\s+(?:it|they|both|all|the\s+\w+(?:\s+\w+){0,4})\s+"
+    r"(?:completes?|finish(?:es)?|returns?|replies?|reports?\s+back)\b|"
+    r"before\s+(?:finaliz(?:ing|e)|writing|delivering|completing|producing)\b|"
+    r"wait\s+(?:for|on)\s+(?:its|their|the|both)\s+"
+    r"(?:reply|replies|response|responses|result|results|completion|output|outputs|reproduction|subagent|subagents|agent|agents|run|runs)\b"
+    r")",
+    re.IGNORECASE,
+)
+_BG_CUE_RE = re.compile(
+    r"\b(subagent\w*|sub-agent\w*|background|reproduc\w*|workflow\w*|swarm|"
+    r"conversation://|reply|replies|report\s+back|finaliz\w*|audit|"
+    r"agent\w*|timer|scheduled?\s+check)\b",
+    re.IGNORECASE,
+)
+
+
+def waiting_on_background(text: str, *, allow_empty: bool = True) -> bool:
+    """Whether ``text`` looks like an agent yielding its turn while a background
+    subagent, timer, or workflow finishes."""
+    stripped = text.strip()
+    if not stripped:
+        return allow_empty
+    tail = stripped.rsplit("\n\n", 1)[-1][-600:]
+    return bool(_WAIT_RE.search(tail) and _BG_CUE_RE.search(tail))
 
 
 def loads_object(line: str) -> dict[str, Any] | None:
