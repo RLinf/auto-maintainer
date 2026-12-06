@@ -389,8 +389,8 @@ OPENCODE = (
         default="on",
     ),
 )
-"""OpenCode 1.19.6: its inline config (``OPENCODE_CONFIG_CONTENT``: ``share``,
-``snapshot``, ``compaction.auto``, ``compaction.prune``, ``autoupdate``)."""
+"""OpenCode 1.19.6 / 2.4.5: its inline config (``OPENCODE_CONFIG_CONTENT``: ``share``,
+``snapshot``, ``compaction.auto``, ``compaction.prune`` on 1.x, ``autoupdate``)."""
 
 AGENT_OPTIONS: dict[str, tuple[AgentOption, ...]] = {
     "claude-code": CLAUDE_CODE,

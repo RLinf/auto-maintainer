@@ -61,7 +61,7 @@ async def test_an_npm_package_is_installed_and_linked_from_the_data_bin(
     # Every CLI the service runs comes from its publisher's own npm package or release.
     assert installer.sources()["dsh"] == "npm @deepseek-ai/dsh"
     assert installer.sources()["pi"] == "npm @earendil-works/pi-coding-agent"
-    assert installer.sources()["opencode"] == "npm opencode-ai"
+    assert installer.sources()["opencode"] == "npm @opencode/cli"
     assert installer.sources()["gemini"] == "npm @google/gemini-cli"
     lines: list[str] = []
 
@@ -210,6 +210,33 @@ def test_an_installed_cli_runs_in_place_from_its_read_only_folder(
     package = os.path.realpath(installs / "codex")
     assert f"type=bind,src={package},dst={package},readonly" in argv
     assert argv[argv.index("img") + 1] == os.path.realpath(script)
+
+
+def test_scoped_opencode_cli_install_runs_in_place_inside_container(
+    tmp_path: Path,
+) -> None:
+    """``@opencode/cli`` links ``.bin/opencode`` to ``../@opencode/cli/bin/opencode.exe``;
+    the container mounts ``<data>/agents/opencode`` read-only and executes the resolved
+    binary path directly."""
+    installs = tmp_path / "agents"
+    version_dir = installs / "opencode" / "2.4.5" / "node_modules"
+    binary = version_dir / "@opencode" / "cli" / "bin" / "opencode.exe"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("elf")
+    bin_shim = version_dir / ".bin" / "opencode"
+    bin_shim.parent.mkdir(parents=True)
+    bin_shim.symlink_to("../@opencode/cli/bin/opencode.exe")
+    link = tmp_path / "bin" / "opencode"
+    link.parent.mkdir()
+    link.symlink_to(bin_shim)
+    work, run = tmp_path / "work", tmp_path / "run"
+    work.mkdir()
+    run.mkdir()
+    sandbox = ContainerSandbox("img", installs=installs, home=tmp_path / "home")
+    argv = sandbox.prepare("r1", work, run, str(link), [str(link), "acp"], {}).argv
+    package = os.path.realpath(installs / "opencode")
+    assert f"type=bind,src={package},dst={package},readonly" in argv
+    assert argv[argv.index("img") + 1] == os.path.realpath(binary)
 
 
 def test_dsh_runs_its_acp_profile_on_the_agents_provider(tmp_path: Path) -> None:

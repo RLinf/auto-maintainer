@@ -90,7 +90,7 @@ SOURCES: dict[str, Source] = {
     "claude-code": Source(binary="claude", npm="@anthropic-ai/claude-code"),
     "dsh": Source(binary="dsh", npm="@deepseek-ai/dsh"),
     "pi": Source(binary="pi", npm="@earendil-works/pi-coding-agent"),
-    "opencode": Source(binary="opencode", npm="opencode-ai"),
+    "opencode": Source(binary="opencode", npm="@opencode/cli"),
     "gemini": Source(binary="gemini", npm="@google/gemini-cli"),
     "antigravity": Source(
         binary="agy",

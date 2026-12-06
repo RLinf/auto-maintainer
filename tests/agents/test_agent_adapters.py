@@ -244,6 +244,18 @@ def test_acp_runtimes_start_their_servers(tmp_path: Path) -> None:
         oc.task_env(_task(tmp_path, mode="workspace_write"))["OPENCODE_CONFIG_CONTENT"]
     )
     assert write["permission"]["edit"] == "ask"
+    assert oc.session_setup(
+        _task(tmp_path, model="anthropic/claude-opus-4-6", effort="high"), {}
+    ) == [
+        (
+            "session/set_config_option",
+            {"configId": "model", "value": "anthropic/claude-opus-4-6"},
+        ),
+        ("session/set_config_option", {"configId": "effort", "value": "high"}),
+    ]
+    assert oc.session_setup(_task(tmp_path, effort="minimal"), {}) == [
+        ("session/set_config_option", {"configId": "effort", "value": "low"}),
+    ]
 
     gm = GeminiRuntime().build_invocation(
         _task(tmp_path, extra_dirs=[tmp_path / "a", tmp_path / "b"]), files, "gemini"
