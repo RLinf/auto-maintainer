@@ -20,6 +20,7 @@ import asyncio
 import logging
 import os
 import time
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -48,7 +49,7 @@ from .domain.settings import (
     UserToken,
     effective_pypi_mirror,
 )
-from .forges.base import ForgeSite
+from .forges.base import ForgeEndpoints, ForgeSite
 from .forges.registry import kind as forge_kind
 from .forges.router import ForgeRouter
 from .labs.executor import GpuThresholds, LabExecutor
@@ -65,6 +66,25 @@ from .store.sqlite import SqliteStore
 from .workspace.git import GitWorkspace, LocalSandbox
 
 log = logging.getLogger(__name__)
+PUBLIC_GITHUB_API = "https://api.github.com"
+
+
+def _public_github_token(
+    endpoints: dict[str, ForgeEndpoints],
+) -> Callable[[], Awaitable[str | None]] | None:
+    """The service's token for public ``github.com``, when a configured forge uses it."""
+    endpoint = next(
+        (
+            e
+            for e in endpoints.values()
+            if e.site.kind == "github"
+            and e.site.api_url.rstrip("/").lower() == PUBLIC_GITHUB_API
+        ),
+        None,
+    )
+    if endpoint is None:
+        return None
+    return lambda: endpoint.token(None)
 
 
 def _yaml(path: Path) -> Any:
@@ -333,7 +353,7 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
         user_tokens=user_tokens,
         grant_scopes=grant_scopes,
         forget_token=forget_token,
-        installer=AgentInstaller(data),
+        installer=AgentInstaller(data, github_token=_public_github_token(endpoints)),
         people=people,
         writer_for_user=writer_for_user,
         publisher_for_user=publisher_for_user,

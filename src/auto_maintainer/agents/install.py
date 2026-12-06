@@ -37,6 +37,7 @@ import asyncio
 import hashlib
 import io
 import json
+import logging
 import os
 import platform
 import re
@@ -51,6 +52,8 @@ import httpx
 
 from ..domain.agents import InstalledAgent
 from ..subproc import run
+
+log = logging.getLogger(__name__)
 
 NPM_TIMEOUT = 1200.0
 """Claude Code's package carries a native build of about 200 MB."""
@@ -120,6 +123,8 @@ class AgentInstaller:
         data: The service's data folder.
         npm: The npm command.
         transport: For tests: answers GitHub's requests.
+        github_token: Optional async callback supplying a ``github.com`` token for
+            GitHub Releases API lookups.
     """
 
     def __init__(
@@ -128,10 +133,12 @@ class AgentInstaller:
         *,
         npm: str = "npm",
         transport: httpx.AsyncBaseTransport | None = None,
+        github_token: Callable[[], Awaitable[str | None]] | None = None,
     ) -> None:
         self.data = data
         self.npm = npm
         self.transport = transport
+        self._github_token = github_token
         self._locks: dict[str, asyncio.Lock] = {}
 
     def sources(self) -> dict[str, str]:
@@ -311,13 +318,31 @@ class AgentInstaller:
             headers={"User-Agent": "auto-maintainer"},
         )
 
+    async def _token(self) -> str | None:
+        if self._github_token is None:
+            return None
+        try:
+            token = await self._github_token()
+        except Exception as exc:
+            log.warning("could not read GitHub token for release lookup: %s", exc)
+            return None
+        stripped = (token or "").strip()
+        return stripped or None
+
     async def _latest_release(self, source: Source) -> dict[str, Any]:
+        url = f"https://api.github.com/repos/{source.github}/releases/latest"
+        token = await self._token()
+        headers = {"Accept": "application/vnd.github+json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         async with self._client() as client:
-            r = await client.get(
-                f"https://api.github.com/repos/{source.github}/releases/latest",
-                headers={"Accept": "application/vnd.github+json"},
-                timeout=LOOKUP_TIMEOUT,
-            )
+            r = await client.get(url, headers=headers, timeout=LOOKUP_TIMEOUT)
+            if r.status_code == 401 and token:
+                r = await client.get(
+                    url,
+                    headers={"Accept": "application/vnd.github+json"},
+                    timeout=LOOKUP_TIMEOUT,
+                )
         if r.status_code != 200:
             raise InstallError(f"GitHub answered {r.status_code} for {source.github}")
         return dict(r.json())
