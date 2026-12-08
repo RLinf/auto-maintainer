@@ -1801,3 +1801,66 @@ async def test_reproduction_revising_a_pending_draft_after_pr_advances_uses_new_
     assert [(c.path, c.start_line, c.line) for c in payload.comments] == [
         ("src/utils.py", 517, 527)
     ]
+
+
+async def test_review_started_reproduction_follows_the_reviews_chosen_agent(
+    demo,
+) -> None:
+    """When a review was requested on a chosen agent, the reproduction started
+    alongside it via ``lab --reproduce`` runs on that same agent (and revises
+    the review draft on it) instead of falling back to the default agent."""
+    h, app = demo
+    told = _starts_reproduction(h)
+    async with _as(app, "maria") as maria:
+        res = await maria.post(
+            "/api/reviews",
+            json={"prs": [{"repo": REPO, "number": 42}], "agent": "codex"},
+        )
+        assert res.status_code == 200, res.text
+        await h.settle()
+    assert told and told[0]["started"]
+    [repro_job] = [j for j in await h.store.list_jobs() if j.playbook == "reproduce"]
+    assert repro_job.chosen_agent == "codex"
+    repro_pairs = [
+        (t, r)
+        for t, r in zip(h.runner.tasks, h.runner.routes, strict=True)
+        if t.kind == "reproduce"
+    ]
+    assert len(repro_pairs) == 1
+    repro_task, repro_route = repro_pairs[0]
+    assert repro_route.primary == "codex"
+    assert repro_route.fallback == []
+    assert repro_task.agent_chosen is True
+    revision_pairs = [
+        (t, r)
+        for t, r in zip(h.runner.tasks, h.runner.routes, strict=True)
+        if t.kind == "review" and "That reproduction has ended" in t.prompt
+    ]
+    assert len(revision_pairs) == 1
+    rev_task, rev_route = revision_pairs[0]
+    assert rev_route.primary == "codex"
+    assert rev_route.fallback == []
+    assert rev_task.agent_chosen is True
+
+
+async def test_review_started_reproduction_keeps_default_routing_when_review_chose_none(
+    demo,
+) -> None:
+    """A review without an explicit agent selection leaves its reproduction on
+    normal routing with fallbacks intact."""
+    h, app = demo
+    told = _starts_reproduction(h)
+    async with _as(app, "maria") as maria:
+        await _review(h, maria, 42)
+    assert told and told[0]["started"]
+    [repro_job] = [j for j in await h.store.list_jobs() if j.playbook == "reproduce"]
+    assert repro_job.chosen_agent is None
+    repro_pairs = [
+        (t, r)
+        for t, r in zip(h.runner.tasks, h.runner.routes, strict=True)
+        if t.kind == "reproduce"
+    ]
+    assert len(repro_pairs) == 1
+    repro_task, repro_route = repro_pairs[0]
+    assert repro_task.agent_chosen is False
+    assert repro_route.fallback, "default routing keeps fallbacks"
