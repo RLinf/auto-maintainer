@@ -800,3 +800,77 @@ async def test_revising_a_pending_draft_after_the_pr_advances_uses_the_new_head(
     edit = await h.store.get_action(edit_id)
     assert edit is not None and edit.action.head_sha == new_sha
     assert h.service.a.workspace.prepared[-1][2] == new_sha
+
+
+async def test_reproduction_from_review_discussion_follows_chosen_agent(demo) -> None:
+    """A reproduction started from a review discussion follows the review's
+    chosen agent while the discussion stays on it, follows a new agent picked
+    in the discussion, and returns to automatic routing when cleared."""
+    h, app = demo
+    async with _as(app, "maria") as maria:
+        res = await maria.post(
+            "/api/reviews",
+            json={"prs": [{"repo": REPO, "number": 42}], "agent": "opencode"},
+        )
+        assert res.status_code == 200, res.text
+        await h.settle()
+        work = (await maria.get(f"/api/work?repo={REPO}&number=42")).json()
+        [job] = [j for j in work if j["playbook"] == "review"]
+        url = f"/api/jobs/{job['id']}/talk"
+
+        h.runner.on(
+            "review",
+            lambda task: {
+                "reply": "Starting a reproduction.",
+                "review": None,
+                "reproduce": "Check batch size 1 on base and head.",
+            },
+        )
+
+        # 1. Discussion stays on the review's chosen agent (opencode).
+        said1 = (await maria.post(url, json={"text": "Please reproduce this."})).json()
+        assert len(said1["jobs"]) == 1
+        await h.settle()
+        repro_pairs = [
+            (t, r)
+            for t, r in zip(h.runner.tasks, h.runner.routes, strict=True)
+            if t.kind == "reproduce"
+        ]
+        assert len(repro_pairs) == 1
+        t1, r1 = repro_pairs[-1]
+        assert r1.primary == "opencode" and r1.fallback == []
+        assert t1.agent_chosen is True
+
+        # 2. Switching the discussion to codex sends the next reproduction to codex.
+        said2 = (
+            await maria.post(
+                url, json={"text": "Reproduce again with codex.", "agent": "codex"}
+            )
+        ).json()
+        assert len(said2["jobs"]) == 1
+        await h.settle()
+        repro_pairs = [
+            (t, r)
+            for t, r in zip(h.runner.tasks, h.runner.routes, strict=True)
+            if t.kind == "reproduce"
+        ]
+        assert len(repro_pairs) == 2
+        t2, r2 = repro_pairs[-1]
+        assert r2.primary == "codex" and r2.fallback == []
+        assert t2.agent_chosen is True
+
+        # 3. Clearing back to automatic routing drops the pinned agent.
+        said3 = (
+            await maria.post(url, json={"text": "Reproduce on default.", "agent": ""})
+        ).json()
+        assert len(said3["jobs"]) == 1
+        await h.settle()
+        repro_pairs = [
+            (t, r)
+            for t, r in zip(h.runner.tasks, h.runner.routes, strict=True)
+            if t.kind == "reproduce"
+        ]
+        assert len(repro_pairs) == 3
+        t3, r3 = repro_pairs[-1]
+        assert t3.agent_chosen is False
+        assert r3.fallback, "automatic routing keeps fallbacks"

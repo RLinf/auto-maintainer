@@ -1043,8 +1043,21 @@ async def _turn(
     ]
     jobs: list[str] = []
     if answer.reproduce and answer.reproduce.strip():
+        repro_agent = thread.agent or (
+            job.chosen_agent
+            if not explicit_default
+            and job.chosen_agent
+            and result.runtime == job.chosen_agent
+            else None
+        )
         started, note = await _reproduce(
-            service, user, profile, pr, answer.reproduce.strip(), record.action.id
+            service,
+            user,
+            profile,
+            pr,
+            answer.reproduce.strip(),
+            record.action.id,
+            agent=repro_agent,
         )
         jobs += [started] if started else []
         notes.append(note)
@@ -1069,12 +1082,15 @@ async def _reproduce(
     pr: PrSnapshot,
     focus: str,
     review: str,
+    *,
+    agent: str | None = None,
 ) -> tuple[str | None, str]:
     """Start a reproduction of ``pr`` for ``user``, as the Reproduce button does, on
     the test machine suited to ``focus`` (the reproduction chooses it), checking it;
     its record goes into ``review``, the draft the conversation is about, so a copy's
-    run never changes the original. Returns the request event's id (the jobs API
-    resolves it) and a note for the reply."""
+    run never changes the original, and on ``agent`` when the discussion or review
+    selected one. Returns the request event's id (the jobs API resolves it) and a
+    note for the reply."""
     if first_usable(service.machines, profile.labs, pr.repo, user.login) is None:
         return None, (
             "No test machine is in use for this repository, so no reproduction "
@@ -1090,6 +1106,7 @@ async def _reproduce(
             "by": user.login,
             "note": focus[:2_000],
             "review": review,
+            **({"agent": agent} if agent else {}),
         },
         source="review-talk",
     )

@@ -79,6 +79,16 @@ class Job(BaseModel):
         return None
 
     @property
+    def chosen_agent(self) -> str | None:
+        """The runtime explicitly chosen when this job was requested (an event's
+        ``agent``); ``None`` when the job follows automatic routing."""
+        for event in self.events:
+            agent = (event.get("payload") or {}).get("agent")
+            if agent:
+                return str(agent)
+        return None
+
+    @property
     def forked_from(self) -> str | None:
         """For one person's copy of the conversation about a review, a follow-up, or
         a change (``web/review_talk.py:fork_for``): the job whose conversation and

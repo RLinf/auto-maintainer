@@ -1097,9 +1097,10 @@ class Service:
         """Start the review skill's reproduction agent that a review's agent asks for
         from its session (``lab --reproduce``): a fresh agent with ``brief``, on the
         session's machine, for the person who asked for the review (none for a review
-        nobody asked for, so its machine runs only team code, ``lab_refusal``). One per
-        review; the review waits for its record (``review_session``). ``owner`` is the
-        session's holder: its job, repository, PR, and machine."""
+        nobody asked for, so its machine runs only team code, ``lab_refusal``), and
+        on the agent chosen for the review when one was picked. One per review; the
+        review waits for its record (``review_session``). ``owner`` is the session's
+        holder: its job, repository, PR, and machine."""
         job = await self.a.store.get_job(str(owner.get("job") or ""))
         if (
             job is None
@@ -1119,6 +1120,7 @@ class Service:
         if not brief.strip():
             return {"error": "the brief is empty"}
         lab = str(owner.get("lab") or "")
+        agent = job.chosen_agent
         event = Event(
             kind=EventKind.DASHBOARD_COMMAND,
             repo=job.repo,
@@ -1129,6 +1131,7 @@ class Service:
                 "lab": lab,
                 "brief": brief.strip()[:REPRODUCTION_BRIEF_CHARS],
                 "alongside": job.id,
+                **({"agent": agent} if agent else {}),
             },
             source="review",
         )
