@@ -59,9 +59,11 @@ class Engine:
         lease_seconds: int = 3900,
         serves: Callable[[str], bool] | None = None,
         on_job_ended: Callable[[str], Awaitable[object]] | None = None,
+        can_start: Callable[[Playbook, Event], Awaitable[bool]] | None = None,
     ) -> None:
         self.serves = serves or (lambda repo: True)
         self._on_job_ended = on_job_ended
+        self._can_start = can_start
         self.store = store
         self.playbooks = {p.name: p for p in playbooks}
         self._context = context
@@ -163,6 +165,8 @@ class Engine:
         elif playbook.needs_profile:
             return []
         if not playbook.accepts(event, profile):
+            return []
+        if self._can_start is not None and not await self._can_start(playbook, event):
             return []
         job = Job(
             playbook=playbook.name,

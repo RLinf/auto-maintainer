@@ -21,6 +21,7 @@ from .base import Playbook
 from .calibrate import Calibrate
 from .ci_automation import CiAutomation
 from .ci_doctor import CiDoctor
+from .ci_notify import CiNotify
 from .ci_rules import CiRulesPlaybook
 from .classify import ClassifyPlaybook, ClassifyScan
 from .commands import Commands
@@ -71,6 +72,7 @@ def all_playbooks() -> list[Playbook]:
         Hygiene(),
         CiAutomation(),
         CiDoctor(),
+        CiNotify(),
         MergePlaybook(),
         AutoSchedule(),
         CiRulesPlaybook(),

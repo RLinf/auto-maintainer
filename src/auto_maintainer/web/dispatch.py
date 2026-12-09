@@ -115,6 +115,7 @@ class DigestConfigBody(BaseModel):
     cadence: Literal["daily", "weekly"] = "daily"
     alert_on_sla: bool = False
     dm_reminders: bool = True
+    ci_dm_alerts: bool = True
     language: Literal["zh", "en"] = "zh"
     reply_language: Literal["auto", "zh", "en"] = "auto"
 
@@ -773,6 +774,7 @@ def build_router() -> APIRouter:
             "cadence": body.cadence,
             "alert_on_sla": body.alert_on_sla,
             "dm_reminders": body.dm_reminders,
+            "ci_dm_alerts": body.ci_dm_alerts,
             "language": body.language,
             "reply_language": body.reply_language,
             "last_sent_at": prev.get("last_sent_at"),
