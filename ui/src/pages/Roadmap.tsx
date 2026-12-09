@@ -165,7 +165,25 @@ function MainlinesTab({
   const sync = useTriggerMainlineSync(repo);
   const pushFeedback = usePushFeishuFeedback(repo);
   const [editing, setEditing] = useState<Mainline | null>(null);
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const expandKey = `am.roadmap.mainlines.expanded.${repo}`;
+  const [expanded, setExpanded] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem(expandKey);
+      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const setExpandedPersist = (updater: (prev: Record<string, boolean>) => Record<string, boolean>) =>
+    setExpanded((prev) => {
+      const next = updater(prev);
+      try {
+        localStorage.setItem(expandKey, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
   const [viewFilter, setViewFilter] = useState<"all" | "attention">("all");
 
   const saveRoadmap = useAct(
@@ -457,6 +475,20 @@ function MainlinesTab({
           >
             {t("Drifts, blockers & gaps")} ({attentionCount})
           </button>
+          {viewFilter === "all" && mainlines.length > 1 && (
+            <button
+              type="button"
+              className="ghost sm right"
+              onClick={() => {
+                const anyOpen = mainlines.some((m) => expanded[m.id] ?? true);
+                const next: Record<string, boolean> = {};
+                for (const m of mainlines) next[m.id] = !anyOpen;
+                setExpandedPersist(() => next);
+              }}
+            >
+              {mainlines.some((m) => expanded[m.id] ?? true) ? t("Collapse all") : t("Expand all")}
+            </button>
+          )}
         </div>
 
         {fr.total_open > 0 && (
@@ -590,12 +622,12 @@ function MainlinesTab({
                   <button
                     type="button"
                     className="ghost sm ml-expand-btn"
-                    onClick={() => setExpanded((prev) => ({ ...prev, [ml.id]: !isOpen }))}
+                    onClick={() => setExpandedPersist((prev) => ({ ...prev, [ml.id]: !isOpen }))}
                     aria-expanded={isOpen}
                   >
                     <Icon name={isOpen ? "chevronDown" : "chevronRight"} size={14} />
                   </button>
-                  <span className={`ml-prio-tag prio-${ml.priority.toLowerCase()}`}>{ml.priority}</span>
+                  <span className={`ml-prio-tag prio-${ml.priority.toLowerCase()}`}>{t(`Track ${ml.priority}`)}</span>
                   <span className={`cat-dot cat-dot-${ml.color}`} />
                   <div className="stack tax-grow" style={{ gap: 2 }}>
                     <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -667,6 +699,8 @@ function MainlinesTab({
         <Section
           title={`${t("Emergent PR tasks (unplanned)")} (${emergentTasks.length})`}
           hint={t("Active multi-PR work detected automatically from GitHub that is not yet in the version plan.")}
+          collapsible
+          storageKey={`am.roadmap.emergent.${repo}`}
         >
           <div className="list">
             {emergentTasks.map((et) => (
@@ -1494,7 +1528,7 @@ function GapsTab({ repo, data }: { repo: string; data: RepoMainlinesView }) {
                 <StagePill stage={item.stage} />
                 <div className="stack tax-grow" style={{ gap: 2 }}>
                   <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                    <span className={`ml-prio-tag prio-${item.mainline_priority.toLowerCase()}`}>{item.mainline_priority}</span>
+                    <span className={`ml-prio-tag prio-${item.mainline_priority.toLowerCase()}`}>{t(`Track ${item.mainline_priority}`)}</span>
                     <strong>{item.deliverable_title}</strong>
                     <span className="small muted">· {item.mainline_title}</span>
                   </div>
@@ -1571,7 +1605,7 @@ function GapsTab({ repo, data }: { repo: string; data: RepoMainlinesView }) {
                 <StagePill stage="gap" />
                 <div className="stack tax-grow" style={{ gap: 2 }}>
                   <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                    <span className={`ml-prio-tag prio-${item.mainline_priority.toLowerCase()}`}>{item.mainline_priority}</span>
+                    <span className={`ml-prio-tag prio-${item.mainline_priority.toLowerCase()}`}>{t(`Track ${item.mainline_priority}`)}</span>
                     <strong>{item.deliverable_title}</strong>
                     <span className="small muted">· {item.mainline_title}</span>
                     {item.critical_path && <span className="ml-alert-chip bad">{t("Critical path")}</span>}

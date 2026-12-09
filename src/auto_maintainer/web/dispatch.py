@@ -37,6 +37,7 @@ from ..domain.dispatch import (
     build_feishu_sla_alert_card,
     category_reviewers_for,
     compute_dispatch_radar,
+    compute_module_affinities,
     compute_my_desk,
     compute_pr_court,
     compute_team_workload,
@@ -47,6 +48,7 @@ from ..domain.events import Event, EventKind
 from ..domain.mainlines import FocusRatio, reconcile_roadmap
 from ..domain.records import AuditEntry, JobStatus, PrAssignee
 from ..domain.review import ReviewState, classify_review_state
+from ..domain.run_ci import has_failing_ci
 from ..playbooks.classify import resolve_taxonomy
 from ..playbooks.dispatch_plan import (
     load_digest_config,
@@ -83,6 +85,8 @@ class MemberDispatchBody(BaseModel):
     ooo_note: str = Field(default="", max_length=200)
     focus_areas: list[str] = Field(default_factory=list, max_length=20)
     feishu_open_id: str = Field(default="", max_length=120)
+    exclude_from_review: bool = False
+    exclude_reason: str = Field(default="", max_length=120)
 
 
 class DispatchAssignItem(BaseModel):
@@ -107,6 +111,8 @@ class DigestConfigBody(BaseModel):
     chat_id: str = Field(default="", max_length=120)
     cadence: Literal["daily", "weekly"] = "daily"
     alert_on_sla: bool = False
+    language: Literal["zh", "en"] = "zh"
+    reply_language: Literal["auto", "zh", "en"] = "auto"
 
 
 class SendDigestBody(BaseModel):
@@ -164,7 +170,8 @@ async def _gather_dispatch_state(
         )
         if rstate in NEEDS_REVIEW_STATES:
             needs_review_nums.add(pr.number)
-        if any(c.failed for c in pr.checks):
+        ci_fail = has_failing_ci(pr, profile)
+        if ci_fail:
             failing_ci_nums.add(pr.number)
         ev = pr_evals.get(pr.number)
         match = alignments.get(pr.number)
@@ -174,6 +181,7 @@ async def _gather_dispatch_state(
             by_pr.get(pr.number, []),
             tier=ev.tier if ev else None,
             critical_path=bool(match and match.alignment == "critical_path"),
+            ci_failed=ci_fail,
             now=now,
         )
         courts[pr.number] = st
@@ -206,6 +214,11 @@ async def _gather_dispatch_state(
     )
 
     ml_by_id = {m.id: m for m in roadmap.mainlines} if roadmap else {}
+    digest_cfg = await load_digest_config(service.store, repo)
+    lang = str(digest_cfg.get("language") or "zh")
+    affinity = compute_module_affinities(
+        all_prs, pr_assignees=pr_assignees, classifications=cls_map, now=now
+    )
     pr_sugs = {}
     for pr in open_prs:
         match = alignments.get(pr.number)
@@ -214,13 +227,17 @@ async def _gather_dispatch_state(
             if match and match.mainline_id in ml_by_id
             else None
         )
+        cls = cls_map.get(pr.number)
         pr_sugs[pr.number] = recommend_assignees(
             title=pr.title,
             paths=[f.path for f in pr.files],
             workloads=workloads,
-            category_reviewers=category_reviewers_for(taxonomy, cls_map.get(pr.number)),
+            category_reviewers=category_reviewers_for(taxonomy, cls),
             mainline_owner=ml_owner,
             exclude_logins={pr.author} | {a.login for a in by_pr.get(pr.number, [])},
+            affinity=affinity,
+            category_id=cls.effective_category if cls else None,
+            language=lang,
         )
 
     iss_by_num: dict[int, list[IssueAssignee]] = {}
@@ -233,6 +250,7 @@ async def _gather_dispatch_state(
             workloads=workloads,
             exclude_logins={iss.author}
             | {a.login for a in iss_by_num.get(iss.number, [])},
+            language=lang,
         )
         for iss in open_issues
     }
@@ -268,9 +286,8 @@ async def _gather_dispatch_state(
     )
 
     unstaffed_prs: list[dict[str, Any]] = []
+    assigned_prs: list[dict[str, Any]] = []
     for pr in open_prs:
-        if by_pr.get(pr.number) or pr.is_draft:
-            continue
         st = courts[pr.number]
         ev = pr_evals.get(pr.number)
         cls = cls_map.get(pr.number)
@@ -281,26 +298,55 @@ async def _gather_dispatch_state(
             category_id=cls.effective_category if cls else None,
             topic_id=cls.effective_topic if cls else None,
         )
-        unstaffed_prs.append(
-            {
-                "number": pr.number,
-                "title": pr.title,
-                "author": pr.author,
-                "url": pr.url,
-                "tier": ev.tier if ev else None,
-                "court": st.court,
-                "waiting_hours": st.waiting_hours,
-                "overdue": st.overdue,
-                "category_label": taxonomy.label_for(cls.effective_category)
-                if (taxonomy and cls)
-                else None,
-                "mainline": ml_row,
-                "suggestions": [s.model_dump(mode="json") for s in pr_sugs[pr.number]],
-            }
-        )
+        pas = by_pr.get(pr.number, [])
+        row = {
+            "number": pr.number,
+            "title": pr.title,
+            "author": pr.author,
+            "url": pr.url,
+            "is_draft": pr.is_draft,
+            "tier": ev.tier if ev else None,
+            "court": st.court,
+            "waiting_hours": st.waiting_hours,
+            "overdue": st.overdue,
+            "ci_failing": pr.number in failing_ci_nums,
+            "category_label": taxonomy.label_for(cls.effective_category)
+            if (taxonomy and cls)
+            else None,
+            "mainline": ml_row,
+            "suggestions": [s.model_dump(mode="json") for s in pr_sugs[pr.number]],
+        }
+        if pas:
+            assigned_prs.append(
+                {
+                    **row,
+                    "assignees": [
+                        {
+                            "login": a.login,
+                            "role": a.role,
+                            "kind": a.kind,
+                            "by": a.by,
+                            "at": a.at.isoformat(),
+                        }
+                        for a in pas
+                    ],
+                }
+            )
+        elif not pr.is_draft:
+            unstaffed_prs.append(row)
     tier_rank = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     unstaffed_prs.sort(
         key=lambda x: (
+            0
+            if (x["mainline"] and x["mainline"]["alignment"] == "critical_path")
+            else 1,
+            tier_rank.get(x["tier"] or "", 4),
+            -x["waiting_hours"],
+        )
+    )
+    assigned_prs.sort(
+        key=lambda x: (
+            0 if x["overdue"] else 1,
             0
             if (x["mainline"] and x["mainline"]["alignment"] == "critical_path")
             else 1,
@@ -352,6 +398,7 @@ async def _gather_dispatch_state(
         court_counts=court_counts,
         sla_alerts=sla_alerts,
         gaps_count=gaps_count,
+        language=lang,
     )
     return {
         "profile": profile,
@@ -362,10 +409,12 @@ async def _gather_dispatch_state(
         "workloads": workloads,
         "court_counts": court_counts,
         "unstaffed_prs": unstaffed_prs,
+        "assigned_prs": assigned_prs,
         "unowned_issues": unowned_issues,
         "sla_alerts": sla_alerts,
         "my_desk": my_desk,
         "digest_preview": digest_preview,
+        "language": lang,
     }
 
 
@@ -407,6 +456,7 @@ def build_router() -> APIRouter:
             "workloads": [w.model_dump(mode="json") for w in st["workloads"]],
             "court_counts": st["court_counts"],
             "unstaffed_prs": st["unstaffed_prs"],
+            "assigned_prs": st["assigned_prs"],
             "unowned_issues": st["unowned_issues"],
             "sla_alerts": [a.model_dump(mode="json") for a in st["sla_alerts"]],
             "my_desk": st["my_desk"].model_dump(mode="json"),
@@ -451,6 +501,8 @@ def build_router() -> APIRouter:
             ooo_note=body.ooo_note.strip(),
             focus_areas=[a.strip() for a in body.focus_areas if a.strip()],
             feishu_open_id=body.feishu_open_id.strip(),
+            exclude_from_review=body.exclude_from_review,
+            exclude_reason=body.exclude_reason.strip(),
             updated_by=user.login,
             updated_at=service.a.clock.now(),
         )
@@ -490,6 +542,7 @@ def build_router() -> APIRouter:
         }
         digest_cfg = await load_digest_config(service.store, repo)
         chat_id = str(digest_cfg.get("chat_id") or "").strip() or None
+        lang = str(digest_cfg.get("language") or "zh")
         applied = 0
         feishu_sent = 0
 
@@ -549,6 +602,7 @@ def build_router() -> APIRouter:
                     assigned_by=user.login,
                     feishu_open_id=prof.feishu_open_id if prof else "",
                     reason=item.reason,
+                    language=lang,
                 )
                 sent_one = False
                 if prof and prof.feishu_open_id:
@@ -677,6 +731,8 @@ def build_router() -> APIRouter:
             "chat_id": body.chat_id.strip(),
             "cadence": body.cadence,
             "alert_on_sla": body.alert_on_sla,
+            "language": body.language,
+            "reply_language": body.reply_language,
             "last_sent_at": prev.get("last_sent_at"),
         }
         await save_digest_config(service.store, repo, cfg)
@@ -708,6 +764,7 @@ def build_router() -> APIRouter:
         st = await _gather_dispatch_state(service, repo, user.login)
         cfg = await load_digest_config(service.store, repo)
         chat_id = (body.chat_id or cfg.get("chat_id") or "").strip() or None
+        lang = str(cfg.get("language") or "zh")
 
         if body.kind == "sla":
             if not st["sla_alerts"]:
@@ -716,7 +773,7 @@ def build_router() -> APIRouter:
                     "items_count": 0,
                     "detail": "No active SLA alerts",
                 }
-            card = build_feishu_sla_alert_card(repo, st["sla_alerts"])
+            card = build_feishu_sla_alert_card(repo, st["sla_alerts"], language=lang)
             count = len(st["sla_alerts"])
         else:
             card = build_feishu_digest_card(
@@ -726,6 +783,7 @@ def build_router() -> APIRouter:
                 court_counts=st["court_counts"],
                 sla_alerts=st["sla_alerts"],
                 gaps_count=st["gaps_count"],
+                language=lang,
             )
             count = len(st["sla_alerts"])
 

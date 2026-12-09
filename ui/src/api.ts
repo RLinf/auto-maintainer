@@ -581,7 +581,7 @@ export interface FeishuProbeResult {
 // ---- Task Dispatch Center, Workload, SLA Radar & My Desk ---------------------------------------
 
 export type BallInCourt = "triage" | "reviewer" | "author" | "ci" | "merge";
-export type MemberLoadStatus = "available" | "busy" | "overloaded" | "ooo";
+export type MemberLoadStatus = "available" | "busy" | "overloaded" | "ooo" | "excluded";
 
 export interface IssueAssignee {
   repo: string;
@@ -603,6 +603,8 @@ export interface MemberWorkload {
   ooo_until: string | null;
   ooo_note: string;
   is_ooo: boolean;
+  exclude_from_review?: boolean;
+  exclude_reason?: string;
   weekly_review_cap: number;
   weekly_owner_cap: number;
   active_reviews: number;
@@ -628,13 +630,19 @@ export interface UnstaffedPrItem {
   title: string;
   author: string;
   url: string;
+  is_draft?: boolean;
   tier: string | null;
   court: BallInCourt;
   waiting_hours: number;
   overdue: boolean;
+  ci_failing?: boolean;
   category_label: string | null;
   mainline: PrMainlineInfo | null;
   suggestions: AssigneeSuggestion[];
+}
+
+export interface AssignedPrItem extends UnstaffedPrItem {
+  assignees: Assignee[];
 }
 
 export interface UnownedIssueItem {
@@ -712,6 +720,8 @@ export interface DigestConfig {
   chat_id: string;
   cadence: "daily" | "weekly";
   alert_on_sla: boolean;
+  language?: "zh" | "en";
+  reply_language?: "auto" | "zh" | "en";
   last_sent_at: string | null;
 }
 
@@ -720,6 +730,7 @@ export interface RepoDispatchView {
   workloads: MemberWorkload[];
   court_counts: Record<BallInCourt, number>;
   unstaffed_prs: UnstaffedPrItem[];
+  assigned_prs?: AssignedPrItem[];
   unowned_issues: UnownedIssueItem[];
   sla_alerts: SlaAlert[];
   my_desk: MyDeskView;

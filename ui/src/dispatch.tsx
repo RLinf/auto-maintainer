@@ -4,21 +4,24 @@
 // - DispatchTab (Ball-in-court pipeline, AI weekly sprint plan, team capacity/OOO roster, smart triage)
 // - RadarDigestTab (SLA & bottleneck radar, Feishu interactive digest & alert push center)
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import {
   api,
+  type AssignedPrItem,
   type BallInCourt,
+  type DeliverableStage,
   type DigestConfig,
   type MemberLoadStatus,
   type MemberWorkload,
   type RepoDispatchView,
 } from "./api";
+import { useAgent } from "./agent";
 import { Empty, ErrorBox, issuePath, prPath, Section, Tier, useAct, When } from "./components";
 import { useT } from "./i18n";
 import { Icon } from "./icons";
-import { MainlineBadge, usePushFeishuFeedback } from "./mainlines";
+import { MainlineBadge, STAGE_LABEL, usePushFeishuFeedback } from "./mainlines";
 import { Markdown } from "./markdown";
 import { openJob } from "./openJob";
 import { Skeleton, useToast } from "./ui";
@@ -46,6 +49,15 @@ const LOAD_STATUS_LABEL: Record<MemberLoadStatus, string> = {
   busy: "Busy",
   overloaded: "Overloaded",
   ooo: "OOO",
+  excluded: "Excluded",
+};
+
+const COURT_LABEL: Record<BallInCourt, string> = {
+  triage: "Needs triage",
+  reviewer: "Waiting on reviewer",
+  author: "Waiting on author",
+  ci: "CI blocked",
+  merge: "Ready to merge",
 };
 
 // ---- Home Page: Personal "My Desk" Strip -------------------------------------------------------
@@ -109,7 +121,12 @@ export function HomeMyDeskCard({ repo, login }: { repo: string; login: string })
         <div className="list">
           {desk.my_tasks.slice(0, 6).map((item) => (
             <div key={item.id} className="list-row">
-              {item.tier && <Tier tier={item.tier} />}
+              {item.tier &&
+                (item.kind === "deliverable" ? (
+                  <span className={`ml-prio-tag prio-${item.tier.toLowerCase()}`}>{t(`Track ${item.tier}`)}</span>
+                ) : (
+                  <Tier tier={item.tier} />
+                ))}
               <div className="stack tax-grow" style={{ gap: 2 }}>
                 <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                   {item.kind === "issue" && item.number ? (
@@ -125,7 +142,9 @@ export function HomeMyDeskCard({ repo, login }: { repo: string; login: string })
                 </div>
                 <span className="small muted">{item.subtitle}</span>
               </div>
-              <span className="pill">{t(item.stage)}</span>
+              <span className="pill">
+                {t(STAGE_LABEL[item.stage as DeliverableStage] ?? item.stage)}
+              </span>
             </div>
           ))}
         </div>
@@ -172,10 +191,16 @@ export function DispatchTab({
 }) {
   const t = useT();
   const toast = useToast();
+  const agent = useAgent();
   const q = useRepoDispatch(repo);
   const feedbackAct = usePushFeishuFeedback(repo);
   const [notifyFeishu, setNotifyFeishu] = useState(true);
   const [editingMember, setEditingMember] = useState<MemberWorkload | null>(null);
+  const [courtFilter, setCourtFilter] = useState<BallInCourt | null>(null);
+  const [search, setSearch] = useState("");
+  const [assignedView, setAssignedView] = useState<"list" | "person">("list");
+  const [showExcluded, setShowExcluded] = useState(false);
+  const [pickerPr, setPickerPr] = useState<number | null>(null);
 
   const assignAct = useAct(
     (payload: {
@@ -183,6 +208,12 @@ export function DispatchTab({
       notify_feishu: boolean;
     }) => api.post<{ assigned: number; feishu_sent: number }>(`/api/repos/${repo}/dispatch/assign`, payload),
     [["dispatch", repo], ["prs"], ["issues"]],
+  );
+
+  const unassignPrAct = useAct(
+    (payload: { number: number; login: string; role: "owner" | "reviewer" }) =>
+      api.del(`/api/prs/${repo}/${payload.number}/assignees/${encodeURIComponent(payload.login)}?role=${payload.role}`),
+    [["dispatch", repo], ["prs"], ["pr"]],
   );
 
   const planAct = useAct(
@@ -199,6 +230,8 @@ export function DispatchTab({
       ooo_note: string;
       focus_areas: string[];
       feishu_open_id: string;
+      exclude_from_review: boolean;
+      exclude_reason: string;
     }) =>
       api.put(`/api/repos/${repo}/dispatch/members/${encodeURIComponent(payload.login)}`, {
         weekly_review_cap: payload.weekly_review_cap,
@@ -207,9 +240,46 @@ export function DispatchTab({
         ooo_note: payload.ooo_note,
         focus_areas: payload.focus_areas,
         feishu_open_id: payload.feishu_open_id,
+        exclude_from_review: payload.exclude_from_review,
+        exclude_reason: payload.exclude_reason,
       }),
     [["dispatch", repo]],
   );
+
+  const needle = search.trim().toLowerCase();
+  const data = q.data;
+  const assignedPrs: AssignedPrItem[] = data?.assigned_prs ?? [];
+  const filteredUnstaffed = useMemo(() => {
+    const src = data?.unstaffed_prs ?? [];
+    return src.filter((p) => {
+      if (courtFilter && p.court !== courtFilter) return false;
+      if (!needle) return true;
+      const hay = `#${p.number} ${p.title} ${p.author} ${p.category_label ?? ""} ${p.mainline?.mainline_title ?? ""} ${p.suggestions.map((s) => `${s.login} ${s.alias}`).join(" ")}`.toLowerCase();
+      return hay.includes(needle);
+    });
+  }, [data?.unstaffed_prs, courtFilter, needle]);
+
+  const filteredAssigned = useMemo(() => {
+    return assignedPrs.filter((p) => {
+      if (courtFilter && p.court !== courtFilter) return false;
+      if (!needle) return true;
+      const hay = `#${p.number} ${p.title} ${p.author} ${p.category_label ?? ""} ${p.mainline?.mainline_title ?? ""} ${p.assignees.map((a) => a.login).join(" ")}`.toLowerCase();
+      return hay.includes(needle);
+    });
+  }, [assignedPrs, courtFilter, needle]);
+
+  const groupedByPerson = useMemo(() => {
+    const map = new Map<string, { login: string; items: { pr: AssignedPrItem; role: "owner" | "reviewer" }[] }>();
+    for (const pr of filteredAssigned) {
+      for (const a of pr.assignees) {
+        const key = a.login.toLowerCase();
+        const entry = map.get(key) ?? { login: a.login, items: [] };
+        entry.items.push({ pr, role: a.role });
+        map.set(key, entry);
+      }
+    }
+    return [...map.values()].sort((a, b) => b.items.length - a.items.length || a.login.localeCompare(b.login));
+  }, [filteredAssigned]);
 
   if (q.isLoading) {
     return (
@@ -219,10 +289,47 @@ export function DispatchTab({
     );
   }
   if (q.error) return <ErrorBox error={q.error} />;
-  const data = q.data;
   if (!data) return null;
 
   const busy = !!data.active_job || planAct.isPending;
+  const assignableMembers = data.workloads.filter((w) => !w.exclude_from_review && w.status !== "excluded");
+  const excludedCount = data.workloads.filter((w) => w.exclude_from_review || w.status === "excluded").length;
+  const visibleWorkloads = data.workloads.filter((w) => {
+    if (!showExcluded && (w.exclude_from_review || w.status === "excluded")) return false;
+    if (!needle) return true;
+    const hay = `${w.login} ${w.alias} ${w.role} ${w.areas.join(" ")} ${w.focus_areas.join(" ")}`.toLowerCase();
+    return hay.includes(needle);
+  });
+
+  const askAgentAboutPr = (number: number, title: string) =>
+    agent.open({
+      context: { page: "pr", repo, number, label: `${repo}#${number}` },
+      prompt: `关于 PR #${number} (${title})：`,
+    });
+
+  const toggleExclude = (w: MemberWorkload) =>
+    saveMember.mutate(
+      {
+        login: w.login,
+        weekly_review_cap: w.weekly_review_cap,
+        weekly_owner_cap: w.weekly_owner_cap,
+        ooo_until: w.ooo_until,
+        ooo_note: w.ooo_note,
+        focus_areas: w.focus_areas,
+        feishu_open_id: w.feishu_open_id,
+        exclude_from_review: !w.exclude_from_review,
+        exclude_reason: !w.exclude_from_review ? w.exclude_reason || "excluded" : "",
+      },
+      {
+        onSuccess: () =>
+          toast({
+            title: !w.exclude_from_review
+              ? `${t("Excluded from review recommendations")}: @${w.login}`
+              : `${t("Re-enabled for review recommendations")}: @${w.login}`,
+            icon: "check",
+          }),
+      },
+    );
 
   const dispatchOne = (
     kind: "pr" | "issue",
@@ -310,11 +417,35 @@ export function DispatchTab({
 
   return (
     <div className="stack" style={{ gap: 16 }}>
-      {/* Ball-in-court pipeline strip */}
+      {/* Ball-in-court pipeline strip + search */}
       <section className="card stack" style={{ gap: 10 }}>
         <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
           <strong>{t("PR ball-in-court pipeline")}</strong>
+          {(courtFilter || search) && (
+            <button
+              type="button"
+              className="ghost sm"
+              onClick={() => {
+                setCourtFilter(null);
+                setSearch("");
+              }}
+            >
+              {t("Clear filter")}
+            </button>
+          )}
           <span className="spacer" />
+          <button
+            type="button"
+            className="sm"
+            onClick={() =>
+              agent.open({
+                context: { page: "roadmap", repo, number: null, label: `${t("PR Assignment")} · ${repo}` },
+              })
+            }
+          >
+            <Icon name="sparkles" size={13} />
+            {t("Assign or schedule CI via agent")}
+          </button>
           {data.feishu_configured && (
             <label className="row small" style={{ gap: 5 }}>
               <input
@@ -327,18 +458,46 @@ export function DispatchTab({
           )}
         </div>
         <div className="dispatch-court-grid">
-          {COURT_META.map((c) => (
-            <div key={c.key} className={`dispatch-court-tile court-${c.key}`}>
-              <span className="dispatch-court-num">{data.court_counts[c.key] ?? 0}</span>
-              <span className="small muted">{t(c.label)}</span>
-            </div>
-          ))}
+          {COURT_META.map((c) => {
+            const active = courtFilter === c.key;
+            return (
+              <button
+                key={c.key}
+                type="button"
+                className={`dispatch-court-tile clickable court-${c.key}${active ? " on" : ""}`}
+                aria-pressed={active}
+                onClick={() => setCourtFilter(active ? null : c.key)}
+                title={t("Click to filter PRs by this stage")}
+              >
+                <span className="dispatch-court-num">{data.court_counts[c.key] ?? 0}</span>
+                <span className="small muted">{t(c.label)}</span>
+              </button>
+            );
+          })}
         </div>
+        <label className="search" style={{ maxWidth: 520 }}>
+          <Icon name="search" size={14} />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            onKeyDown={(e) => e.key === "Escape" && setSearch("")}
+            placeholder={t("Search PRs, assignees, reviewers, categories, or members…")}
+            aria-label={t("Search")}
+          />
+          {search && (
+            <button type="button" className="ghost icon sm" aria-label={t("Clear")} onClick={() => setSearch("")}>
+              <Icon name="x" size={13} />
+            </button>
+          )}
+        </label>
       </section>
 
       {/* AI Weekly Sprint & Dispatch Plan */}
       <Section
         title={t("AI weekly sprint & dispatch plan")}
+        collapsible
+        defaultCollapsed={!data.sprint_plan}
+        storageKey={`am.dispatch.plan.${repo}`}
         aside={
           <button
             type="button"
@@ -477,9 +636,12 @@ export function DispatchTab({
 
       {/* Unstaffed PRs Triage Queue (top priority for PR Assignment) */}
       <Section
-        title={`${t("Unstaffed PRs needing triage")} (${data.unstaffed_prs.length})`}
+        title={`${t("Unstaffed PRs needing triage")} (${filteredUnstaffed.length}${filteredUnstaffed.length !== data.unstaffed_prs.length ? ` / ${data.unstaffed_prs.length}` : ""})`}
+        collapsible
+        storageKey={`am.dispatch.unstaffed.${repo}`}
         aside={
-          data.unstaffed_prs.some((p) => p.suggestions.length > 0) && (
+          data.can_assign &&
+          filteredUnstaffed.some((p) => p.suggestions.length > 0) && (
             <button
               type="button"
               className="primary sm"
@@ -492,45 +654,70 @@ export function DispatchTab({
           )
         }
       >
-        {data.unstaffed_prs.length === 0 ? (
-          <div className="small muted">{t("Every non-draft open PR already has an owner or reviewer.")}</div>
+        {filteredUnstaffed.length === 0 ? (
+          <div className="small muted">
+            {courtFilter || search
+              ? t("No unstaffed PRs match the current filter.")
+              : t("Every non-draft open PR already has an owner or reviewer.")}
+          </div>
         ) : (
           <div className="list">
-            {data.unstaffed_prs.map((p) => (
+            {filteredUnstaffed.map((p) => (
               <div key={p.number} className="list-row dispatch-triage-row">
                 <Tier tier={p.tier} />
-                <div className="stack tax-grow" style={{ gap: 4 }}>
+                <div className="stack tax-grow" style={{ gap: 6 }}>
                   <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                     <Link to={prPath(repo, p.number)} style={{ fontWeight: 550 }}>
                       #{p.number} {p.title}
                     </Link>
                     {p.mainline && <MainlineBadge compact m={p.mainline} />}
                     {p.category_label && <span className="pill">{p.category_label}</span>}
+                    <span className={`pill dispatch-court-pill court-${p.court}`}>{t(COURT_LABEL[p.court])}</span>
                     {p.overdue && <span className="ml-alert-chip bad">{Math.round(p.waiting_hours)}h</span>}
                   </div>
                   <div className="small muted">
                     @{p.author} · {Math.round(p.waiting_hours)}h {t("waiting")}
                   </div>
-                  {p.suggestions.length > 0 && (
-                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                      <span className="small muted">{t("Recommended")}:</span>
-                      {p.suggestions.map((s) => (
-                        <button
-                          key={s.login}
-                          type="button"
-                          className="chip-btn"
-                          style={{ borderStyle: "solid", height: 26 }}
-                          disabled={assignAct.isPending}
-                          title={s.reason}
-                          onClick={() => dispatchOne("pr", p.number, s.login, "reviewer", s.reason)}
-                        >
-                          <Icon name="plus" size={11} />
-                          @{s.login}
-                          <span className="muted">({s.reason})</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    {p.suggestions.length > 0 && (
+                      <>
+                        <span className="small muted">{t("Recommended")}:</span>
+                        {p.suggestions.map((s) => (
+                          <button
+                            key={s.login}
+                            type="button"
+                            className="chip-btn"
+                            style={{ borderStyle: "solid", height: 26 }}
+                            disabled={assignAct.isPending || !data.can_assign}
+                            title={s.reason}
+                            onClick={() => dispatchOne("pr", p.number, s.login, "reviewer", s.reason)}
+                          >
+                            <Icon name="plus" size={11} />
+                            @{s.login}
+                            {s.alias && <span className="muted">({s.alias})</span>}
+                            <span className="muted">· {s.reason}</span>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                    {data.can_assign && (
+                      <QuickAssignPicker
+                        members={assignableMembers}
+                        excludeLogins={[p.author]}
+                        disabled={assignAct.isPending}
+                        onPick={(login, role) => dispatchOne("pr", p.number, login, role, "")}
+                      />
+                    )}
+                    <button
+                      type="button"
+                      className="ghost sm"
+                      onClick={() => askAgentAboutPr(p.number, p.title)}
+                      title={t("Ask agent to assign, reassign, or schedule CI for this PR")}
+                    >
+                      <Icon name="sparkles" size={12} />
+                      {t("Tell agent")}
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}
@@ -538,22 +725,217 @@ export function DispatchTab({
         )}
       </Section>
 
+      {/* Assigned PRs Overview */}
+      <Section
+        title={`${t("Assigned PRs")} (${filteredAssigned.length}${filteredAssigned.length !== assignedPrs.length ? ` / ${assignedPrs.length}` : ""})`}
+        collapsible
+        storageKey={`am.dispatch.assigned.${repo}`}
+        aside={
+          assignedPrs.length > 0 && (
+            <div className="row" style={{ gap: 4 }}>
+              <button
+                type="button"
+                className={`chip-btn${assignedView === "list" ? " on" : ""}`}
+                style={{ borderStyle: "solid", height: 26 }}
+                onClick={() => setAssignedView("list")}
+              >
+                {t("By PR")}
+              </button>
+              <button
+                type="button"
+                className={`chip-btn${assignedView === "person" ? " on" : ""}`}
+                style={{ borderStyle: "solid", height: 26 }}
+                onClick={() => setAssignedView("person")}
+              >
+                {t("By assignee")}
+              </button>
+            </div>
+          )
+        }
+      >
+        {filteredAssigned.length === 0 ? (
+          <div className="small muted">
+            {courtFilter || search
+              ? t("No assigned PRs match the current filter.")
+              : t("No open PRs have assigned owners or reviewers yet.")}
+          </div>
+        ) : assignedView === "person" ? (
+          <div className="dispatch-assigned-groups">
+            {groupedByPerson.map((g) => {
+              const wl = data.workloads.find((w) => w.login.toLowerCase() === g.login.toLowerCase());
+              return (
+                <div key={g.login} className="dispatch-person-group">
+                  <div className="row" style={{ gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+                    <strong>
+                      <Person login={g.login} />
+                    </strong>
+                    {wl?.alias && <span className="small muted">({wl.alias})</span>}
+                    <span className="pill">{g.items.length} PRs</span>
+                    {wl && <span className={`ml-stage load-${wl.status}`}>{t(LOAD_STATUS_LABEL[wl.status])}</span>}
+                  </div>
+                  <div className="stack" style={{ gap: 6 }}>
+                    {g.items.map(({ pr, role }) => (
+                      <div key={`${g.login}-${pr.number}-${role}`} className="row dispatch-person-pr-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                        <Tier tier={pr.tier} />
+                        <Link to={prPath(repo, pr.number)} style={{ fontWeight: 520 }}>
+                          #{pr.number} {pr.title}
+                        </Link>
+                        <span className="pill">{role === "owner" ? t("Owner") : t("Reviewer")}</span>
+                        <span className={`pill dispatch-court-pill court-${pr.court}`}>{t(COURT_LABEL[pr.court])}</span>
+                        {pr.overdue && <span className="ml-alert-chip bad">{Math.round(pr.waiting_hours)}h</span>}
+                        <span className="spacer" />
+                        {data.can_assign && (
+                          <button
+                            type="button"
+                            className="ghost sm"
+                            disabled={unassignPrAct.isPending}
+                            title={t("Remove assignment")}
+                            onClick={() =>
+                              unassignPrAct.mutate(
+                                { number: pr.number, login: g.login, role },
+                                { onSuccess: () => toast({ title: `${t("Removed")} @${g.login}`, icon: "check" }) },
+                              )
+                            }
+                          >
+                            <Icon name="x" size={12} />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="list">
+            {filteredAssigned.map((p) => {
+              const showPicker = pickerPr === p.number;
+              return (
+                <div key={p.number} className="list-row dispatch-triage-row">
+                  <Tier tier={p.tier} />
+                  <div className="stack tax-grow" style={{ gap: 6 }}>
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      <Link to={prPath(repo, p.number)} style={{ fontWeight: 550 }}>
+                        #{p.number} {p.title}
+                      </Link>
+                      {p.mainline && <MainlineBadge compact m={p.mainline} />}
+                      {p.category_label && <span className="pill">{p.category_label}</span>}
+                      <span className={`pill dispatch-court-pill court-${p.court}`}>{t(COURT_LABEL[p.court])}</span>
+                      {p.overdue && <span className="ml-alert-chip bad">{Math.round(p.waiting_hours)}h</span>}
+                    </div>
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                      <span className="small muted">@{p.author} · {Math.round(p.waiting_hours)}h</span>
+                      <span className="small muted">·</span>
+                      {p.assignees.map((a) => (
+                        <span key={`${a.login}-${a.role}`} className="pill dispatch-assignee-pill">
+                          <Person login={a.login} />
+                          <span className="muted">({a.role === "owner" ? t("Owner") : t("Reviewer")})</span>
+                          {data.can_assign && (
+                            <button
+                              type="button"
+                              className="dispatch-pill-x"
+                              disabled={unassignPrAct.isPending}
+                              aria-label={`${t("Remove")} @${a.login}`}
+                              title={`${t("Remove")} @${a.login}`}
+                              onClick={() =>
+                                unassignPrAct.mutate(
+                                  { number: p.number, login: a.login, role: a.role },
+                                  { onSuccess: () => toast({ title: `${t("Removed")} @${a.login}`, icon: "check" }) },
+                                )
+                              }
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                      {data.can_assign && (
+                        <button
+                          type="button"
+                          className="ghost sm"
+                          onClick={() => setPickerPr(showPicker ? null : p.number)}
+                        >
+                          <Icon name="plus" size={12} />
+                          {showPicker ? t("Close") : t("Add / Reassign")}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="ghost sm"
+                        onClick={() => askAgentAboutPr(p.number, p.title)}
+                      >
+                        <Icon name="sparkles" size={12} />
+                        {t("Tell agent")}
+                      </button>
+                    </div>
+                    {showPicker && data.can_assign && (
+                      <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                        {p.suggestions.slice(0, 2).map((s) => (
+                          <button
+                            key={s.login}
+                            type="button"
+                            className="chip-btn"
+                            style={{ borderStyle: "solid", height: 26 }}
+                            disabled={assignAct.isPending}
+                            title={s.reason}
+                            onClick={() => {
+                              dispatchOne("pr", p.number, s.login, "reviewer", s.reason);
+                              setPickerPr(null);
+                            }}
+                          >
+                            <Icon name="plus" size={11} />@{s.login}
+                            <span className="muted">· {s.reason}</span>
+                          </button>
+                        ))}
+                        <QuickAssignPicker
+                          members={assignableMembers}
+                          excludeLogins={[p.author, ...p.assignees.map((a) => a.login)]}
+                          disabled={assignAct.isPending}
+                          onPick={(login, role) => {
+                            dispatchOne("pr", p.number, login, role, "");
+                            setPickerPr(null);
+                          }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <ErrorBox error={unassignPrAct.error} />
+      </Section>
+
       {/* Team Capacity & OOO Roster */}
       <Section
-        title={`${t("Team capacity & workload")} (${data.workloads.length})`}
+        title={`${t("Team capacity & workload")} (${visibleWorkloads.length})`}
+        collapsible
+        storageKey={`am.dispatch.roster.${repo}`}
         aside={
-          data.feishu_configured &&
-          hasFeishuContacts && (
-            <button
-              type="button"
-              className="sm"
-              disabled={feedbackAct.isPending}
-              onClick={() => notifyMembers()}
-            >
-              <Icon name="send" size={13} />
-              {feedbackAct.isPending ? t("Sending…") : t("Notify members on Feishu")}
-            </button>
-          )
+          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+            {excludedCount > 0 && (
+              <button
+                type="button"
+                className="ghost sm"
+                onClick={() => setShowExcluded((v) => !v)}
+              >
+                {showExcluded ? t("Hide excluded") : `${t("Show excluded")} (${excludedCount})`}
+              </button>
+            )}
+            {data.feishu_configured && hasFeishuContacts && (
+              <button
+                type="button"
+                className="sm"
+                disabled={feedbackAct.isPending}
+                onClick={() => notifyMembers()}
+              >
+                <Icon name="send" size={13} />
+                {feedbackAct.isPending ? t("Sending…") : t("Notify members on Feishu")}
+              </button>
+            )}
+          </div>
         }
       >
         {editingMember && (
@@ -571,14 +953,15 @@ export function DispatchTab({
             onCancel={() => setEditingMember(null)}
           />
         )}
-        {data.workloads.length === 0 ? (
+        {visibleWorkloads.length === 0 ? (
           <div className="small muted">
             {t("No team members found yet. Add members to the repository's People record or assign PRs to track workload.")}
           </div>
         ) : (
           <div className="dispatch-roster-grid">
-            {data.workloads.map((w) => {
+            {visibleWorkloads.map((w) => {
               const loadPct = Math.min(100, Math.round(w.load_ratio * 100));
+              const isExcluded = Boolean(w.exclude_from_review || w.status === "excluded");
               return (
                 <div key={w.login} className={`dispatch-member-card status-${w.status}`}>
                   <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
@@ -604,6 +987,12 @@ export function DispatchTab({
                       </span>
                     )}
                   </div>
+                  {isExcluded && (
+                    <div className="small muted">
+                      {t("Excluded from PR review recommendations")}
+                      {w.exclude_reason ? ` · ${w.exclude_reason}` : ""}
+                    </div>
+                  )}
                   {w.is_ooo && (
                     <div className="small" style={{ color: "var(--warn)" }}>
                       {t("OOO until")} {w.ooo_until}
@@ -639,6 +1028,16 @@ export function DispatchTab({
                         )}
                       </>
                     )}
+                    {data.can_configure && (
+                      <button
+                        type="button"
+                        className="ghost sm"
+                        disabled={saveMember.isPending}
+                        onClick={() => toggleExclude(w)}
+                      >
+                        {isExcluded ? t("Allow review") : t("Exclude review")}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="ghost sm right"
@@ -658,7 +1057,11 @@ export function DispatchTab({
 
       {/* Unowned P0/P1 Issues Queue */}
       {data.unowned_issues.length > 0 && (
-        <Section title={`${t("Unowned P0/P1 & tracking issues")} (${data.unowned_issues.length})`}>
+        <Section
+          title={`${t("Unowned P0/P1 & tracking issues")} (${data.unowned_issues.length})`}
+          collapsible
+          storageKey={`am.dispatch.issues.${repo}`}
+        >
           <div className="list">
             {data.unowned_issues.map((iss) => (
               <div key={iss.number} className="list-row dispatch-triage-row">
@@ -699,6 +1102,84 @@ export function DispatchTab({
   );
 }
 
+function QuickAssignPicker({
+  members,
+  excludeLogins,
+  disabled,
+  onPick,
+}: {
+  members: MemberWorkload[];
+  excludeLogins: string[];
+  disabled: boolean;
+  onPick: (login: string, role: "reviewer" | "owner") => void;
+}) {
+  const t = useT();
+  const [selected, setSelected] = useState("");
+  const [custom, setCustom] = useState("");
+  const [role, setRole] = useState<"reviewer" | "owner">("reviewer");
+  const excluded = new Set(excludeLogins.map((x) => x.toLowerCase()));
+  const options = members.filter((m) => !excluded.has(m.login.toLowerCase()));
+  const targetLogin = (selected === "__custom__" ? custom : selected).trim().replace(/^@/, "");
+
+  return (
+    <span className="dispatch-inline-picker">
+      <select
+        className="dispatch-mini-select"
+        value={selected}
+        disabled={disabled}
+        aria-label={t("Choose member")}
+        onChange={(e) => setSelected(e.target.value)}
+      >
+        <option value="">{t("Other member…")}</option>
+        {options.map((m) => (
+          <option key={m.login} value={m.login}>
+            @{m.login}
+            {m.alias ? ` (${m.alias})` : ""} · {m.active_reviews}/{m.weekly_review_cap}
+            {m.is_ooo ? ` [${t("OOO")}]` : ""}
+          </option>
+        ))}
+        <option value="__custom__">{t("Type GitHub login…")}</option>
+      </select>
+      {selected === "__custom__" && (
+        <input
+          className="dispatch-mini-input"
+          value={custom}
+          disabled={disabled}
+          placeholder="@github_login"
+          onChange={(e) => setCustom(e.target.value)}
+        />
+      )}
+      {selected && (
+        <>
+          <select
+            className="dispatch-mini-select"
+            value={role}
+            disabled={disabled}
+            aria-label={t("Role")}
+            onChange={(e) => setRole(e.target.value as "reviewer" | "owner")}
+          >
+            <option value="reviewer">{t("Reviewer")}</option>
+            <option value="owner">{t("Owner")}</option>
+          </select>
+          <button
+            type="button"
+            className="primary sm"
+            disabled={disabled || !targetLogin}
+            onClick={() => {
+              if (!targetLogin) return;
+              onPick(targetLogin, role);
+              setSelected("");
+              setCustom("");
+            }}
+          >
+            {t("Assign")}
+          </button>
+        </>
+      )}
+    </span>
+  );
+}
+
 function MemberCapacityEditor({
   member,
   saving,
@@ -715,6 +1196,8 @@ function MemberCapacityEditor({
     ooo_note: string;
     focus_areas: string[];
     feishu_open_id: string;
+    exclude_from_review: boolean;
+    exclude_reason: string;
   }) => void;
   onCancel: () => void;
 }) {
@@ -725,6 +1208,8 @@ function MemberCapacityEditor({
   const [oooNote, setOooNote] = useState(member.ooo_note);
   const [focus, setFocus] = useState(member.focus_areas.join(", "));
   const [feishuId, setFeishuId] = useState(member.feishu_open_id);
+  const [excludeReview, setExcludeReview] = useState(Boolean(member.exclude_from_review));
+  const [excludeReason, setExcludeReason] = useState(member.exclude_reason ?? "");
 
   return (
     <div className="tax-cat-editor" style={{ marginBottom: 12 }}>
@@ -759,6 +1244,26 @@ function MemberCapacityEditor({
           <input value={oooNote} onChange={(e) => setOooNote(e.target.value)} placeholder={t("Conference / vacation")} />
         </label>
       </div>
+      <div className="ml-editor-grid">
+        <label className="row small" style={{ gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={excludeReview}
+            onChange={(e) => setExcludeReview(e.target.checked)}
+          />
+          {t("Exclude from PR review recommendations")}
+        </label>
+        {excludeReview && (
+          <label className="stack" style={{ gap: 4 }}>
+            <span className="small muted">{t("Exclusion reason (optional)")}</span>
+            <input
+              value={excludeReason}
+              onChange={(e) => setExcludeReason(e.target.value)}
+              placeholder={t("e.g. Bot / PM / Non-reviewer")}
+            />
+          </label>
+        )}
+      </div>
       <div className="row" style={{ gap: 8 }}>
         <button
           type="button"
@@ -776,6 +1281,8 @@ function MemberCapacityEditor({
                 .map((x) => x.trim())
                 .filter(Boolean),
               feishu_open_id: feishuId.trim(),
+              exclude_from_review: excludeReview,
+              exclude_reason: excludeReason.trim(),
             })
           }
         >
@@ -806,20 +1313,32 @@ export function RadarDigestTab({
     chat_id: "",
     cadence: "daily",
     alert_on_sla: false,
+    language: "zh",
+    reply_language: "auto",
     last_sent_at: null,
   });
   const [syncedCfg, setSyncedCfg] = useState(false);
 
   useEffect(() => {
     if (q.data?.digest_config && !syncedCfg) {
-      setCfg(q.data.digest_config);
+      setCfg({
+        ...q.data.digest_config,
+        language: q.data.digest_config.language ?? "zh",
+        reply_language: q.data.digest_config.reply_language ?? "auto",
+      });
       setSyncedCfg(true);
     }
   }, [q.data?.digest_config, syncedCfg]);
 
   const saveCfg = useAct(
-    (payload: { enabled: boolean; chat_id: string; cadence: "daily" | "weekly"; alert_on_sla: boolean }) =>
-      api.put(`/api/repos/${repo}/dispatch/digest-config`, payload),
+    (payload: {
+      enabled: boolean;
+      chat_id: string;
+      cadence: "daily" | "weekly";
+      alert_on_sla: boolean;
+      language: "zh" | "en";
+      reply_language: "auto" | "zh" | "en";
+    }) => api.put(`/api/repos/${repo}/dispatch/digest-config`, payload),
     [["dispatch", repo]],
   );
 
@@ -851,6 +1370,8 @@ export function RadarDigestTab({
       {/* SLA & Bottleneck Radar */}
       <Section
         title={`${t("SLA & bottleneck radar")} (${data.sla_alerts.length})`}
+        collapsible
+        storageKey={`am.dispatch.radar.${repo}`}
         aside={
           data.feishu_configured &&
           data.sla_alerts.length > 0 && (
@@ -943,6 +1464,8 @@ export function RadarDigestTab({
       <Section
         title={t("Feishu digest & alert push")}
         tour="feishu-digest"
+        collapsible
+        storageKey={`am.dispatch.digest.${repo}`}
         aside={
           data.feishu_configured && (
             <button
@@ -1025,6 +1548,29 @@ export function RadarDigestTab({
                 placeholder="oc_..."
               />
             </label>
+            <label className="stack" style={{ gap: 4 }}>
+              <span className="small muted">{t("Digest & Feishu language")}</span>
+              <select
+                value={cfg.language ?? "zh"}
+                disabled={!data.can_configure}
+                onChange={(e) => setCfg({ ...cfg, language: e.target.value as "zh" | "en" })}
+              >
+                <option value="zh">中文 (Chinese)</option>
+                <option value="en">English</option>
+              </select>
+            </label>
+            <label className="stack" style={{ gap: 4 }}>
+              <span className="small muted">{t("Bot reply language")}</span>
+              <select
+                value={cfg.reply_language ?? "auto"}
+                disabled={!data.can_configure}
+                onChange={(e) => setCfg({ ...cfg, reply_language: e.target.value as "auto" | "zh" | "en" })}
+              >
+                <option value="auto">{t("Match user language (auto)")}</option>
+                <option value="zh">中文 (Chinese)</option>
+                <option value="en">English</option>
+              </select>
+            </label>
           </div>
 
           <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
@@ -1040,6 +1586,8 @@ export function RadarDigestTab({
                       chat_id: cfg.chat_id,
                       cadence: cfg.cadence,
                       alert_on_sla: cfg.alert_on_sla,
+                      language: cfg.language ?? "zh",
+                      reply_language: cfg.reply_language ?? "auto",
                     },
                     { onSuccess: () => toast({ title: t("Digest settings saved"), icon: "check" }) },
                   )

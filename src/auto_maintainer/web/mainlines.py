@@ -34,6 +34,7 @@ from ..domain.dispatch import (
     build_feishu_personal_progress_card,
     category_reviewers_for,
     compute_dispatch_radar,
+    compute_module_affinities,
     compute_my_desk,
     compute_pr_court,
     compute_team_workload,
@@ -63,6 +64,7 @@ from ..domain.memory import MemoryChange, MemoryChangeState, Tier
 from ..domain.pr_taxonomy import slugify
 from ..domain.records import AuditEntry, JobStatus
 from ..domain.review import ReviewState, classify_review_state
+from ..domain.run_ci import has_failing_ci
 from ..domain.secrets import redact_secrets
 from ..playbooks.classify import resolve_taxonomy
 from ..playbooks.dispatch_plan import load_digest_config
@@ -362,7 +364,8 @@ async def execute_feishu_feedback(
         )
         if rstate in NEEDS_REVIEW_STATES:
             needs_review_nums.add(pr.number)
-        if any(c.failed for c in pr.checks):
+        ci_fail = has_failing_ci(pr, profile)
+        if ci_fail:
             failing_ci_nums.add(pr.number)
         ev = pr_evals.get(pr.number)
         match = alignments.get(pr.number)
@@ -372,6 +375,7 @@ async def execute_feishu_feedback(
             assignees=by_pr.get(pr.number, []),
             tier=ev.tier if ev else None,
             critical_path=bool(match and match.alignment == "critical_path"),
+            ci_failed=ci_fail,
             now=now,
         )
         courts[pr.number] = cs
@@ -436,6 +440,11 @@ async def execute_feishu_feedback(
         now=now,
     )
 
+    digest_cfg = await load_digest_config(service.store, repo)
+    lang = str(digest_cfg.get("language") or "zh")
+    affinity = compute_module_affinities(
+        all_prs, pr_assignees=pr_assignees, classifications=cls_map, now=now
+    )
     unstaffed_prs: list[dict[str, Any]] = []
     pr_suggestions: dict[int, list[Any]] = {}
     for pr in open_prs:
@@ -455,6 +464,9 @@ async def execute_feishu_feedback(
             exclude_logins={pr.author},
             category_reviewers=category_reviewers_for(taxonomy, cls),
             mainline_owner=ml.owner if ml else None,
+            affinity=affinity,
+            category_id=cls.effective_category if cls else None,
+            language=lang,
         )
         pr_suggestions[pr.number] = sugs
         cs = courts[pr.number]
@@ -503,6 +515,7 @@ async def execute_feishu_feedback(
                 workloads=[w.model_dump(mode="json") for w in workloads],
                 emergent_tasks=emergent_tasks,
                 updated_at_iso=now.isoformat(),
+                language=lang,
             )
             prev_bid = (wb_map.get(src.id) or {}).get(
                 "sync_block_id"
@@ -572,6 +585,7 @@ async def execute_feishu_feedback(
                 desk=desk,
                 merged_deliverables=merged_titles,
                 dashboard_url=dash_url,
+                language=lang,
             )
             try:
                 if await service.a.feishu.send_user_card(w.feishu_open_id, card):
@@ -582,7 +596,6 @@ async def execute_feishu_feedback(
 
     group_sent = False
     if notify_group:
-        digest_cfg = await load_digest_config(service.store, repo)
         sla_alerts = compute_dispatch_radar(
             repo=repo,
             open_prs=open_prs,
@@ -610,6 +623,7 @@ async def execute_feishu_feedback(
             sla_alerts=sla_alerts,
             gaps_count=len(gaps),
             dashboard_url=dash_url,
+            language=lang,
         )
         try:
             group_sent = await service.a.feishu.send_card(
@@ -804,7 +818,7 @@ def build_router() -> APIRouter:
             )
             if rstate in NEEDS_REVIEW_STATES:
                 needs_review_nums.add(pr.number)
-            if any(c.failed for c in pr.checks):
+            if has_failing_ci(pr, profile):
                 failing_ci_nums.add(pr.number)
 
         reconciled = (

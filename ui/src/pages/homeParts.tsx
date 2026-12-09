@@ -287,7 +287,7 @@ export function ReviewCard({
           const k =
             groupBy === "mainline"
               ? p.mainline
-                ? `${p.mainline.mainline_priority} ${p.mainline.mainline_title}`
+                ? p.mainline.mainline_title
                 : t("Off track")
               : groupBy === "category"
                 ? p.classification?.category_label ?? t("Unclassified")
@@ -598,7 +598,7 @@ function HomePrRow({
       <input type="checkbox" checked={checked} onChange={onToggle} />
       <Tier tier={p.tier} />
       <span className="main">
-        <span className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+        <span className="home-pr-title-row">
           <Link to={prPath(p.repo, p.number)} state={{ from: "home" }} className="t" style={{ color: "var(--text)" }} onClick={(e) => e.stopPropagation()}>
             {p.title}
           </Link>

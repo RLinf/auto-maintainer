@@ -37,7 +37,7 @@ from pydantic import BaseModel, Field
 
 from .ids import same_commit
 from .permissions import Permission
-from .profile import CiAutoApprove, CiPriority, CiStart
+from .profile import CiAutoApprove, CiPriority, CiStart, RepoProfile
 from .snapshot import (
     FAILED_CONCLUSIONS,
     CheckConclusion,
@@ -188,6 +188,16 @@ def ci_view(
     if checks:
         return CiView(state="passed", **view)
     return CiView(state="none", **view)
+
+
+def has_failing_ci(pr: PrSnapshot, profile: RepoProfile | None = None) -> bool:
+    """Whether ``pr`` has real (non-gate, non-summary, non-optional) failing CI checks."""
+    if profile is None:
+        return bool(ci_view(pr, None).failed)
+    view = ci_view(pr, profile.label_for("ci_gate"), profile.ci.start)
+    if view.failed:
+        return True
+    return bool(profile.ci.cancelled_is_failure and view.cancelled)
 
 
 class RerunTarget(BaseModel):

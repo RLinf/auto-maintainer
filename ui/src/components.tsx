@@ -72,6 +72,9 @@ export function Section({
   hint,
   flush,
   tour,
+  collapsible,
+  defaultCollapsed = false,
+  storageKey,
 }: {
   title: ReactNode;
   children: ReactNode;
@@ -80,17 +83,61 @@ export function Section({
   flush?: boolean;
   /** Where a walkthrough points at it (``tours.ts``). */
   tour?: string;
+  collapsible?: boolean;
+  defaultCollapsed?: boolean;
+  storageKey?: string;
 }) {
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    if (!collapsible) return false;
+    if (storageKey) {
+      try {
+        const saved = localStorage.getItem(storageKey);
+        if (saved === "1") return true;
+        if (saved === "0") return false;
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return defaultCollapsed;
+  });
+
+  const toggle = () => {
+    if (!collapsible) return;
+    setCollapsed((prev) => {
+      const next = !prev;
+      if (storageKey) {
+        try {
+          localStorage.setItem(storageKey, next ? "1" : "0");
+        } catch {
+          // ignore storage errors
+        }
+      }
+      return next;
+    });
+  };
+
   return (
-    <section className={`card ${flush ? "flush" : ""}`} data-tour={tour}>
+    <section className={`card ${flush ? "flush" : ""}${collapsed ? " is-collapsed" : ""}`} data-tour={tour}>
       <header className="card-head">
         <div className="row" style={{ gap: 8 }}>
-          <h2>{title}</h2>
+          {collapsible ? (
+            <button
+              type="button"
+              className="section-collapse-btn"
+              onClick={toggle}
+              aria-expanded={!collapsed}
+            >
+              <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={14} />
+              <h2>{title}</h2>
+            </button>
+          ) : (
+            <h2>{title}</h2>
+          )}
           {hint && <span className="hint">{hint}</span>}
         </div>
         {aside}
       </header>
-      {children}
+      {!collapsed && children}
     </section>
   );
 }

@@ -43,11 +43,13 @@ from ..domain.access import Grant
 from ..domain.actions import (
     Action,
     ActionKind,
+    ApproveRunsPayload,
     CommentUpsertPayload,
     IssueCommentPayload,
     LabelPayload,
     MemoryChangePayload,
     NudgePayload,
+    Provenance,
     PrStatePayload,
     RequestReviewersPayload,
     RerunPayload,
@@ -55,6 +57,12 @@ from ..domain.actions import (
 )
 from ..domain.agent_options import options_of
 from ..domain.agents import AgentResult, AgentTask, TaskKind
+from ..domain.dispatch import (
+    IssueAssignee,
+    IssueRole,
+    MemberDispatchProfile,
+    build_feishu_assignment_card,
+)
 from ..domain.events import Event, EventKind
 from ..domain.ids import check_repo, new_id
 from ..domain.labs import owns
@@ -69,14 +77,16 @@ from ..domain.memory import (
 from ..domain.profile import Route
 from ..domain.progress import work_session_key
 from ..domain.records import (
+    AuditEntry,
     ChatAttachment,
     ChatMessage,
     ChatRequest,
     ChatThread,
     JobStatus,
+    PrAssignee,
 )
 from ..domain.review import review_quality
-from ..domain.run_ci import latest_checks
+from ..domain.run_ci import latest_checks, plan_run_ci
 from ..domain.secrets import redact_secrets
 from ..domain.settings import (
     DEPLOY_CHECKS,
@@ -86,6 +96,9 @@ from ..domain.settings import (
     effective_routing,
     secret_names,
 )
+from ..domain.snapshot import PrState
+from ..playbooks.ci_automation import load_prior_failure
+from ..playbooks.dispatch_plan import load_digest_config
 from ..playbooks.person_notes import (
     add_note,
     load_notes,
@@ -472,6 +485,9 @@ class ProposedAction(BaseModel):
         "add_repo",
         "configure",
         "governance",
+        "assign",
+        "run_ci",
+        "exclude_reviewer",
     ]
     repo: str = Field(
         default="",
@@ -553,7 +569,25 @@ class ProposedAction(BaseModel):
     )
     summary: str = Field(
         default="",
-        description="For kind=configure: one line saying what the change does.",
+        description="For kind=configure: one line saying what the change does. "
+        "For kind=assign / kind=exclude_reviewer / kind=run_ci: short reason or note.",
+    )
+    assign_op: Literal["add", "remove", "replace"] = Field(
+        default="add",
+        description="For kind=assign: 'add' assigns logins, 'remove' unassigns logins, "
+        "'replace' replaces existing assignees of assign_role with logins.",
+    )
+    assign_role: Literal["reviewer", "owner", "triager"] = Field(
+        default="reviewer",
+        description="For kind=assign: role on the PR ('reviewer' or 'owner') or issue ('owner' or 'triager').",
+    )
+    exclude: bool = Field(
+        default=True,
+        description="For kind=exclude_reviewer: true excludes logins from PR review recommendations, false re-enables them.",
+    )
+    notify_feishu: bool = Field(
+        default=True,
+        description="For kind=assign / kind=run_ci: whether to notify on Feishu when configured.",
     )
 
 
@@ -1050,13 +1084,29 @@ async def _run_turn(
         recent_history = [m for m in history[-20:] if not m.error]
         has_attachments = any(m.attachments for m in recent_history)
         effective_resume = resume if thread.session else None
+        active_repo = (
+            (context.repo if context and context.repo else None)
+            or thread.repo
+            or (repos[0] if repos else None)
+        )
+        reply_lang_line = "Reply in the same language the user writes in."
+        if active_repo:
+            dcfg = await load_digest_config(service.store, active_repo)
+            rl = str(dcfg.get("reply_language") or "auto").lower()
+            if rl == "zh":
+                reply_lang_line = "Reply in Simplified Chinese (简体中文) unless the user explicitly asks for another language."
+            elif rl == "en":
+                reply_lang_line = "Reply in English unless the user explicitly asks for another language."
         prompt = "\n\n".join(
             part
             for part in [
                 f"You are the maintainers' assistant for {', '.join(repos) or 'no repositories yet'}. You are talking to {user.login}. "
+                f"{reply_lang_line} "
                 "You cannot act directly: put any change you suggest in `proposals`. "
                 "Each proposal appears as a card under your answer, and they differ in what happens next: actions on a PR "
-                "(label, comment, rerun, close with an optional comment, ...; comment also targets issues, with target='issue' on GitLab) and configuration changes wait for the maintainer to approve the card; "
+                "(label, comment, rerun, run_ci, close with an optional comment, ...; comment also targets issues, with target='issue' on GitLab) and configuration changes wait for the maintainer to approve the card; "
+                "assign (change PR or issue assignees: add/remove/replace owner or reviewer) and exclude_reviewer (exclude or re-enable members in review recommendations) execute at once when the user has permission (otherwise they are refused with an explanation); "
+                "run_ci (schedule/start CI on a PR: adds the ci_gate label such as run-ci, reruns failed jobs, or proposes approving held fork runs, and can notify Feishu that CI is ready) checks that the user has permission (pr.assign, merge.schedule, or maintainer) before proposing the action card; "
                 "review and evaluate (score a PR's priority again, or every open PR's when number is empty, with "
                 "the repository's lessons as they are now) start at once; "
                 "change starts at once too: when the person asks for a change to a PR's code, "
@@ -1265,6 +1315,22 @@ async def _run_turn(
                     changes.append(change_id)
                 if problem:
                     notes.append(problem)
+                continue
+            if p.kind == "assign":
+                note = await _chat_assign(service, user, p, repos)
+                if note:
+                    notes.append(note)
+                continue
+            if p.kind == "exclude_reviewer":
+                note = await _chat_exclude_reviewer(service, user, p, repos)
+                if note:
+                    notes.append(note)
+                continue
+            if p.kind == "run_ci":
+                p_ids, note = await _chat_run_ci(service, user, p, repos)
+                created += p_ids
+                if note:
+                    notes.append(note)
                 continue
             if p.repo not in repos:
                 continue
@@ -1501,6 +1567,12 @@ async def _page_block(
         lines.append(
             "The maintainer is on the Settings page: requests here are about the "
             "service settings below unless they name a repository."
+        )
+    elif context.page == "roadmap":
+        lines.append(
+            "The maintainer is on the Task mainlines / PR Assignment hub (/roadmap). "
+            "Use `am-read /api/repos/<repo>/dispatch` for live PR assignments, unstaffed PRs, "
+            "team capacity/exclusions, and `am-read /api/repos/<repo>/mainlines` for Feishu plans and deliverables."
         )
     return "\n".join(lines)
 
@@ -2043,3 +2115,416 @@ async def _propose(
     record = await service.pipeline.submit(action, force_propose=True)
     proposal = await service.store.proposal_for_action(record.action.id)
     return [proposal.id] if proposal else []
+
+
+def _match_visible_repo(repo: str, repos: list[str]) -> str | None:
+    by_low = {r.lower(): r for r in repos}
+    return by_low.get((repo or "").strip().lower())
+
+
+async def _chat_assign(
+    service: Any, user: User, p: ProposedAction, repos: list[str]
+) -> str:
+    """Apply a PR or issue assignment change from chat after strict permission checks."""
+    matched = _match_visible_repo(p.repo, repos)
+    if not matched:
+        return f"You cannot see repository {p.repo!r}, so no assignment was changed."
+    if not p.number:
+        return "A PR or issue number is required to change assignments."
+    logins = [x.strip().lstrip("@") for x in p.logins if x and x.strip().lstrip("@")]
+    if not logins and p.assign_op != "replace":
+        return "No target user login was specified for assignment."
+
+    try:
+        await require_propose(service, user, matched)
+    except HTTPException as e:
+        return f"Permission denied: {e.detail}"
+
+    is_issue = p.target == "issue"
+    pr_role: Literal["owner", "reviewer"] = (
+        "owner" if p.assign_role == "owner" else "reviewer"
+    )
+    iss_role: IssueRole = "triager" if p.assign_role == "triager" else "owner"
+    existing_pr = (
+        await service.store.list_assignees(matched, p.number) if not is_issue else []
+    )
+    is_pr_owner = any(
+        a.role == "owner" and a.login.lower() == user.login.lower() for a in existing_pr
+    )
+    acc = await access_of(service, user, matched)
+    touches_others = p.assign_op == "replace" or any(
+        lg.lower() != user.login.lower() for lg in logins
+    )
+    if touches_others:
+        can_assign = acc.can(Grant.PR_ASSIGN) or (
+            not is_issue and pr_role == "reviewer" and is_pr_owner
+        )
+        if not can_assign:
+            return (
+                f"Permission denied: @{user.login} does not have `pr.assign` permission "
+                f"in {matched} to change others' assignments."
+            )
+
+    now = service.a.clock.now()
+    digest_cfg = await load_digest_config(service.store, matched)
+    lang = str(digest_cfg.get("language") or "zh")
+    chat_id = str(digest_cfg.get("chat_id") or "").strip() or None
+    profiles_by_low = {
+        mp.login.lower(): mp for mp in await service.store.list_member_dispatch(matched)
+    }
+
+    if is_issue:
+        if p.assign_op == "replace":
+            existing_iss = await service.store.list_issue_assignees(matched, p.number)
+            for ex in existing_iss:
+                if ex.role == iss_role:
+                    await service.store.remove_issue_assignee(
+                        matched, p.number, ex.login, iss_role
+                    )
+        if p.assign_op == "remove":
+            removed = 0
+            for lg in logins:
+                if await service.store.remove_issue_assignee(
+                    matched, p.number, lg, iss_role
+                ):
+                    removed += 1
+            await service.store.add_audit(
+                AuditEntry(
+                    kind="dispatch",
+                    repo=matched,
+                    actor=user.login,
+                    summary=f"chat removed {iss_role} {', '.join('@' + x for x in logins)} from issue #{p.number}",
+                )
+            )
+            return f"Updated {matched} issue #{p.number}: removed {removed} {iss_role} assignment(s)."
+
+        isnap = await service.store.get_issue_snapshot(matched, p.number)
+        title = isnap.title if isnap is not None else f"Issue #{p.number}"
+        for lg in logins:
+            await service.store.add_issue_assignee(
+                IssueAssignee(
+                    repo=matched,
+                    number=p.number,
+                    login=lg,
+                    role=iss_role,
+                    kind="claimed" if lg.lower() == user.login.lower() else "assigned",
+                    by=user.login,
+                    at=now,
+                )
+            )
+            if p.notify_feishu and service.a.feishu is not None:
+                prof = profiles_by_low.get(lg.lower())
+                card = build_feishu_assignment_card(
+                    matched,
+                    kind="issue",
+                    number=p.number,
+                    title=title,
+                    role=iss_role,
+                    assignee_login=lg,
+                    assigned_by=user.login,
+                    feishu_open_id=prof.feishu_open_id if prof else "",
+                    reason=p.summary,
+                    language=lang,
+                )
+                if prof and prof.feishu_open_id:
+                    try:
+                        await service.a.feishu.send_user_card(prof.feishu_open_id, card)
+                    except Exception:
+                        pass
+                try:
+                    await service.a.feishu.send_card(card, chat_id=chat_id)
+                except Exception:
+                    pass
+        await service.store.add_audit(
+            AuditEntry(
+                kind="dispatch",
+                repo=matched,
+                actor=user.login,
+                summary=f"chat {p.assign_op} {iss_role} {', '.join('@' + x for x in logins)} on issue #{p.number}",
+            )
+        )
+        return (
+            f"Updated {matched} issue #{p.number}: assigned "
+            f"{', '.join('@' + x for x in logins)} as {iss_role}."
+        )
+
+    # PR assignment
+    if p.assign_op == "replace":
+        for ex in existing_pr:
+            if ex.role == pr_role:
+                await service.store.remove_assignee(
+                    matched, p.number, ex.login, pr_role
+                )
+    if p.assign_op == "remove":
+        removed = 0
+        for lg in logins:
+            if await service.store.remove_assignee(matched, p.number, lg, pr_role):
+                removed += 1
+        await service.store.add_audit(
+            AuditEntry(
+                kind="dispatch",
+                repo=matched,
+                actor=user.login,
+                summary=f"chat removed {pr_role} {', '.join('@' + x for x in logins)} from PR #{p.number}",
+            )
+        )
+        return (
+            f"Updated {matched}#{p.number}: removed {removed} {pr_role} assignment(s)."
+        )
+
+    snap = await service.store.get_snapshot(matched, p.number)
+    title = snap.title if snap is not None else f"PR #{p.number}"
+    feishu_sent = 0
+    for lg in logins:
+        await service.store.add_assignee(
+            PrAssignee(
+                repo=matched,
+                number=p.number,
+                login=lg,
+                role=pr_role,
+                kind="claimed" if lg.lower() == user.login.lower() else "assigned",
+                by=user.login,
+                at=now,
+            )
+        )
+        if p.notify_feishu and service.a.feishu is not None:
+            prof = profiles_by_low.get(lg.lower())
+            card = build_feishu_assignment_card(
+                matched,
+                kind="pr",
+                number=p.number,
+                title=title,
+                role=pr_role,
+                assignee_login=lg,
+                assigned_by=user.login,
+                feishu_open_id=prof.feishu_open_id if prof else "",
+                reason=p.summary,
+                language=lang,
+            )
+            sent_one = False
+            if prof and prof.feishu_open_id:
+                try:
+                    if await service.a.feishu.send_user_card(prof.feishu_open_id, card):
+                        sent_one = True
+                except Exception:
+                    pass
+            try:
+                if await service.a.feishu.send_card(card, chat_id=chat_id):
+                    sent_one = True
+            except Exception:
+                pass
+            if sent_one:
+                feishu_sent += 1
+    await service.store.add_audit(
+        AuditEntry(
+            kind="dispatch",
+            repo=matched,
+            actor=user.login,
+            summary=f"chat {p.assign_op} {pr_role} {', '.join('@' + x for x in logins)} on PR #{p.number}",
+            data={"feishu_sent": feishu_sent},
+        )
+    )
+    suffix = " (Feishu notified)" if feishu_sent else ""
+    if not logins:
+        return f"Cleared {pr_role} assignments on {matched}#{p.number}."
+    return (
+        f"Updated {matched}#{p.number}: assigned {', '.join('@' + x for x in logins)} "
+        f"as {pr_role}{suffix}."
+    )
+
+
+async def _chat_exclude_reviewer(
+    service: Any, user: User, p: ProposedAction, repos: list[str]
+) -> str:
+    """Exclude or re-enable members from PR review recommendations (maintainer-gated)."""
+    matched = _match_visible_repo(p.repo, repos)
+    if not matched:
+        return f"You cannot see repository {p.repo!r}, so no reviewer exclusion was changed."
+    logins = [x.strip().lstrip("@") for x in p.logins if x and x.strip().lstrip("@")]
+    if not logins:
+        return "No member login was specified to exclude or re-enable."
+
+    profile = await service.profiles.active(matched)
+    only_self = len(logins) == 1 and logins[0].lower() == user.login.lower()
+    if only_self:
+        try:
+            await require_propose(service, user, matched)
+        except HTTPException as e:
+            return f"Permission denied: {e.detail}"
+    else:
+        if profile is None:
+            return f"{matched} has no active profile yet."
+        decision = await service.gate.check(matched, user.login, profile, person=True)
+        if not decision.allowed:
+            return f"Permission denied: {decision.reason}"
+
+    existing = {
+        mp.login.lower(): mp for mp in await service.store.list_member_dispatch(matched)
+    }
+    now = service.a.clock.now()
+    for lg in logins:
+        prev = existing.get(lg.lower())
+        prof = MemberDispatchProfile(
+            repo=matched,
+            login=prev.login if prev else lg,
+            weekly_review_cap=prev.weekly_review_cap if prev else 6,
+            weekly_owner_cap=prev.weekly_owner_cap if prev else 4,
+            ooo_until=prev.ooo_until if prev else None,
+            ooo_note=prev.ooo_note if prev else "",
+            focus_areas=list(prev.focus_areas) if prev else [],
+            feishu_open_id=prev.feishu_open_id if prev else "",
+            exclude_from_review=p.exclude,
+            exclude_reason=p.summary.strip()[:120] if p.exclude else "",
+            updated_by=user.login,
+            updated_at=now,
+        )
+        await service.store.save_member_dispatch(prof)
+
+    verb = "excluded from" if p.exclude else "re-enabled for"
+    await service.store.add_audit(
+        AuditEntry(
+            kind="dispatch",
+            repo=matched,
+            actor=user.login,
+            summary=f"chat {verb} review recommendations: {', '.join('@' + x for x in logins)}",
+        )
+    )
+    return (
+        f"Updated {matched}: {', '.join('@' + x for x in logins)} {verb} "
+        "PR review recommendations."
+    )
+
+
+async def _chat_run_ci(
+    service: Any, user: User, p: ProposedAction, repos: list[str]
+) -> tuple[list[str], str]:
+    """Propose starting/scheduling CI for a PR after checking user permissions."""
+    matched = _match_visible_repo(p.repo, repos)
+    if not matched:
+        return [], f"You cannot see repository {p.repo!r}, so CI was not scheduled."
+    if not p.number:
+        return [], "A PR number is required to schedule CI."
+    profile = await service.profiles.active(matched)
+    if profile is None:
+        return [], f"{matched} has no approved profile yet."
+
+    acc = await access_of(service, user, matched)
+    gate = await service.gate.check(matched, user.login, profile, person=True)
+    if not (acc.can(Grant.MERGE_SCHEDULE) or acc.can(Grant.PR_ASSIGN) or gate.allowed):
+        return (
+            [],
+            f"Permission denied: @{user.login} needs `pr.assign`, `merge.schedule`, "
+            f"or maintainer permission in {matched} to schedule CI.",
+        )
+
+    pr = await service.a.forge.get_pr(
+        matched, p.number
+    ) or await service.store.get_snapshot(matched, p.number)
+    if pr is None or pr.state != PrState.OPEN:
+        return [], f"{matched}#{p.number} is not an open PR."
+
+    prior = await load_prior_failure(service.store, matched, p.number)
+    plan = plan_run_ci(pr, profile.label_for("ci_gate"), profile.ci.start, prior=prior)
+    disc = f"chat-ci:{service.clock.now().timestamp()}"
+
+    actions: list[Action] = []
+    if plan.state == "approval":
+        actions.append(
+            make_action(
+                ActionKind.CI_APPROVE_RUN,
+                matched,
+                ApproveRunsPayload(run_ids=plan.approve_runs, workflows=plan.waiting),
+                number=pr.number,
+                head_sha=pr.head_sha,
+                discriminator=f"{disc}:approve",
+                rationale=f"CI approval requested by {user.login} in chat",
+                draft_for=user.login,
+                provenance=Provenance(requested_by=user.login),
+            )
+        )
+    elif plan.state == "gated":
+        actions.append(
+            make_action(
+                ActionKind.LABEL_CI_GATE,
+                matched,
+                LabelPayload(roles=["ci_gate"]),
+                number=pr.number,
+                head_sha=pr.head_sha,
+                discriminator=f"{disc}:gate",
+                rationale=f"Run CI requested by {user.login} in chat",
+                draft_for=user.login,
+                provenance=Provenance(requested_by=user.login),
+            )
+        )
+    elif plan.can_run and plan.reruns:
+        for run in plan.reruns:
+            actions.append(
+                make_action(
+                    ActionKind.CI_RERUN_FAILED,
+                    matched,
+                    RerunPayload(
+                        run_id=run.run_id,
+                        workflow=run.workflow,
+                        attempt=run.attempt,
+                        requested=True,
+                    ),
+                    number=pr.number,
+                    head_sha=pr.head_sha,
+                    discriminator=f"{disc}:{run.run_id}",
+                    rationale=f"Rerun CI requested by {user.login} in chat",
+                    draft_for=user.login,
+                    provenance=Provenance(requested_by=user.login),
+                )
+            )
+    else:
+        reason_map = {
+            "running": f"CI is already running on {matched}#{pr.number}.",
+            "passed": f"CI already passed on {matched}#{pr.number}.",
+            "none": f"No runnable CI workflow or gate label is pending on {matched}#{pr.number}.",
+        }
+        return [], reason_map.get(plan.state, f"CI cannot be started ({plan.state}).")
+
+    proposal_ids: list[str] = []
+    for act in actions:
+        rec = await service.pipeline.submit(act, force_propose=True)
+        prop = await service.store.proposal_for_action(rec.action.id)
+        if prop is not None:
+            proposal_ids.append(prop.id)
+
+    feishu_note = ""
+    if p.notify_feishu and service.a.feishu is not None:
+        digest_cfg = await load_digest_config(service.store, matched)
+        chat_id = str(digest_cfg.get("chat_id") or "").strip() or None
+        lang = str(digest_cfg.get("language") or "zh")
+        zh = lang.lower().startswith("zh")
+        ci_msg = p.summary.strip() or (
+            f"PR #{pr.number} ({pr.title}) 已就绪，可调度 CI（由 @{user.login} 发起）。"
+            if zh
+            else f"PR #{pr.number} ({pr.title}) is ready for CI scheduling (requested by @{user.login})."
+        )
+        card = {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "title": {
+                    "tag": "plain_text",
+                    "content": f"CI 调度通知 · PR #{pr.number}"
+                    if zh
+                    else f"CI Schedule Notice · PR #{pr.number}",
+                },
+                "template": "turquoise",
+            },
+            "elements": [{"tag": "markdown", "content": ci_msg}],
+        }
+        try:
+            if await service.a.feishu.send_card(card, chat_id=chat_id):
+                feishu_note = " Feishu group notified."
+        except Exception:
+            pass
+
+    if proposal_ids:
+        return (
+            proposal_ids,
+            f"Prepared CI scheduling proposal for {matched}#{pr.number} ({plan.state}); "
+            f"approve the card below to execute.{feishu_note}",
+        )
+    return [], f"CI scheduling action submitted for {matched}#{pr.number}.{feishu_note}"

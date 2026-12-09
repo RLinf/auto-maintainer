@@ -25,6 +25,7 @@ from ..domain.dispatch import (
     build_feishu_digest_card,
     category_reviewers_for,
     compute_dispatch_radar,
+    compute_module_affinities,
     compute_pr_court,
     compute_team_workload,
     recommend_assignees,
@@ -34,6 +35,7 @@ from ..domain.mainlines import FocusRatio, reconcile_roadmap
 from ..domain.ports import Store
 from ..domain.profile import RepoProfile
 from ..domain.review import ReviewState, classify_review_state
+from ..domain.run_ci import has_failing_ci
 from .base import Playbook, PlaybookContext, PlaybookResult
 from .classify import resolve_taxonomy
 from .mainline_sync import load_alignments
@@ -117,13 +119,20 @@ async def load_digest_config(store: Store, repo: str) -> dict[str, Any]:
             "chat_id": "",
             "cadence": "daily",
             "alert_on_sla": False,
+            "language": "zh",
+            "reply_language": "auto",
             "last_sent_at": None,
         }
+    lang = "en" if str(raw.get("language") or "").lower() == "en" else "zh"
+    rl = str(raw.get("reply_language") or "auto").lower()
+    reply_lang = rl if rl in ("auto", "zh", "en") else "auto"
     return {
         "enabled": bool(raw.get("enabled", False)),
         "chat_id": str(raw.get("chat_id") or ""),
         "cadence": "weekly" if raw.get("cadence") == "weekly" else "daily",
         "alert_on_sla": bool(raw.get("alert_on_sla", False)),
+        "language": lang,
+        "reply_language": reply_lang,
         "last_sent_at": raw.get("last_sent_at"),
     }
 
@@ -200,7 +209,8 @@ class DispatchPlanPlaybook(Playbook):
             ).state
             if rstate in NEEDS_REVIEW_STATES:
                 needs_review_nums.add(pr.number)
-            if any(c.failed for c in pr.checks):
+            ci_fail = has_failing_ci(pr, profile)
+            if ci_fail:
                 failing_ci_nums.add(pr.number)
             ev = pr_evals.get(pr.number)
             match = alignments.get(pr.number)
@@ -210,6 +220,7 @@ class DispatchPlanPlaybook(Playbook):
                 by_pr.get(pr.number, []),
                 tier=ev.tier if ev else None,
                 critical_path=bool(match and match.alignment == "critical_path"),
+                ci_failed=ci_fail,
                 now=now,
             )
 
@@ -450,7 +461,8 @@ class DispatchDigestTick(Playbook):
             ).state
             if rstate in NEEDS_REVIEW_STATES:
                 needs_review_nums.add(pr.number)
-            if any(c.failed for c in pr.checks):
+            ci_fail = has_failing_ci(pr, profile)
+            if ci_fail:
                 failing_ci_nums.add(pr.number)
             ev = pr_evals.get(pr.number)
             match = alignments.get(pr.number)
@@ -460,6 +472,7 @@ class DispatchDigestTick(Playbook):
                 by_pr.get(pr.number, []),
                 tier=ev.tier if ev else None,
                 critical_path=bool(match and match.alignment == "critical_path"),
+                ci_failed=ci_fail,
                 now=now,
             )
             courts[pr.number] = st
@@ -491,6 +504,10 @@ class DispatchDigestTick(Playbook):
             now=now,
         )
         ml_by_id = {m.id: m for m in roadmap.mainlines} if roadmap else {}
+        affinity = compute_module_affinities(
+            all_prs, pr_assignees=pr_assignees, classifications=cls_map, now=now
+        )
+        lang = str(cfg.get("language") or "zh")
         pr_sugs = {
             pr.number: recommend_assignees(
                 title=pr.title,
@@ -506,6 +523,13 @@ class DispatchDigestTick(Playbook):
                     else None
                 ),
                 exclude_logins={pr.author},
+                affinity=affinity,
+                category_id=(
+                    cls_map[pr.number].effective_category
+                    if pr.number in cls_map
+                    else None
+                ),
+                language=lang,
             )
             for pr in open_prs
         }
@@ -515,6 +539,7 @@ class DispatchDigestTick(Playbook):
                 paths=[],
                 workloads=workloads,
                 exclude_logins={iss.author},
+                language=lang,
             )
             for iss in open_issues
         }
@@ -550,6 +575,7 @@ class DispatchDigestTick(Playbook):
             court_counts=court_counts,
             sla_alerts=alerts,
             gaps_count=gaps_count,
+            language=lang,
         )
         chat_id = str(cfg.get("chat_id") or "").strip() or None
         ok = await ctx.feishu.send_card(card, chat_id=chat_id)

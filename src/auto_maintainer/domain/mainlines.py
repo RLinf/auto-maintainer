@@ -671,9 +671,7 @@ def reconcile_roadmap(
                 if num in open_pr_map:
                     d_open.append(num)
                     ml_open_prs.add(num)
-                    if num in failing_ci_nums or (
-                        snap is not None and snap.mergeable == Mergeable.CONFLICTING
-                    ):
+                    if num in failing_ci_nums:
                         d_failing.append(num)
                 elif snap is not None and snap.state == PrState.MERGED:
                     d_merged.append(num)
@@ -686,10 +684,15 @@ def reconcile_roadmap(
 
             # Determine live stage
             if d_open:
-                if d_failing:
-                    stage: DeliverableStage = "blocked"
-                elif any(n in needs_review_nums for n in d_open):
-                    stage = "in_review"
+                non_draft_open = [n for n in d_open if not open_pr_map[n].is_draft]
+                if any(n in needs_review_nums for n in d_open):
+                    stage: DeliverableStage = "in_review"
+                elif non_draft_open and all(
+                    n in failing_ci_nums
+                    or open_pr_map[n].mergeable == Mergeable.CONFLICTING
+                    for n in non_draft_open
+                ):
+                    stage = "blocked"
                 else:
                     stage = "in_progress"
                 if doc_kind == "done":
@@ -829,6 +832,15 @@ _STAGE_ZH: dict[str, str] = {
     "gap": "⚪ 未启动缺口",
 }
 
+_STAGE_EN: dict[str, str] = {
+    "done": "✅ Merged",
+    "in_review": "🔍 In review",
+    "in_progress": "🛠 In progress",
+    "blocked": "🔴 CI blocked",
+    "planned": "📋 Planned (Issue)",
+    "gap": "⚪ Gap",
+}
+
 
 def render_feishu_doc_feedback(
     repo: str,
@@ -844,27 +856,45 @@ def render_feishu_doc_feedback(
     workloads: Sequence[Mapping[str, Any]] = (),
     emergent_tasks: Sequence[Mapping[str, Any]] = (),
     updated_at_iso: str = "",
+    language: str = "zh",
 ) -> tuple[str, list[dict[str, str]]]:
     """Render live GitHub progress feedback tailored to a Feishu document's signals.
 
     Returns ``(markdown_block_text, structured_rows)`` for Docx, Bitable, and Sheets write-back.
     """
+    zh = language.lower().startswith("zh")
+    stage_map = _STAGE_ZH if zh else _STAGE_EN
     sigs = set(signals) or {"plan"}
     ts = updated_at_iso[:19].replace("T", " ") if updated_at_iso else ""
-    lines: list[str] = [f"更新时间: {ts} UTC · 仓库: {repo}"]
+    lines: list[str] = [
+        f"更新时间: {ts} UTC · 仓库: {repo}"
+        if zh
+        else f"Updated: {ts} UTC · Repo: {repo}"
+    ]
     rows: list[dict[str, str]] = []
 
     if "plan" in sigs:
         active = [s for s in summaries if s.status != "paused"]
         total_d = sum(s.total_deliverables for s in active)
         done_d = sum(s.done_deliverables for s in active)
-        lines.append(f"\n【版本规划进展】已完成 {done_d}/{total_d} 项交付")
+        lines.append(
+            f"\n【版本规划进展】已完成 {done_d}/{total_d} 项交付"
+            if zh
+            else f"\n[Version Plan Progress] {done_d}/{total_d} deliverables completed"
+        )
         for s in active[:8]:
-            gap_txt = f" · 未启动 {s.gap_count}" if s.gap_count else ""
-            blk_txt = f" · 阻塞 {s.blocker_count}" if s.blocker_count else ""
-            lines.append(
-                f"• [{s.priority}] {s.title}: {s.done_deliverables}/{s.total_deliverables} ({s.progress_pct}%) · 开放 PR {s.open_pr_count}{gap_txt}{blk_txt}"
-            )
+            if zh:
+                gap_txt = f" · 未启动 {s.gap_count}" if s.gap_count else ""
+                blk_txt = f" · 阻塞 {s.blocker_count}" if s.blocker_count else ""
+                lines.append(
+                    f"• [{s.priority}] {s.title}: {s.done_deliverables}/{s.total_deliverables} ({s.progress_pct}%) · 开放 PR {s.open_pr_count}{gap_txt}{blk_txt}"
+                )
+            else:
+                gap_txt = f" · {s.gap_count} gaps" if s.gap_count else ""
+                blk_txt = f" · {s.blocker_count} blocked" if s.blocker_count else ""
+                lines.append(
+                    f"• [{s.priority}] {s.title}: {s.done_deliverables}/{s.total_deliverables} ({s.progress_pct}%) · {s.open_pr_count} open PRs{gap_txt}{blk_txt}"
+                )
         if roadmap:
             for ml in roadmap.mainlines:
                 for d in ml.deliverables:
@@ -883,15 +913,17 @@ def render_feishu_doc_feedback(
                             if d.owner
                             else (d.owner_raw or "-"),
                             "文档状态": d.doc_status or "-",
-                            "GitHub实况": _STAGE_ZH.get(stage, stage),
+                            "GitHub实况": stage_map.get(stage, stage),
                             "联动建议": (prog.drift if prog and prog.drift else ""),
                             "更新时间": ts,
                         }
                     )
         if gaps:
             lines.append(
-                "未启动缺口: "
-                + "、".join(str(g.get("deliverable_title") or "") for g in gaps[:6])
+                ("未启动缺口: " if zh else "Unstarted gaps: ")
+                + ("、".join if zh else ", ".join)(
+                    str(g.get("deliverable_title") or "") for g in gaps[:6]
+                )
             )
 
     if "scrum" in sigs:

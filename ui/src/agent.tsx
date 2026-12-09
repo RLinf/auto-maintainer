@@ -47,7 +47,9 @@ export interface AgentContext {
 
 const PAGES: { path: string; page: string; label: string; icon: IconName }[] = [
   { path: "/", page: "home", label: "Home", icon: "home" },
+  { path: "/roadmap", page: "roadmap", label: "Task mainlines", icon: "compass" },
   { path: "/prs", page: "queue", label: "Pull requests", icon: "pr" },
+  { path: "/issues", page: "issues", label: "Issues", icon: "issue" },
   { path: "/repos", page: "repositories", label: "Repositories", icon: "repo" },
   { path: "/merge", page: "merge", label: "Merge schedule", icon: "merge" },
   { path: "/inbox", page: "proposals", label: "Approvals", icon: "inbox" },
@@ -55,6 +57,7 @@ const PAGES: { path: string; page: string; label: string; icon: IconName }[] = [
   { path: "/memory", page: "memory", label: "Memory", icon: "book" },
   { path: "/ci", page: "ci", label: "CI health", icon: "activity" },
   { path: "/agents", page: "agents", label: "Agents", icon: "cpu" },
+  { path: "/access", page: "access", label: "People & permissions", icon: "key" },
   { path: "/settings", page: "settings", label: "Settings", icon: "settings" },
   { path: "/service", page: "service", label: "Service", icon: "server" },
   { path: "/audit", page: "audit", label: "Audit log", icon: "shield" },
@@ -62,7 +65,7 @@ const PAGES: { path: string; page: string; label: string; icon: IconName }[] = [
   { path: "/guide/*", page: "guide", label: "Guide", icon: "compass" },
 ];
 
-export function routeContext(pathname: string): AgentContext {
+export function routeContext(pathname: string, search = ""): AgentContext {
   const pr = matchPath("/pr/:owner/:repo/:number", pathname);
   if (pr) {
     const repo = `${pr.params.owner}/${pr.params.repo}`;
@@ -75,7 +78,8 @@ export function routeContext(pathname: string): AgentContext {
     return { page: "repository", repo: name, number: null, label: name };
   }
   const page = PAGES.find((p) => matchPath({ path: p.path, end: true }, pathname)) ?? PAGES[0];
-  return { page: page.page, repo: null, number: null, label: page.label };
+  const scopedRepo = search ? new URLSearchParams(search).get("repo") : null;
+  return { page: page.page, repo: scopedRepo, number: null, label: scopedRepo ? `${page.label} · ${scopedRepo}` : page.label };
 }
 
 function contextIcon(c: AgentContext): IconName {
@@ -86,7 +90,14 @@ function contextIcon(c: AgentContext): IconName {
 
 const SUGGESTIONS: Record<string, string[]> = {
   home: ["What needs my attention today?", "Summarize what changed since yesterday", "Which PRs are blocked, and on what?"],
+  roadmap: [
+    "Reassign unstaffed PRs based on module contribution",
+    "Which PRs are ready to run CI?",
+    "Exclude inactive members from review recommendations",
+  ],
   queue: ["Which PRs should I review first, and why?", "Which PRs look ready to merge?", "Which PRs have gone stale?"],
+  issues: ["Which P0/P1 issues need an owner?", "Sync tracking issue progress with open PRs"],
+  access: ["Who has pr.assign and merge.schedule permissions?", "What does each role allow?"],
   merge: ["Why isn't the schedule moving?", "What merges next, and when?", "Which scheduled PRs wait for me?"],
   "merge-pr": ["Why is it where it is in the schedule?", "What would move it on?", "What has the schedule done with it so far?"],
   pr: ["Summarize this PR", "What are the risks in this change?", "Why does it have this priority?", "What should the review focus on?"],
@@ -165,7 +176,7 @@ interface Draft {
 
 export function AgentProvider({ children }: { children: ReactNode }) {
   const location = useLocation();
-  const fromRoute = useMemo(() => routeContext(location.pathname), [location.pathname]);
+  const fromRoute = useMemo(() => routeContext(location.pathname, location.search), [location.pathname, location.search]);
   const [override, setOverride] = useState<AgentContext | null>(null);
   const [isOpen, setOpen] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);

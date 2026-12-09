@@ -1,11 +1,12 @@
 // The command palette (Cmd/Ctrl+K): jump to any page, repository, or PR, run a command,
 // or hand the typed text to the agent.
 
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import type { Me } from "./api";
+import { api, type IssueRow, type Me } from "./api";
 import { useAgent } from "./agent";
-import { prPath } from "./components";
+import { issuePath, prPath } from "./components";
 import { usePrs, useRepos } from "./data";
 import { GROUPS, searchTopics } from "./guide";
 import { useLang, useT } from "./i18n";
@@ -64,6 +65,12 @@ export function CommandPalette({ open, onClose, commands, me }: { open: boolean;
   const { lang } = useLang();
   const prs = usePrs(open);
   const repos = useRepos(open);
+  const issues = useQuery({
+    queryKey: ["issues", "palette"],
+    queryFn: () => api.get<IssueRow[]>("/api/issues"),
+    enabled: open,
+    staleTime: 60_000,
+  });
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
   const input = useRef<HTMLInputElement>(null);
@@ -95,14 +102,23 @@ export function CommandPalette({ open, onClose, commands, me }: { open: boolean;
         label: p.title,
         sub: `${p.repo}#${p.number}${p.tier ? ` · ${p.tier}` : ""}`,
         icon: "pr" as IconName,
-        keywords: `${p.repo}#${p.number} #${p.number} ${p.author} ${p.labels.join(" ")}`,
+        keywords: `${p.repo}#${p.number} #${p.number} ${p.author} ${p.labels.join(" ")} ${p.assignees.map((a) => a.login).join(" ")} ${p.classification?.category_label ?? ""} ${p.classification?.topic_title ?? ""} ${p.mainline?.mainline_title ?? ""}`,
         run: go(prPath(p.repo, p.number)),
+      })),
+      ...(issues.data ?? []).map((iss) => ({
+        id: `issue:${iss.repo}#${iss.number}`,
+        group: "Issues",
+        label: iss.title,
+        sub: `${iss.repo}#${iss.number}${iss.tier ? ` · ${iss.tier}` : ""}`,
+        icon: "issue" as IconName,
+        keywords: `${iss.repo}#${iss.number} #${iss.number} ${iss.author} ${iss.labels.join(" ")}`,
+        run: go(issuePath(iss.repo, iss.number)),
       })),
     ];
     const scored = all
       .map((c) => ({ c, s: matches(`${c.label} ${c.sub ?? ""} ${c.keywords ?? ""}`, query) }))
       .filter((x) => x.s > 0);
-    const limits: Record<string, number> = { "Pull requests": query ? 8 : 5, Repositories: query ? 6 : 4 };
+    const limits: Record<string, number> = { "Pull requests": query ? 8 : 5, Issues: query ? 6 : 3, Repositories: query ? 6 : 4 };
     const counts: Record<string, number> = {};
     const out: Command[] = [];
     for (const { c } of query ? scored.sort((a, b) => b.s - a.s) : scored) {
@@ -129,10 +145,10 @@ export function CommandPalette({ open, onClose, commands, me }: { open: boolean;
         run: () => agent.open({ prompt: query.trim(), send: true }),
       });
     }
-    const order = ["Agent", "Commands", "Go to", "Pull requests", "Repositories", "Guide"];
+    const order = ["Agent", "Commands", "Go to", "Pull requests", "Issues", "Repositories", "Guide"];
     if (query.trim()) order.push(order.shift()!);
     return out.sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group));
-  }, [commands, prs.data, repos.data, me.repos, query, navigate, location, agent, t, lang]);
+  }, [commands, prs.data, issues.data, repos.data, me.repos, query, navigate, location, agent, t, lang]);
 
   useEffect(() => setIndex(0), [query]);
   useEffect(() => {
@@ -185,7 +201,10 @@ export function CommandPalette({ open, onClose, commands, me }: { open: boolean;
                   aria-selected={i === index}
                   data-index={i}
                   onMouseMove={() => setIndex(i)}
-                  onClick={() => run(c)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    run(c);
+                  }}
                 >
                   <Icon name={c.icon} />
                   <span className="truncate">{c.label}</span>

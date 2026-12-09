@@ -90,7 +90,7 @@ export default function QueuePage({ me }: { me: Me }) {
     search: (p) =>
       `${p.title} ${p.repo}#${p.number} #${p.number} ${p.labels.join(" ")} ${p.summary} ${p.mainline?.mainline_title ?? ""} ${p.mainline?.deliverable_title ?? ""} ${p.classification?.category_label ?? ""} ${p.classification?.category_id ?? ""} ${p.classification?.topic_title ?? ""} ${[p.author, ...p.assignees.map((a) => a.login)].map((l) => `${l} ${aliasOf(l) ?? ""}`).join(" ")}`,
     facets: [
-      { id: "mainline", label: t("Mainline"), values: (p) => (p.mainline ? `${p.mainline.mainline_priority} ${p.mainline.mainline_title}` : t("Off track")) },
+      { id: "mainline", label: t("Mainline"), values: (p) => (p.mainline ? p.mainline.mainline_title : t("Off track")) },
       { id: "category", label: t("Category"), values: (p) => p.classification?.category_label ?? t("Unclassified") },
       { id: "topic", label: t("Task"), values: (p) => p.classification?.topic_title ?? t("Standalone PRs") },
       { id: "tier", label: t("Priority"), values: (p) => p.tier ?? t("Not evaluated") },
@@ -121,7 +121,7 @@ export default function QueuePage({ me }: { me: Me }) {
       {
         id: "mainline",
         label: t("Mainline"),
-        value: (p) => (p.mainline ? `${p.mainline.mainline_priority} ${p.mainline.mainline_title}` : t("Off track")),
+        value: (p) => (p.mainline ? p.mainline.mainline_title : t("Off track")),
       },
       {
         id: "category",
@@ -210,7 +210,7 @@ export default function QueuePage({ me }: { me: Me }) {
               pr={p}
               onClick={
                 p.mainline
-                  ? () => list.toggleFacet("mainline", `${p.mainline!.mainline_priority} ${p.mainline!.mainline_title}`)
+                  ? () => list.toggleFacet("mainline", p.mainline!.mainline_title)
                   : p.classification
                     ? () => list.toggleFacet("category", p.classification!.category_label)
                     : undefined

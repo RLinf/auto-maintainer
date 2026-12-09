@@ -43,12 +43,13 @@ from .mainlines import (
 from .pr_taxonomy import PrClassification, PrTaxonomy
 from .records import PersonAlias, PrAssignee
 from .review import ReviewState
+from .run_ci import has_failing_ci
 from .scoring import Evaluation
-from .snapshot import IssueSnapshot, PrSnapshot
+from .snapshot import IssueSnapshot, Mergeable, PrSnapshot
 
 IssueRole = Literal["owner", "triager"]
 BallInCourt = Literal["triage", "reviewer", "author", "ci", "merge"]
-MemberLoadStatus = Literal["available", "busy", "overloaded", "ooo"]
+MemberLoadStatus = Literal["available", "busy", "overloaded", "ooo", "excluded"]
 SlaAlertKind = Literal[
     "unstaffed_pr",
     "review_overdue",
@@ -84,6 +85,8 @@ class MemberDispatchProfile(BaseModel):
     ooo_note: str = Field(default="", max_length=200)
     focus_areas: list[str] = Field(default_factory=list, max_length=20)
     feishu_open_id: str = Field(default="", max_length=120)
+    exclude_from_review: bool = False
+    exclude_reason: str = Field(default="", max_length=120)
     updated_by: str = ""
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -115,6 +118,8 @@ class MemberWorkload(BaseModel):
     ooo_until: str | None = None
     ooo_note: str = ""
     is_ooo: bool = False
+    exclude_from_review: bool = False
+    exclude_reason: str = ""
     weekly_review_cap: int = 6
     weekly_owner_cap: int = 4
     active_reviews: int = 0
@@ -219,6 +224,7 @@ def compute_pr_court(
     *,
     tier: str | None = None,
     critical_path: bool = False,
+    ci_failed: bool | None = None,
     now: datetime | None = None,
 ) -> PrCourtStatus:
     """Determine where the ball sits for one open PR and whether it breached SLA."""
@@ -226,31 +232,34 @@ def compute_pr_court(
     ref_time = pr.updated_at or pr.created_at or now
     waiting_hours = round(max(0.0, (now - ref_time).total_seconds() / 3600.0), 1)
     sla = _sla_hours(tier, critical_path)
-    failing = any(c.failed for c in pr.checks)
+    failing = has_failing_ci(pr) if ci_failed is None else ci_failed
     owners = [a.login for a in assignees if a.role == "owner"]
     reviewers = [a.login for a in assignees if a.role == "reviewer"]
 
     changes_requested = bool(pr.reviews and pr.reviews[-1].state == "CHANGES_REQUESTED")
     if (
         pr.is_draft
-        or pr.mergeable == "CONFLICTING"
         or review_state == ReviewState.DRAFT
         or (review_state == ReviewState.UP_TO_DATE and changes_requested)
     ):
         court: BallInCourt = "author"
         holders = [pr.author]
+    elif review_state != ReviewState.UP_TO_DATE:
+        if not assignees:
+            court = "triage"
+            holders = []
+        else:
+            court = "reviewer"
+            holders = reviewers or owners
+    elif pr.mergeable == Mergeable.CONFLICTING:
+        court = "author"
+        holders = [pr.author]
     elif failing:
         court = "ci"
         holders = [pr.author]
-    elif review_state == ReviewState.UP_TO_DATE:
+    else:
         court = "merge"
         holders = owners or reviewers or [pr.author]
-    elif not assignees:
-        court = "triage"
-        holders = []
-    else:
-        court = "reviewer"
-        holders = reviewers or owners
 
     overdue = court in ("triage", "reviewer", "ci") and waiting_hours >= sla
     return PrCourtStatus(
@@ -261,6 +270,125 @@ def compute_pr_court(
         overdue=overdue,
         holders=holders,
     )
+
+
+_BOT_LOGINS = frozenset(
+    {
+        "github-actions",
+        "dependabot",
+        "renovate",
+        "codecov",
+        "pre-commit-ci",
+        "copilot",
+        "mergify",
+        "kodiak-hq",
+    }
+)
+
+
+def is_bot_login(login: str) -> bool:
+    """Whether ``login`` looks like an automated bot account unsuitable for PR review."""
+    low = (login or "").strip().lower()
+    if not low:
+        return True
+    if low in _BOT_LOGINS:
+        return True
+    return low.endswith("[bot]") or low.endswith("-bot") or low.endswith("_bot")
+
+
+def _module_prefixes(path: str) -> list[tuple[str, float]]:
+    """Extract normalized module prefixes from a file path with specificity weights."""
+    parts = [p for p in path.strip().strip("/").split("/") if p]
+    if len(parts) <= 1:
+        return []
+    dirs = parts[:-1]
+    out: list[tuple[str, float]] = []
+    if len(dirs) >= 3:
+        out.append(("/".join(dirs[:3]).lower(), 1.0))
+    if len(dirs) >= 2:
+        out.append(("/".join(dirs[:2]).lower(), 0.7))
+    out.append((dirs[0].lower(), 0.35))
+    return out
+
+
+class ModuleAffinityIndex:
+    """Precomputed historical contribution and review affinity per user and module."""
+
+    def __init__(self) -> None:
+        # login_low -> {module_prefix -> weighted_score}
+        self.contrib_score: dict[str, dict[str, float]] = {}
+        self.contrib_prs: dict[str, dict[str, int]] = {}
+        self.review_score: dict[str, dict[str, float]] = {}
+        self.review_prs: dict[str, dict[str, int]] = {}
+        self.category_reviews: dict[str, dict[str, int]] = {}
+        self.active_logins: dict[str, str] = {}
+
+
+def compute_module_affinities(
+    all_prs: Sequence[PrSnapshot],
+    *,
+    pr_assignees: Sequence[PrAssignee] = (),
+    classifications: Mapping[int, PrClassification] | None = None,
+    now: datetime | None = None,
+) -> ModuleAffinityIndex:
+    """Build module contribution & review affinity index from cached PR snapshots."""
+    now = now or utc_now()
+    idx = ModuleAffinityIndex()
+    cls_map = classifications or {}
+    assignees_by_pr: dict[int, list[PrAssignee]] = {}
+    for a in pr_assignees:
+        assignees_by_pr.setdefault(a.number, []).append(a)
+
+    for pr in all_prs:
+        # Collect unique modules touched by this PR with max specificity weight per module
+        pr_mods: dict[str, float] = {}
+        for f in pr.files:
+            for mod, w in _module_prefixes(f.path):
+                if w > pr_mods.get(mod, 0.0):
+                    pr_mods[mod] = w
+
+        ref_t = pr.updated_at or pr.created_at or now
+        age_days = max(0.0, (now - ref_t).total_seconds() / 86400.0)
+        recency = 1.5 if age_days <= 90.0 else (1.0 if age_days <= 240.0 else 0.6)
+        state_str = str(pr.state.value if hasattr(pr.state, "value") else pr.state)
+        merged_w = 1.8 if state_str.upper() == "MERGED" else 1.0
+
+        author_low = pr.author.lower()
+        if pr.author and not is_bot_login(pr.author):
+            idx.active_logins.setdefault(author_low, pr.author)
+            c_scores = idx.contrib_score.setdefault(author_low, {})
+            c_counts = idx.contrib_prs.setdefault(author_low, {})
+            for mod, mw in pr_mods.items():
+                c_scores[mod] = c_scores.get(mod, 0.0) + mw * recency * merged_w
+                c_counts[mod] = c_counts.get(mod, 0) + 1
+
+        # Distinct human reviewers from actual PR reviews and recorded assignees
+        reviewers: dict[str, str] = {}
+        for rev in pr.reviews:
+            if rev.author and not is_bot_login(rev.author):
+                rlow = rev.author.lower()
+                if rlow != author_low:
+                    reviewers[rlow] = rev.author
+        for a in assignees_by_pr.get(pr.number, ()):
+            if a.login and not is_bot_login(a.login):
+                rlow = a.login.lower()
+                if rlow != author_low:
+                    reviewers.setdefault(rlow, a.login)
+
+        cls = cls_map.get(pr.number)
+        cat_id = cls.effective_category if cls is not None else None
+        for rlow, disp in reviewers.items():
+            idx.active_logins.setdefault(rlow, disp)
+            r_scores = idx.review_score.setdefault(rlow, {})
+            r_counts = idx.review_prs.setdefault(rlow, {})
+            for mod, mw in pr_mods.items():
+                r_scores[mod] = r_scores.get(mod, 0.0) + mw * recency
+                r_counts[mod] = r_counts.get(mod, 0) + 1
+            if cat_id:
+                rc = idx.category_reviews.setdefault(rlow, {})
+                rc[cat_id] = rc.get(cat_id, 0) + 1
+
+    return idx
 
 
 def compute_team_workload(
@@ -275,7 +403,7 @@ def compute_team_workload(
     aliases: Sequence[PersonAlias] = (),
     now: datetime | None = None,
 ) -> list[MemberWorkload]:
-    """Build per-member capacity, active load, and OOO status."""
+    """Build per-member capacity, active load, OOO, and review-exclusion status."""
     now = now or utc_now()
     today_iso = now.date().isoformat()
 
@@ -331,6 +459,13 @@ def compute_team_workload(
         own_cap = prof.weekly_owner_cap if prof else 4
         ooo_until = prof.ooo_until if prof else None
         is_ooo = bool(ooo_until and ooo_until >= today_iso)
+        is_bot = is_bot_login(disp)
+        excluded = (
+            bool(prof.exclude_from_review) if prof is not None else False
+        ) or is_bot
+        exclude_reason = (prof.exclude_reason if prof else "") or (
+            "bot" if is_bot else ""
+        )
 
         active_rev = len(reviews_by_low.get(low, ()))
         waiting_rev = len(waiting_reviews_by_low.get(low, ()))
@@ -345,8 +480,10 @@ def compute_team_workload(
         )
         load_ratio = round((rev_ratio + own_ratio) / 2.0, 2)
 
-        if is_ooo:
-            status: MemberLoadStatus = "ooo"
+        if excluded:
+            status: MemberLoadStatus = "excluded"
+        elif is_ooo:
+            status = "ooo"
         elif load_ratio >= 1.0 or (rev_cap > 0 and active_rev >= rev_cap):
             status = "overloaded"
         elif load_ratio >= 0.7:
@@ -365,6 +502,8 @@ def compute_team_workload(
                 ooo_until=ooo_until,
                 ooo_note=prof.ooo_note if prof else "",
                 is_ooo=is_ooo,
+                exclude_from_review=excluded,
+                exclude_reason=exclude_reason,
                 weekly_review_cap=rev_cap,
                 weekly_owner_cap=own_cap,
                 active_reviews=active_rev,
@@ -376,7 +515,13 @@ def compute_team_workload(
             )
         )
 
-    status_rank = {"overloaded": 0, "busy": 1, "available": 2, "ooo": 3}
+    status_rank = {
+        "overloaded": 0,
+        "busy": 1,
+        "available": 2,
+        "ooo": 3,
+        "excluded": 4,
+    }
     out.sort(key=lambda w: (status_rank[w.status], -w.load_ratio, w.login.lower()))
     return out
 
@@ -398,42 +543,116 @@ def recommend_assignees(
     category_reviewers: Sequence[str] = (),
     mainline_owner: str | None = None,
     exclude_logins: set[str] | frozenset[str] = frozenset(),
+    affinity: ModuleAffinityIndex | None = None,
+    category_id: str | None = None,
+    code_owners: Sequence[str] = (),
+    language: str = "en",
     limit: int = 3,
 ) -> list[AssigneeSuggestion]:
-    """Rank up to ``limit`` team members by domain fit minus current workload."""
+    """Rank up to ``limit`` team members by module affinity, domain fit, and live load."""
     excluded = {x.lower() for x in exclude_logins if x}
     cat_revs = {x.lower() for x in category_reviewers if x}
+    owners_set = {x.lower().lstrip("@") for x in code_owners if x}
     ml_owner_low = mainline_owner.lower() if mainline_owner else ""
     title_low = title.lower()
+    zh = language.lower().startswith("zh")
+
+    # Deduplicate target modules of this PR with their specificity weights
+    target_mods: dict[str, float] = {}
+    for p in paths:
+        for mod, mw in _module_prefixes(p):
+            if mw > target_mods.get(mod, 0.0):
+                target_mods[mod] = mw
 
     scored: list[AssigneeSuggestion] = []
     for w in workloads:
         low = w.login.lower()
-        if low in excluded or w.is_ooo:
+        if (
+            low in excluded
+            or w.is_ooo
+            or w.exclude_from_review
+            or is_bot_login(w.login)
+        ):
             continue
         score = 10.0
         reasons: list[str] = []
 
-        if any(_matches_area(paths, title_low, a) for a in w.areas):
-            score += 35.0
-            reasons.append("area match")
-        if low in cat_revs:
+        # 1. Historical review & contribution affinity on the exact touched modules
+        if affinity is not None and target_mods:
+            r_scores = affinity.review_score.get(low, {})
+            r_counts = affinity.review_prs.get(low, {})
+            best_rev_mod = ""
+            best_rev_val = 0.0
+            for mod, mw in target_mods.items():
+                val = r_scores.get(mod, 0.0) * mw
+                if val > best_rev_val:
+                    best_rev_val = val
+                    best_rev_mod = mod
+            if best_rev_val > 0 and best_rev_mod:
+                score += min(45.0, round(best_rev_val * 10.0, 1))
+                cnt = r_counts.get(best_rev_mod, 1)
+                reasons.append(
+                    f"审过 {best_rev_mod} ({cnt}次)"
+                    if zh
+                    else f"reviewed {best_rev_mod} ({cnt}x)"
+                )
+
+            c_scores = affinity.contrib_score.get(low, {})
+            c_counts = affinity.contrib_prs.get(low, {})
+            best_con_mod = ""
+            best_con_val = 0.0
+            for mod, mw in target_mods.items():
+                val = c_scores.get(mod, 0.0) * mw
+                if val > best_con_val:
+                    best_con_val = val
+                    best_con_mod = mod
+            if best_con_val > 0 and best_con_mod:
+                score += min(40.0, round(best_con_val * 7.0, 1))
+                cnt = c_counts.get(best_con_mod, 1)
+                reasons.append(
+                    f"贡献过 {best_con_mod} ({cnt} PR)"
+                    if zh
+                    else f"contributed to {best_con_mod} ({cnt} PRs)"
+                )
+
+        # 2. Same-category historical reviews
+        if affinity is not None and category_id:
+            cat_cnt = affinity.category_reviews.get(low, {}).get(category_id, 0)
+            if cat_cnt > 0:
+                score += min(24.0, cat_cnt * 6.0)
+                reasons.append(
+                    f"同类评审 {cat_cnt}次" if zh else f"{cat_cnt} similar reviews"
+                )
+
+        # 3. Static domain & CODEOWNERS signals
+        if low in owners_set:
             score += 30.0
-            reasons.append("category reviewer")
+            reasons.append("CODEOWNERS")
+        if any(_matches_area(paths, title_low, a) for a in w.areas):
+            score += 30.0
+            reasons.append("负责模块" if zh else "area match")
+        if low in cat_revs:
+            score += 25.0
+            reasons.append("分类评审人" if zh else "category reviewer")
         if any(_matches_area(paths, title_low, a) for a in w.focus_areas):
             score += 20.0
-            reasons.append("focus area")
+            reasons.append("关注领域" if zh else "focus area")
         if ml_owner_low and low == ml_owner_low:
-            score += 15.0
-            reasons.append("mainline owner")
+            score += 12.0
+            reasons.append("主线负责人" if zh else "mainline owner")
 
-        penalty = round(w.load_ratio * 35.0, 1)
+        # 4. Workload penalty to spread reviews across qualified teammates
+        penalty = round(w.load_ratio * 35.0 + w.active_reviews * 1.5, 1)
         if w.status == "overloaded":
-            penalty += 20.0
+            penalty += 25.0
         score = round(score - penalty, 1)
 
-        load_txt = f"{w.active_reviews}/{w.weekly_review_cap} reviews"
-        reason = " · ".join(reasons + [load_txt]) if reasons else load_txt
+        load_txt = (
+            f"在审 {w.active_reviews}/{w.weekly_review_cap}"
+            if zh
+            else f"{w.active_reviews}/{w.weekly_review_cap} reviews"
+        )
+        reason = " · ".join(reasons[:2] + [load_txt]) if reasons else load_txt
         scored.append(
             AssigneeSuggestion(
                 login=w.login,
@@ -716,45 +935,84 @@ def render_digest_markdown(
     sla_alerts: Sequence[SlaAlert],
     gaps_count: int,
     dashboard_url: str = "",
+    language: str = "en",
 ) -> str:
     """Render a clean Markdown digest shared between UI preview and Feishu card."""
+    zh = language.lower().startswith("zh")
     total_open = max(focus_ratio.total_open, 1)
     aligned_pct = round(
         ((focus_ratio.critical_path + focus_ratio.on_track) / total_open) * 100
     )
-    lines: list[str] = [
-        f"**Repository:** `{repo}`",
-        (
-            f"**PR Focus:** {aligned_pct}% aligned "
-            f"({focus_ratio.critical_path} critical · {focus_ratio.on_track} on-track · {focus_ratio.off_track} off-track)"
-        ),
-        (
-            f"**Pipeline:** Triage `{court_counts.get('triage', 0)}` · "
-            f"Review `{court_counts.get('reviewer', 0)}` · "
-            f"CI `{court_counts.get('ci', 0)}` · "
-            f"Merge `{court_counts.get('merge', 0)}`"
-        ),
-    ]
+    if zh:
+        lines: list[str] = [
+            f"**仓库：** `{repo}`",
+            (
+                f"**PR 主线聚焦度：** {aligned_pct}% 主线对齐 "
+                f"（关键路径 {focus_ratio.critical_path} · 主线内 {focus_ratio.on_track} · 非主线 {focus_ratio.off_track}）"
+            ),
+            (
+                f"**流转状态：** 待分诊 `{court_counts.get('triage', 0)}` · "
+                f"待评审 `{court_counts.get('reviewer', 0)}` · "
+                f"待作者 `{court_counts.get('author', 0)}` · "
+                f"CI 阻塞 `{court_counts.get('ci', 0)}` · "
+                f"可合入 `{court_counts.get('merge', 0)}`"
+            ),
+        ]
+    else:
+        lines = [
+            f"**Repository:** `{repo}`",
+            (
+                f"**PR Focus:** {aligned_pct}% aligned "
+                f"({focus_ratio.critical_path} critical · {focus_ratio.on_track} on-track · {focus_ratio.off_track} off-track)"
+            ),
+            (
+                f"**Pipeline:** Triage `{court_counts.get('triage', 0)}` · "
+                f"Review `{court_counts.get('reviewer', 0)}` · "
+                f"Author `{court_counts.get('author', 0)}` · "
+                f"CI `{court_counts.get('ci', 0)}` · "
+                f"Merge `{court_counts.get('merge', 0)}`"
+            ),
+        ]
     active = [s for s in summaries if s.status == "active"]
     if active:
-        lines.append("\n**Active Mainlines:**")
+        lines.append("\n**进行中的任务主线：**" if zh else "\n**Active Mainlines:**")
         for s in active[:6]:
-            gap_txt = f" · {s.gap_count} gaps" if s.gap_count else ""
-            lines.append(
-                f"- **[{s.priority}] {s.title}**: {s.done_deliverables}/{s.total_deliverables} ({s.progress_pct}%) · {s.open_pr_count} open PRs{gap_txt}"
-            )
+            if zh:
+                gap_txt = f" · 缺口 {s.gap_count}" if s.gap_count else ""
+                lines.append(
+                    f"- **[{s.priority}] {s.title}**：已完成 {s.done_deliverables}/{s.total_deliverables} ({s.progress_pct}%) · 开放 PR {s.open_pr_count}{gap_txt}"
+                )
+            else:
+                gap_txt = f" · {s.gap_count} gaps" if s.gap_count else ""
+                lines.append(
+                    f"- **[{s.priority}] {s.title}**: {s.done_deliverables}/{s.total_deliverables} ({s.progress_pct}%) · {s.open_pr_count} open PRs{gap_txt}"
+                )
     if sla_alerts:
-        lines.append(f"\n**SLA Alerts ({len(sla_alerts)}):**")
+        lines.append(
+            f"\n**SLA 预警 ({len(sla_alerts)})：**"
+            if zh
+            else f"\n**SLA Alerts ({len(sla_alerts)}):**"
+        )
         for al in sla_alerts[:5]:
             badge = "🔴" if al.severity == "critical" else "🟡"
             rec = f" → @{al.recommended_assignee}" if al.recommended_assignee else ""
             lines.append(f"- {badge} {al.summary}{rec}")
     elif gaps_count > 0:
-        lines.append(f"\n**Roadmap Gaps:** {gaps_count} unstarted deliverable(s).")
+        lines.append(
+            f"\n**规划缺口：** {gaps_count} 项交付物尚未启动。"
+            if zh
+            else f"\n**Roadmap Gaps:** {gaps_count} unstarted deliverable(s)."
+        )
     else:
-        lines.append("\n✅ No SLA breaches detected.")
+        lines.append(
+            "\n✅ 当前无 SLA 超时告警。" if zh else "\n✅ No SLA breaches detected."
+        )
     if dashboard_url:
-        lines.append(f"\n[Open Task Center]({dashboard_url})")
+        lines.append(
+            f"\n[打开任务管理中心]({dashboard_url})"
+            if zh
+            else f"\n[Open Task Center]({dashboard_url})"
+        )
     return "\n".join(lines)
 
 
@@ -767,8 +1025,10 @@ def build_feishu_digest_card(
     sla_alerts: Sequence[SlaAlert],
     gaps_count: int,
     dashboard_url: str = "",
+    language: str = "en",
 ) -> dict[str, Any]:
     """Build a Feishu Interactive Card for daily/weekly task center digest."""
+    zh = language.lower().startswith("zh")
     has_crit = any(a.severity == "critical" for a in sla_alerts)
     template = "red" if has_crit else ("orange" if sla_alerts else "blue")
     md = render_digest_markdown(
@@ -779,11 +1039,13 @@ def build_feishu_digest_card(
         sla_alerts=sla_alerts,
         gaps_count=gaps_count,
         dashboard_url=dashboard_url,
+        language=language,
     )
+    title = f"任务中心进展简报 · {repo}" if zh else f"Task Center Digest · {repo}"
     return {
         "config": {"wide_screen_mode": True},
         "header": {
-            "title": {"tag": "plain_text", "content": f"Task Center Digest · {repo}"},
+            "title": {"tag": "plain_text", "content": title},
             "template": template,
         },
         "elements": [{"tag": "markdown", "content": md}],
@@ -791,29 +1053,59 @@ def build_feishu_digest_card(
 
 
 def build_feishu_sla_alert_card(
-    repo: str, alerts: Sequence[SlaAlert], *, dashboard_url: str = ""
+    repo: str,
+    alerts: Sequence[SlaAlert],
+    *,
+    dashboard_url: str = "",
+    language: str = "en",
 ) -> dict[str, Any]:
     """Build a focused Feishu Interactive Card for urgent SLA alerts."""
-    lines = [f"**{len(alerts)} active SLA alert(s) in `{repo}`:**"]
+    zh = language.lower().startswith("zh")
+    lines = [
+        f"**`{repo}` 当前有 {len(alerts)} 条 SLA 阻塞预警：**"
+        if zh
+        else f"**{len(alerts)} active SLA alert(s) in `{repo}`:**"
+    ]
     for al in alerts[:8]:
         badge = "🔴" if al.severity == "critical" else "🟡"
-        holders = (
-            f" (holders: {', '.join('@' + h for h in al.holders)})"
-            if al.holders
-            else ""
-        )
-        rec = (
-            f" · suggested: @{al.recommended_assignee}"
-            if al.recommended_assignee
-            else ""
-        )
+        if zh:
+            holders = (
+                f"（当前责任人：{', '.join('@' + h for h in al.holders)}）"
+                if al.holders
+                else ""
+            )
+            rec = (
+                f" · 建议指派：@{al.recommended_assignee}"
+                if al.recommended_assignee
+                else ""
+            )
+        else:
+            holders = (
+                f" (holders: {', '.join('@' + h for h in al.holders)})"
+                if al.holders
+                else ""
+            )
+            rec = (
+                f" · suggested: @{al.recommended_assignee}"
+                if al.recommended_assignee
+                else ""
+            )
         lines.append(f"- {badge} **{al.title}** — {al.summary}{holders}{rec}")
     if dashboard_url:
-        lines.append(f"\n[Open SLA Radar]({dashboard_url})")
+        lines.append(
+            f"\n[查看 SLA 雷达]({dashboard_url})"
+            if zh
+            else f"\n[Open SLA Radar]({dashboard_url})"
+        )
     return {
         "config": {"wide_screen_mode": True},
         "header": {
-            "title": {"tag": "plain_text", "content": f"SLA Radar Alert · {repo}"},
+            "title": {
+                "tag": "plain_text",
+                "content": f"SLA 瓶颈告警 · {repo}"
+                if zh
+                else f"SLA Radar Alert · {repo}",
+            },
             "template": "red"
             if any(a.severity == "critical" for a in alerts)
             else "orange",
@@ -833,28 +1125,41 @@ def build_feishu_assignment_card(
     assigned_by: str,
     feishu_open_id: str = "",
     reason: str = "",
+    language: str = "en",
 ) -> dict[str, Any]:
     """Build a concise Feishu notification card when a task is dispatched."""
+    zh = language.lower().startswith("zh")
     mention = (
         f'<at id="{feishu_open_id}"></at> (@{assignee_login})'
         if feishu_open_id
         else f"**@{assignee_login}**"
     )
     prefix = "PR" if kind == "pr" else "Issue"
-    lines = [
-        f"{mention} was assigned as **{role}** on **{repo} {prefix} #{number}**",
-        f"**Title:** {title}",
-        f"**Dispatched by:** @{assigned_by}",
-    ]
-    if reason:
-        lines.append(f"**Note:** {reason}")
+    if zh:
+        role_zh = {"owner": "负责人", "reviewer": "审阅者", "triager": "分诊人"}.get(
+            role, role
+        )
+        lines = [
+            f"{mention} 已被指派为 **{repo} {prefix} #{number}** 的 **{role_zh}**",
+            f"**标题：** {title}",
+            f"**指派人：** @{assigned_by}",
+        ]
+        if reason:
+            lines.append(f"**说明：** {reason}")
+        header_title = f"任务指派通知 · {prefix} #{number}"
+    else:
+        lines = [
+            f"{mention} was assigned as **{role}** on **{repo} {prefix} #{number}**",
+            f"**Title:** {title}",
+            f"**Dispatched by:** @{assigned_by}",
+        ]
+        if reason:
+            lines.append(f"**Note:** {reason}")
+        header_title = f"Task Dispatched · {prefix} #{number}"
     return {
         "config": {"wide_screen_mode": True},
         "header": {
-            "title": {
-                "tag": "plain_text",
-                "content": f"Task Dispatched · {prefix} #{number}",
-            },
+            "title": {"tag": "plain_text", "content": header_title},
             "template": "indigo",
         },
         "elements": [{"tag": "markdown", "content": "\n".join(lines)}],
@@ -868,44 +1173,73 @@ def build_feishu_personal_progress_card(
     desk: MyDeskView,
     merged_deliverables: Sequence[str] = (),
     dashboard_url: str = "",
+    language: str = "zh",
 ) -> dict[str, Any]:
     """Build a direct Feishu DM card with one member's active reviews, blockers, and progress."""
-    lines: list[str] = [f"**@{login}** 在 `{repo}` 的实时任务进展与待办："]
-    if desk.blocking_others:
-        lines.append(f"\n**待你审阅 ({len(desk.blocking_others)}):**")
-        for p in desk.blocking_others[:6]:
-            overdue = " 🔴超时" if p.overdue else ""
+    zh = language.lower().startswith("zh")
+    if zh:
+        lines: list[str] = [f"**@{login}** 在 `{repo}` 的实时任务进展与待办："]
+        if desk.blocking_others:
+            lines.append(f"\n**待你审阅 ({len(desk.blocking_others)}):**")
+            for p in desk.blocking_others[:6]:
+                overdue = " 🔴超时" if p.overdue else ""
+                lines.append(
+                    f"- PR #{p.number} {p.title[:65]}（已等 {int(p.waiting_hours)}h{overdue}）"
+                )
+        if desk.my_prs_need_action:
             lines.append(
-                f"- PR #{p.number} {p.title[:65]}（已等 {int(p.waiting_hours)}h{overdue}）"
+                f"\n**你的 PR 待处理 / CI 阻塞 ({len(desk.my_prs_need_action)}):**"
             )
-    if desk.my_prs_need_action:
-        lines.append(
-            f"\n**你的 PR 待处理 / CI 阻塞 ({len(desk.my_prs_need_action)}):**"
-        )
-        for p in desk.my_prs_need_action[:6]:
-            lines.append(f"- PR #{p.number} {p.title[:65]}（状态: {p.court}）")
-    if desk.ready_to_land:
-        lines.append(f"\n**就绪待合入 ({len(desk.ready_to_land)}):**")
-        for p in desk.ready_to_land[:4]:
-            lines.append(f"- ✅ PR #{p.number} {p.title[:65]}")
-    if merged_deliverables:
-        lines.append("\n**名下已合入可结项任务:**")
-        for title in merged_deliverables[:5]:
-            lines.append(f"- 🎉 {title}")
-    if len(lines) == 1:
-        lines.append("\n✅ 当前名下无阻塞或待处理 PR。")
-    if dashboard_url:
-        lines.append(f"\n[前往项目管理中心]({dashboard_url})")
+            for p in desk.my_prs_need_action[:6]:
+                lines.append(f"- PR #{p.number} {p.title[:65]}（状态: {p.court}）")
+        if desk.ready_to_land:
+            lines.append(f"\n**就绪待合入 ({len(desk.ready_to_land)}):**")
+            for p in desk.ready_to_land[:4]:
+                lines.append(f"- ✅ PR #{p.number} {p.title[:65]}")
+        if merged_deliverables:
+            lines.append("\n**名下已合入可结项任务:**")
+            for title in merged_deliverables[:5]:
+                lines.append(f"- 🎉 {title}")
+        if len(lines) == 1:
+            lines.append("\n✅ 当前名下无阻塞或待处理 PR。")
+        if dashboard_url:
+            lines.append(f"\n[前往项目管理中心]({dashboard_url})")
+        header_title = f"个人进展与待办提醒 · {repo}"
+    else:
+        lines = [f"**@{login}** live progress & action items in `{repo}`:"]
+        if desk.blocking_others:
+            lines.append(f"\n**Waiting on your review ({len(desk.blocking_others)}):**")
+            for p in desk.blocking_others[:6]:
+                overdue = " 🔴overdue" if p.overdue else ""
+                lines.append(
+                    f"- PR #{p.number} {p.title[:65]} ({int(p.waiting_hours)}h{overdue})"
+                )
+        if desk.my_prs_need_action:
+            lines.append(
+                f"\n**Your PRs needing action ({len(desk.my_prs_need_action)}):**"
+            )
+            for p in desk.my_prs_need_action[:6]:
+                lines.append(f"- PR #{p.number} {p.title[:65]} ({p.court})")
+        if desk.ready_to_land:
+            lines.append(f"\n**Ready to merge ({len(desk.ready_to_land)}):**")
+            for p in desk.ready_to_land[:4]:
+                lines.append(f"- ✅ PR #{p.number} {p.title[:65]}")
+        if merged_deliverables:
+            lines.append("\n**Merged deliverables ready to close:**")
+            for title in merged_deliverables[:5]:
+                lines.append(f"- 🎉 {title}")
+        if len(lines) == 1:
+            lines.append("\n✅ No blocking PRs or overdue items right now.")
+        if dashboard_url:
+            lines.append(f"\n[Open Project Hub]({dashboard_url})")
+        header_title = f"Personal Progress & Reminders · {repo}"
     has_urgent = any(p.overdue for p in desk.blocking_others) or any(
         p.court == "ci" for p in desk.my_prs_need_action
     )
     return {
         "config": {"wide_screen_mode": True},
         "header": {
-            "title": {
-                "tag": "plain_text",
-                "content": f"个人进展与待办提醒 · {repo}",
-            },
+            "title": {"tag": "plain_text", "content": header_title},
             "template": "orange" if has_urgent else "blue",
         },
         "elements": [{"tag": "markdown", "content": "\n".join(lines)}],

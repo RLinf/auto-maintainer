@@ -91,7 +91,6 @@ export function ProjectBadge({
 
   const inner = (
     <>
-      {ml && ml.mainline_priority === "P0" && <span className="ml-badge-prio">P0</span>}
       <span className="cat-dot" aria-hidden="true" />
       <span className="ml-badge-label">{label}</span>
     </>
@@ -233,7 +232,7 @@ export const STAGE_LABEL: Record<DeliverableStage, string> = {
   planned: "Planned",
   in_progress: "In progress",
   in_review: "In review",
-  blocked: "Blocked",
+  blocked: "CI blocked",
   done: "Done",
 };
 
@@ -268,7 +267,7 @@ export function MainlineBadge({
   const t = useT();
   const isCritical = m.alignment === "critical_path";
   const tipParts = [
-    `${m.mainline_priority} · ${m.mainline_title}`,
+    `${t(`Track ${m.mainline_priority}`)} · ${m.mainline_title}`,
     m.deliverable_title ? `${t("Deliverable")}: ${m.deliverable_title}` : undefined,
     t(ALIGNMENT_LABEL[m.alignment]),
     m.rationale || undefined,
@@ -278,7 +277,6 @@ export function MainlineBadge({
     <>
       <Icon name="compass" size={compact ? 10 : 11} />
       <span className="ml-badge-label">{m.mainline_title}</span>
-      {isCritical && <span className="ml-badge-prio">{m.mainline_priority}</span>}
     </>
   );
   if (onClick) {
@@ -419,7 +417,7 @@ export function HomeMainlinesBar({
                 title={`${s.priority} · ${s.title}${s.milestone ? ` · ${s.milestone}` : ""}`}
               >
                 <span className={`cat-dot cat-dot-${s.color}`} />
-                <span className="ml-chip-prio">{s.priority}</span>
+                <span className="ml-chip-prio">{t(`Track ${s.priority}`)}</span>
                 <span>{s.title}</span>
                 <span className="n">{s.open_pr_count}</span>
                 {s.total_deliverables > 0 && (

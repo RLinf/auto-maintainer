@@ -35,6 +35,7 @@ from auto_maintainer.domain.dispatch import (
     build_feishu_digest_card,
     build_feishu_sla_alert_card,
     compute_dispatch_radar,
+    compute_module_affinities,
     compute_my_desk,
     compute_pr_court,
     compute_team_workload,
@@ -51,12 +52,28 @@ from auto_maintainer.domain.mainlines import (
     PrMainlineMatch,
 )
 from auto_maintainer.domain.permissions import Permission
+from auto_maintainer.domain.profile import Ci, CiStart, Labels, RepoProfile
 from auto_maintainer.domain.records import PersonAlias, PrAssignee
 from auto_maintainer.domain.review import ReviewState
+from auto_maintainer.domain.run_ci import has_failing_ci
 from auto_maintainer.domain.scoring import Evaluation
-from auto_maintainer.domain.snapshot import CheckRun, IssueSnapshot, PrFile, PrSnapshot
+from auto_maintainer.domain.snapshot import (
+    CheckRun,
+    IssueSnapshot,
+    PrFile,
+    PrSnapshot,
+    PrState,
+    Review,
+)
 from auto_maintainer.testing.harness import Harness
 from auto_maintainer.web.app import create_app
+from auto_maintainer.web.auth import User
+from auto_maintainer.web.chat import (
+    ProposedAction,
+    _chat_assign,
+    _chat_exclude_reviewer,
+    _chat_run_ci,
+)
 
 REPO = "acme/widget"
 NOW = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
@@ -175,7 +192,7 @@ def test_court_workload_recommendations_radar_mydesk_and_cards() -> None:
         pr2, ReviewState.NEW_REVIEW, by_pr.get(2, []), tier="P1", now=NOW
     )
     c3 = compute_pr_court(
-        pr3, ReviewState.NEW_REVIEW, by_pr.get(3, []), tier="P0", now=NOW
+        pr3, ReviewState.UP_TO_DATE, by_pr.get(3, []), tier="P0", now=NOW
     )
     c4 = compute_pr_court(
         pr4, ReviewState.UP_TO_DATE, by_pr.get(4, []), tier="P2", now=NOW
@@ -347,6 +364,94 @@ def test_court_workload_recommendations_radar_mydesk_and_cards() -> None:
     assert '<at id="ou_carol"></at>' in a_card["elements"][0]["content"]
 
 
+def test_unreviewed_or_ci_gated_prs_are_never_ci_blocked() -> None:
+    profile = RepoProfile(
+        repo=REPO,
+        labels=Labels(roles={"ci_gate": "run-ci"}),
+        ci=Ci(
+            start=CiStart(
+                gate_jobs=["check-changes", "ci-test-finish"],
+                summary_jobs=["ci-test-finish"],
+            )
+        ),
+    )
+
+    # 1. Unreviewed PR with failing CI stays in triage (if unassigned) or reviewer (if assigned)
+    unreviewed = _pr(10, "feat: new env", failing=True, author="contrib")
+    c_unstaffed = compute_pr_court(unreviewed, ReviewState.NEW_REVIEW, [], now=NOW)
+    assert c_unstaffed.court == "triage"
+
+    reviewer = [
+        PrAssignee(
+            repo=REPO,
+            number=10,
+            login="alice",
+            role="reviewer",
+            kind="assigned",
+            by="maria",
+            at=NOW,
+        )
+    ]
+    c_assigned = compute_pr_court(unreviewed, ReviewState.NEW_REVIEW, reviewer, now=NOW)
+    assert c_assigned.court == "reviewer"
+    c_followup = compute_pr_court(
+        unreviewed, ReviewState.FOLLOWUP_REVIEW, reviewer, now=NOW
+    )
+    assert c_followup.court == "reviewer"
+
+    # 2. Gate/summary jobs failing without `run-ci` label are NOT CI failures
+    gated_pr = PrSnapshot(
+        repo=REPO,
+        number=11,
+        title="feat: gated ci",
+        body="",
+        author="contrib",
+        base_ref="main",
+        head_ref="feat/gated",
+        head_sha="b" * 40,
+        url=f"https://github.com/{REPO}/pull/11",
+        labels=[],
+        checks=[
+            CheckRun(
+                id=1, name="check-changes", status="completed", conclusion="failure"
+            ),
+            CheckRun(
+                id=2, name="ci-test-finish", status="completed", conclusion="failure"
+            ),
+        ],
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    assert has_failing_ci(gated_pr, profile) is False
+    c_gated = compute_pr_court(
+        gated_pr,
+        ReviewState.UP_TO_DATE,
+        reviewer,
+        ci_failed=has_failing_ci(gated_pr, profile),
+        now=NOW,
+    )
+    assert c_gated.court == "merge"
+
+    # 3. A real non-gate job failing after review IS CI blocked
+    real_fail_pr = gated_pr.model_copy(
+        update={
+            "checks": [
+                *gated_pr.checks,
+                CheckRun(id=3, name="lint", status="completed", conclusion="failure"),
+            ]
+        }
+    )
+    assert has_failing_ci(real_fail_pr, profile) is True
+    c_real_fail = compute_pr_court(
+        real_fail_pr,
+        ReviewState.UP_TO_DATE,
+        reviewer,
+        ci_failed=has_failing_ci(real_fail_pr, profile),
+        now=NOW,
+    )
+    assert c_real_fail.court == "ci"
+
+
 @pytest.mark.asyncio
 async def test_dispatch_store_web_api_plan_and_feishu_digest(tmp_path: Path) -> None:
     h = await Harness.create(tmp_path)
@@ -516,5 +621,255 @@ async def test_dispatch_store_web_api_plan_and_feishu_digest(tmp_path: Path) -> 
             before = len(h.feishu.sent_cards)
             await h.emit(Event(kind=EventKind.SCHEDULE_TICK, payload={"name": "stale"}))
             assert len(h.feishu.sent_cards) == before + 1
+
+            # Assigned PRs view includes PR #201 with alice as reviewer
+            view2 = await cm.get(f"/api/repos/{REPO}/dispatch")
+            assert view2.status_code == 200
+            assigned = view2.json()["assigned_prs"]
+            assert any(
+                p["number"] == 201 and p["assignees"][0]["login"] == "alice"
+                for p in assigned
+            )
+
+            # Language settings persist and render Chinese digest preview
+            lang_res = await cm.put(
+                f"/api/repos/{REPO}/dispatch/digest-config",
+                json={
+                    "enabled": True,
+                    "chat_id": "oc_team",
+                    "cadence": "daily",
+                    "alert_on_sla": True,
+                    "language": "zh",
+                    "reply_language": "zh",
+                },
+            )
+            assert lang_res.status_code == 200
+            assert lang_res.json()["digest_config"]["language"] == "zh"
+            assert lang_res.json()["digest_config"]["reply_language"] == "zh"
+            view3 = await cm.get(f"/api/repos/{REPO}/dispatch")
+            assert "PR 主线聚焦度" in view3.json()["digest_preview"]
+    finally:
+        await h.close()
+
+
+def test_module_affinity_and_reviewer_exclusion_and_localized_cards() -> None:
+    gov = Governance(
+        repo=REPO,
+        roles=[Role(id="maintainer", name="Maintainer", level=2, maintains=True)],
+        members=[
+            Member(login="alice", role="maintainer"),
+            Member(login="bob", role="maintainer"),
+            Member(login="carol", role="maintainer"),
+            Member(login="dave", role="maintainer"),
+            Member(login="pm-nonrev", role="maintainer"),
+        ],
+    )
+    profiles = [
+        MemberDispatchProfile(
+            repo=REPO,
+            login="pm-nonrev",
+            exclude_from_review=True,
+            exclude_reason="PM does not review code",
+        ),
+        MemberDispatchProfile(
+            repo=REPO,
+            login="dependabot[bot]",
+        ),
+    ]
+    # Historical PRs: alice authored & carol reviewed rlinf/envs/libero; bob only touched docs
+    hist_prs = [
+        _pr(
+            101,
+            "feat: libero env v1",
+            author="alice",
+            paths=["rlinf/envs/libero/sim.py"],
+        ).model_copy(
+            update={
+                "state": PrState.MERGED,
+                "reviews": [
+                    Review(id=1, author="carol", state="APPROVED", submitted_at=NOW)
+                ],
+            }
+        ),
+        _pr(
+            102,
+            "fix: libero reset",
+            author="alice",
+            paths=["rlinf/envs/libero/reset.py"],
+        ).model_copy(
+            update={
+                "state": PrState.MERGED,
+                "reviews": [
+                    Review(id=2, author="carol", state="APPROVED", submitted_at=NOW)
+                ],
+            }
+        ),
+        _pr(103, "docs: intro", author="bob", paths=["docs/en/intro.md"]).model_copy(
+            update={"state": PrState.MERGED}
+        ),
+    ]
+    workloads = compute_team_workload(
+        governance=gov,
+        dispatch_profiles=profiles,
+        pr_assignees=[],
+        issue_assignees=[],
+        open_pr_nums=set(),
+        open_issue_nums=set(),
+        courts={},
+        now=NOW,
+    )
+    w_by = {w.login: w for w in workloads}
+    assert w_by["pm-nonrev"].status == "excluded"
+    assert w_by["dependabot[bot]"].status == "excluded"
+
+    affinity = compute_module_affinities(hist_prs, now=NOW)
+    sugs = recommend_assignees(
+        title="feat: libero camera support",
+        paths=["rlinf/envs/libero/camera.py"],
+        workloads=workloads,
+        exclude_logins={"external_dev"},
+        affinity=affinity,
+        language="zh",
+    )
+    top_logins = [s.login for s in sugs]
+    assert "pm-nonrev" not in top_logins
+    assert "dependabot[bot]" not in top_logins
+    assert set(top_logins[:2]) == {"alice", "carol"}
+    assert any("rlinf/envs/libero" in s.reason for s in sugs[:2])
+
+    # Chinese Feishu digest & assignment cards
+    zh_digest = build_feishu_digest_card(
+        REPO,
+        focus_ratio=FocusRatio(critical_path=1, on_track=1, off_track=0, total_open=2),
+        summaries=[],
+        court_counts={"triage": 1, "reviewer": 1, "author": 0, "ci": 0, "merge": 0},
+        sla_alerts=[],
+        gaps_count=0,
+        language="zh",
+    )
+    assert "任务中心进展简报" in zh_digest["header"]["title"]["content"]
+    zh_assign = build_feishu_assignment_card(
+        REPO,
+        kind="pr",
+        number=55,
+        title="feat: libero",
+        role="reviewer",
+        assignee_login="carol",
+        assigned_by="maria",
+        language="zh",
+    )
+    assert "任务指派通知" in zh_assign["header"]["title"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_chat_assign_exclude_and_run_ci_are_permission_gated(
+    tmp_path: Path,
+) -> None:
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "labels": {"roles": {"ci_gate": "run-ci"}},
+            "policy": {"label.ci_gate": {"level": "propose"}},
+        },
+    )
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.forge.set_permission(REPO, "viewer1", Permission.READ)
+        h.feishu.webhook_configured = True
+
+        pr = _pr(77, "feat: gated pr", author="contrib")
+        h.forge.prs[(REPO, 77)] = pr
+        await h.store.save_snapshot(pr)
+
+        viewer = User(login="viewer1")
+        maintainer = User(login="maria")
+
+        # 1. Viewer cannot assign others, exclude others, or schedule CI
+        deny_assign = await _chat_assign(
+            h.service,
+            viewer,
+            ProposedAction(
+                kind="assign",
+                repo=REPO,
+                number=77,
+                logins=["alice"],
+                assign_role="reviewer",
+            ),
+            [REPO],
+        )
+        assert "Permission denied" in deny_assign
+        assert await h.store.list_assignees(REPO, 77) == []
+
+        deny_excl = await _chat_exclude_reviewer(
+            h.service,
+            viewer,
+            ProposedAction(
+                kind="exclude_reviewer", repo=REPO, logins=["pm_user"], exclude=True
+            ),
+            [REPO],
+        )
+        assert "Permission denied" in deny_excl
+
+        deny_ci_ids, deny_ci_note = await _chat_run_ci(
+            h.service,
+            viewer,
+            ProposedAction(kind="run_ci", repo=REPO, number=77),
+            [REPO],
+        )
+        assert deny_ci_ids == []
+        assert "Permission denied" in deny_ci_note
+
+        # 2. Maintainer CAN assign PR, exclude reviewer, and propose scheduling CI
+        ok_assign = await _chat_assign(
+            h.service,
+            maintainer,
+            ProposedAction(
+                kind="assign",
+                repo=REPO,
+                number=77,
+                logins=["alice"],
+                assign_role="reviewer",
+                summary="module expert",
+            ),
+            [REPO],
+        )
+        assert "@alice" in ok_assign
+        got = await h.store.list_assignees(REPO, 77)
+        assert len(got) == 1 and got[0].login == "alice"
+
+        ok_excl = await _chat_exclude_reviewer(
+            h.service,
+            maintainer,
+            ProposedAction(
+                kind="exclude_reviewer",
+                repo=REPO,
+                logins=["pm_user"],
+                exclude=True,
+                summary="PM account",
+            ),
+            [REPO],
+        )
+        assert "excluded from" in ok_excl
+        profs = {p.login: p for p in await h.store.list_member_dispatch(REPO)}
+        assert profs["pm_user"].exclude_from_review is True
+
+        ci_ids, ci_note = await _chat_run_ci(
+            h.service,
+            maintainer,
+            ProposedAction(
+                kind="run_ci",
+                repo=REPO,
+                number=77,
+                notify_feishu=True,
+                summary="Ready for GPU CI",
+            ),
+            [REPO],
+        )
+        assert len(ci_ids) == 1
+        assert "Prepared CI scheduling proposal" in ci_note
+        assert any(
+            "CI" in str(c[1].get("header", {}).get("title", {}).get("content", ""))
+            for c in h.feishu.sent_cards
+        )
     finally:
         await h.close()

@@ -49,7 +49,13 @@ from auto_maintainer.domain.mainlines import (
 )
 from auto_maintainer.domain.permissions import Permission
 from auto_maintainer.domain.records import PersonAlias
-from auto_maintainer.domain.snapshot import CheckRun, IssueSnapshot, PrFile, PrSnapshot
+from auto_maintainer.domain.snapshot import (
+    CheckRun,
+    IssueSnapshot,
+    Mergeable,
+    PrFile,
+    PrSnapshot,
+)
 from auto_maintainer.notify.feishu import FeishuClient, docx_blocks_to_markdown
 from auto_maintainer.testing.fakes import FakeSecrets
 from auto_maintainer.testing.harness import Harness
@@ -483,6 +489,72 @@ def test_reconcile_roadmap_and_stage_goals() -> None:
     assert goals[0].id == "mainline:hw"
     assert goals[0].boost == 4.0
     assert "Real Hardware" in goals[0].keywords
+
+
+def test_reconcile_roadmap_prioritizes_review_before_ci_blocked() -> None:
+    roadmap = MainlineRoadmap(
+        mainlines=[
+            Mainline(
+                id="hw",
+                title="Real Hardware",
+                priority="P0",
+                deliverables=[
+                    MainlineDeliverable(
+                        id="d_unreviewed_ci",
+                        title="Unreviewed with failing lint",
+                        linked_prs=[20],
+                    ),
+                    MainlineDeliverable(
+                        id="d_unreviewed_conflict",
+                        title="Unreviewed with merge conflict",
+                        linked_prs=[21],
+                    ),
+                    MainlineDeliverable(
+                        id="d_mixed_reviewed",
+                        title="Multi-PR deliverable with one healthy PR",
+                        linked_prs=[22, 23],
+                    ),
+                    MainlineDeliverable(
+                        id="d_all_blocked",
+                        title="All reviewed PRs blocked",
+                        linked_prs=[24, 25],
+                    ),
+                ],
+            )
+        ]
+    )
+    pr20 = _pr(20, "feat: new arm", failing=True)
+    pr21 = _pr(21, "feat: conflicting pr").model_copy(
+        update={"mergeable": Mergeable.CONFLICTING}
+    )
+    pr22 = _pr(22, "feat: healthy reviewed pr")
+    pr23 = _pr(23, "feat: failing reviewed pr", failing=True)
+    pr24 = _pr(24, "feat: blocked ci pr", failing=True)
+    pr25 = _pr(25, "feat: blocked conflict pr").model_copy(
+        update={"mergeable": Mergeable.CONFLICTING}
+    )
+
+    rec = reconcile_roadmap(
+        roadmap,
+        open_prs=[pr20, pr21, pr22, pr23, pr24, pr25],
+        all_prs=[pr20, pr21, pr22, pr23, pr24, pr25],
+        needs_review_nums={20, 21},
+        failing_ci_nums={20, 23, 24},
+    )
+
+    # Unreviewed PRs always stay in_review, never blocked
+    assert rec.deliverable_progress["d_unreviewed_ci"].stage == "in_review"
+    assert rec.deliverable_progress["d_unreviewed_ci"].failing_prs == [20]
+    assert rec.deliverable_progress["d_unreviewed_conflict"].stage == "in_review"
+    assert rec.deliverable_progress["d_unreviewed_conflict"].failing_prs == []
+
+    # Reviewed multi-PR deliverable with at least one healthy PR stays in_progress
+    assert rec.deliverable_progress["d_mixed_reviewed"].stage == "in_progress"
+    assert rec.deliverable_progress["d_mixed_reviewed"].failing_prs == [23]
+
+    # Only when reviewed and all non-draft open PRs are blocked does stage become blocked
+    assert rec.deliverable_progress["d_all_blocked"].stage == "blocked"
+    assert rec.deliverable_progress["d_all_blocked"].failing_prs == [24]
 
 
 @pytest.mark.asyncio
