@@ -63,6 +63,8 @@ class EventKind(StrEnum):
     PR_CLASSIFY = "pr.classify"
     """Classify PRs into repository task categories and topics, or discover/reconcile
     the repository's taxonomy."""
+    MAINLINE_SYNC = "mainline.sync"
+    """Sync Feishu planning documents or align open PRs with repository mainlines."""
     QUALITY_REQUESTED = "quality.requested"
     """Score the quality of a PR's latest review again, or for the first time when it
     has none; the quality playbook runs it."""

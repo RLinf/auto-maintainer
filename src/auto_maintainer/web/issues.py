@@ -277,6 +277,7 @@ def _serialize_row(
     pending_drafts: int,
     active_job: dict[str, Any] | None,
     tracking_summary: dict[str, Any] | None = None,
+    service_assignees: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "repo": issue.repo,
@@ -286,6 +287,7 @@ def _serialize_row(
         "state": issue.state,
         "labels": issue.labels,
         "assignees": issue.assignees,
+        "service_assignees": service_assignees or [],
         "created_at": issue.created_at.isoformat() if issue.created_at else None,
         "updated_at": issue.updated_at.isoformat() if issue.updated_at else None,
         "url": issue.url,
@@ -413,6 +415,11 @@ def build_router() -> APIRouter:
                 )
             ]
             states = await service.store.get_states(state_keys) if state_keys else {}
+            iss_assign_by_num: dict[int, list[dict[str, Any]]] = {}
+            for a in await service.store.list_issue_assignees(rname):
+                iss_assign_by_num.setdefault(a.number, []).append(
+                    a.model_dump(mode="json")
+                )
             for issue in issues:
                 ev = ev_by_num[issue.number]
                 board = await _build_tracking_board(
@@ -436,6 +443,7 @@ def build_router() -> APIRouter:
                     board.summary.model_dump(mode="json")
                     if board is not None
                     else None,
+                    iss_assign_by_num.get(issue.number),
                 )
                 out.append((issue_priority_key(ev), row))
 
@@ -641,8 +649,13 @@ def build_router() -> APIRouter:
                 )
 
         repo_info = await service.view_repo(repo)
+        svc_assignees = [
+            a.model_dump(mode="json")
+            for a in await service.store.list_issue_assignees(repo, number)
+        ]
         return {
             "issue": issue.model_dump(mode="json"),
+            "service_assignees": svc_assignees,
             "evaluation": {
                 **ev.model_dump(mode="json"),
                 "effective_category": ev.effective_category,

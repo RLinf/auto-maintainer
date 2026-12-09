@@ -1,0 +1,677 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""M1 tests: Feishu URL parsing, FeishuClient adapter (Docx/Wiki/Bitable/Cards),
+mainlines domain reconciliation, stage-goal boosts, MainlinePlaybook, and web API."""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from auto_maintainer.domain.agents import AgentResult, TaskKind
+from auto_maintainer.domain.events import Event, EventKind
+from auto_maintainer.domain.mainlines import (
+    FEISHU_APP_ID,
+    FEISHU_APP_SECRET,
+    FEISHU_WEBHOOK_URL,
+    FeishuFetchedDoc,
+    FeishuSourceConfig,
+    Mainline,
+    MainlineDeliverable,
+    MainlineRoadmap,
+    PrMainlineMatch,
+    dump_mainlines_yaml,
+    mainlines_to_stage_goals,
+    parse_feishu_url,
+    parse_mainlines_yaml,
+    reconcile_roadmap,
+    resolve_person_name,
+)
+from auto_maintainer.domain.permissions import Permission
+from auto_maintainer.domain.records import PersonAlias
+from auto_maintainer.domain.snapshot import CheckRun, IssueSnapshot, PrFile, PrSnapshot
+from auto_maintainer.notify.feishu import FeishuClient
+from auto_maintainer.testing.fakes import FakeSecrets
+from auto_maintainer.testing.harness import Harness
+from auto_maintainer.web.app import create_app
+
+REPO = "acme/widget"
+
+
+def _pr(
+    number: int,
+    title: str,
+    *,
+    author: str = "alice",
+    state: str = "OPEN",
+    failing: bool = False,
+    paths: list[str] | None = None,
+) -> PrSnapshot:
+    checks = (
+        [CheckRun(id=1, name="unit", status="completed", conclusion="failure")]
+        if failing
+        else []
+    )
+    return PrSnapshot(
+        repo=REPO,
+        number=number,
+        title=title,
+        body="",
+        author=author,
+        state=state,
+        base_ref="main",
+        head_ref=f"feat/pr-{number}",
+        head_sha=f"{number:040x}",
+        url=f"https://github.com/{REPO}/pull/{number}",
+        labels=[],
+        checks=checks,
+        files=[PrFile(path=p, additions=10, deletions=2) for p in (paths or [])],
+        additions=10,
+        deletions=2,
+        created_at=datetime(2026, 12, 1, 10, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 2, 10, tzinfo=UTC),
+    )
+
+
+def _issue(
+    number: int,
+    title: str,
+    *,
+    body: str = "",
+    labels: list[str] | None = None,
+) -> IssueSnapshot:
+    return IssueSnapshot(
+        repo=REPO,
+        number=number,
+        title=title,
+        body=body,
+        author="maria",
+        url=f"https://github.com/{REPO}/issues/{number}",
+        labels=labels or [],
+        created_at=datetime(2026, 12, 1, 8, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 2, 8, tzinfo=UTC),
+    )
+
+
+@contextlib.asynccontextmanager
+async def _client(app: Any, login: str) -> AsyncIterator[httpx.AsyncClient]:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.get(f"/auth/dev?login={login}")
+        client.headers["x-am-csrf"] = client.cookies.get("am_csrf") or ""
+        yield client
+
+
+def test_parse_feishu_url_and_yaml_roundtrip() -> None:
+    docx = parse_feishu_url("https://myorg.feishu.cn/docx/DocTok12345?from=copy")
+    assert docx is not None
+    assert docx.kind == "docx"
+    assert docx.token == "DocTok12345"
+
+    wiki = parse_feishu_url(
+        "https://myorg.larksuite.com/wiki/WikiTok999?table=tblABC&view=vewXYZ"
+    )
+    assert wiki is not None
+    assert wiki.kind == "wiki"
+    assert wiki.token == "WikiTok999"
+    assert wiki.table_id == "tblABC"
+    assert wiki.view_id == "vewXYZ"
+
+    bitable = parse_feishu_url(
+        "https://team.larkoffice.com/base/AppBase777?table=tbl111&view=vew222"
+    )
+    assert bitable is not None
+    assert bitable.kind == "bitable"
+    assert bitable.token == "AppBase777"
+    assert bitable.table_id == "tbl111"
+    assert bitable.view_id == "vew222"
+
+    # Reject non-http(s), non-feishu, and credential-bearing URLs
+    assert parse_feishu_url("file:///etc/passwd") is None
+    assert parse_feishu_url("https://example.com/docx/abc12345") is None
+    assert parse_feishu_url("https://user:pass@myorg.feishu.cn/docx/abc12345") is None
+
+    roadmap = MainlineRoadmap(
+        sources=[
+            FeishuSourceConfig(
+                id="q2",
+                title="Q2 Roadmap",
+                url=docx.url,
+                kind="docx",
+                role="roadmap",
+            )
+        ],
+        mainlines=[
+            Mainline(
+                id="real_hw",
+                title="Real Hardware",
+                priority="P0",
+                owner="maria",
+                deliverables=[
+                    MainlineDeliverable(
+                        id="arm_v2",
+                        title="Arm driver v2",
+                        critical_path=True,
+                        linked_prs=[101],
+                        pinned=True,
+                    )
+                ],
+            )
+        ],
+    )
+    loaded = parse_mainlines_yaml(dump_mainlines_yaml(roadmap))
+    assert loaded is not None
+    assert loaded.mainlines[0].deliverables[0].pinned is True
+    assert loaded.sources[0].kind == "docx"
+
+
+def test_resolve_person_name_with_chinese_aliases() -> None:
+    aliases = [
+        PersonAlias(login="zhangsan_gh", alias="张三", set_by="maria"),
+        PersonAlias(login="lisi_gh", alias="李四", set_by="maria"),
+    ]
+    known = {"zhangsan_gh", "lisi_gh", "maria"}
+    assert resolve_person_name("@maria", aliases, known) == "maria"
+    assert resolve_person_name("MARIA", aliases, known) == "maria"
+    assert resolve_person_name("张三（外部）", aliases, known) == "zhangsan_gh"
+    assert resolve_person_name("李四 (Intern)", aliases, known) == "lisi_gh"
+    assert resolve_person_name("王五", aliases, known) is None
+
+
+@pytest.mark.asyncio
+async def test_feishu_client_docx_wiki_bitable_and_cards() -> None:
+    secrets = FakeSecrets()
+    await secrets.set(FEISHU_APP_ID, "cli_test_app", "maria")
+    await secrets.set(FEISHU_APP_SECRET, "sec_test_secret", "maria")
+    await secrets.set(
+        FEISHU_WEBHOOK_URL,
+        "https://open.feishu.cn/open-apis/bot/v2/hook/test-hook",
+        "maria",
+    )
+
+    calls: list[tuple[str, str]] = []
+    token_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal token_calls
+        path = request.url.path
+        calls.append((request.method, path))
+        if path.endswith("/auth/v3/tenant_access_token/internal"):
+            token_calls += 1
+            return httpx.Response(
+                200,
+                json={"code": 0, "tenant_access_token": "t-cached-tok", "expire": 7200},
+            )
+        if path.endswith("/docx/v1/documents/DocTok12345"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "document": {
+                            "title": "Q2 Planning",
+                            "revision_id": 42,
+                        }
+                    },
+                },
+            )
+        if path.endswith("/docx/v1/documents/DocTok12345/blocks"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "has_more": False,
+                        "items": [
+                            {
+                                "block_type": 3,
+                                "heading1": {
+                                    "elements": [
+                                        {"text_run": {"content": "Mainline A"}}
+                                    ]
+                                },
+                            },
+                            {
+                                "block_type": 17,
+                                "todo": {
+                                    "style": {"done": False},
+                                    "elements": [
+                                        {"text_run": {"content": "Ship driver "}},
+                                        {"mention_user": {"name": "Alice"}},
+                                    ],
+                                },
+                            },
+                            {
+                                "block_type": 17,
+                                "todo": {
+                                    "style": {"done": True},
+                                    "elements": [
+                                        {"text_run": {"content": "Write RFC"}}
+                                    ],
+                                },
+                            },
+                            {
+                                "block_type": 14,
+                                "code": {
+                                    "elements": [{"text_run": {"content": "pytest -q"}}]
+                                },
+                            },
+                        ],
+                    },
+                },
+            )
+        if path.endswith("/wiki/v2/spaces/get_node"):
+            tok = request.url.params.get("token")
+            if tok == "WikiDoc111":
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "node": {
+                                "obj_type": "docx",
+                                "obj_token": "DocTok12345",
+                                "title": "Wiki Q2",
+                            }
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "node": {
+                            "obj_type": "bitable",
+                            "obj_token": "AppBase777",
+                            "title": "Wiki Tasks Table",
+                        }
+                    },
+                },
+            )
+        if path.endswith("/bitable/v1/apps/AppBase777/tables"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {"items": [{"table_id": "tbl111", "name": "Sprint Tasks"}]},
+                },
+            )
+        if path.endswith("/bitable/v1/apps/AppBase777/tables/tbl111/records"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "has_more": False,
+                        "items": [
+                            {
+                                "record_id": "rec1",
+                                "fields": {
+                                    "Task": [{"text": "Driver v2"}],
+                                    "Owner": [{"name": "张三"}],
+                                    "Status": "In Progress",
+                                    "Due": 1767225600000,
+                                },
+                            }
+                        ],
+                    },
+                },
+            )
+        if path.endswith("/bot/v2/hook/test-hook"):
+            return httpx.Response(200, json={"code": 0, "StatusCode": 0})
+        if path.endswith("/im/v1/messages"):
+            return httpx.Response(200, json={"code": 0, "data": {"message_id": "om_1"}})
+        raise AssertionError(
+            f"unexpected Feishu request: {request.method} {request.url}"
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
+        client = FeishuClient(secrets, client=hc)
+        chk = await client.check_connection()
+        assert chk["ok"] is True
+
+        # Fetch Docx
+        docx_ref = parse_feishu_url("https://myorg.feishu.cn/docx/DocTok12345")
+        assert docx_ref is not None
+        doc = await client.fetch_doc(docx_ref)
+        assert doc.title == "Q2 Planning"
+        assert doc.revision == "42"
+        assert "# Mainline A" in doc.markdown
+        assert "- [ ] Ship driver @Alice" in doc.markdown
+        assert "- [x] Write RFC" in doc.markdown
+        assert "```" in doc.markdown and "pytest -q" in doc.markdown
+
+        # Fetch Wiki -> Docx
+        wiki_doc_ref = parse_feishu_url("https://myorg.feishu.cn/wiki/WikiDoc111")
+        assert wiki_doc_ref is not None
+        wdoc = await client.fetch_doc(wiki_doc_ref)
+        assert wdoc.title == "Q2 Planning"
+        assert "# Mainline A" in wdoc.markdown
+
+        # Fetch Wiki -> Bitable
+        wiki_bt_ref = parse_feishu_url("https://myorg.feishu.cn/wiki/WikiBt222")
+        assert wiki_bt_ref is not None
+        bdoc = await client.fetch_doc(wiki_bt_ref)
+        assert bdoc.title == "Wiki Tasks Table"
+        assert len(bdoc.records) == 1
+        assert bdoc.records[0]["Task"] == "Driver v2"
+        assert bdoc.records[0]["Owner"] == "张三"
+        assert "Sprint Tasks" in bdoc.markdown
+
+        # Token was fetched ONCE and cached for all requests
+        assert token_calls == 1
+
+        # Send card via webhook and via IM chat_id
+        card = {"header": {"title": {"tag": "plain_text", "content": "Hello"}}}
+        assert await client.send_card(card) is True
+        assert await client.send_card(card, chat_id="oc_123") is True
+        assert any(p.endswith("/bot/v2/hook/test-hook") for _, p in calls)
+        assert any(p.endswith("/im/v1/messages") for _, p in calls)
+
+
+def test_reconcile_roadmap_and_stage_goals() -> None:
+    roadmap = MainlineRoadmap(
+        mainlines=[
+            Mainline(
+                id="hw",
+                title="Real Hardware",
+                priority="P0",
+                color="blue",
+                owner="maria",
+                linked_categories=["hardware"],
+                deliverables=[
+                    MainlineDeliverable(
+                        id="d_gap",
+                        title="Unstarted sensor",
+                        critical_path=True,
+                        doc_status="in progress",
+                    ),
+                    MainlineDeliverable(
+                        id="d_planned",
+                        title="Planned spec",
+                        linked_issues=[50],
+                    ),
+                    MainlineDeliverable(
+                        id="d_review",
+                        title="Arm driver",
+                        critical_path=True,
+                        linked_prs=[10],
+                    ),
+                    MainlineDeliverable(
+                        id="d_blocked",
+                        title="Gripper controller",
+                        linked_prs=[11],
+                    ),
+                    MainlineDeliverable(
+                        id="d_done",
+                        title="Base calibration",
+                        doc_status="in progress",
+                        linked_prs=[12],
+                    ),
+                ],
+            )
+        ]
+    )
+    pr10 = _pr(10, "feat: arm driver")
+    pr11 = _pr(11, "feat: gripper", failing=True)
+    pr12 = _pr(12, "feat: calibration", state="MERGED")
+    pr99 = _pr(99, "chore: typo fix")
+    iss50 = _issue(50, "RFC: planned spec")
+
+    rec = reconcile_roadmap(
+        roadmap,
+        open_prs=[pr10, pr11, pr99],
+        all_prs=[pr10, pr11, pr12, pr99],
+        open_issues=[iss50],
+        alignments={
+            10: PrMainlineMatch(
+                repo=REPO,
+                number=10,
+                mainline_id="hw",
+                deliverable_id="d_review",
+                alignment="critical_path",
+            ),
+            11: PrMainlineMatch(
+                repo=REPO,
+                number=11,
+                mainline_id="hw",
+                deliverable_id="d_blocked",
+                alignment="on_track",
+            ),
+        },
+        needs_review_nums={10, 99},
+        failing_ci_nums={11},
+    )
+
+    assert rec.deliverable_progress["d_gap"].stage == "gap"
+    assert rec.deliverable_progress["d_gap"].drift is not None
+    assert rec.deliverable_progress["d_planned"].stage == "planned"
+    assert rec.deliverable_progress["d_review"].stage == "in_review"
+    assert rec.deliverable_progress["d_blocked"].stage == "blocked"
+    assert rec.deliverable_progress["d_done"].stage == "done"
+    assert rec.deliverable_progress["d_done"].drift is not None
+
+    assert rec.focus_ratio.critical_path == 1
+    assert rec.focus_ratio.on_track == 1
+    assert rec.focus_ratio.off_track == 1
+    assert rec.focus_ratio.total_open == 3
+
+    goals = mainlines_to_stage_goals(roadmap)
+    assert len(goals) == 1
+    assert goals[0].id == "mainline:hw"
+    assert goals[0].boost == 4.0
+    assert "Real Hardware" in goals[0].keywords
+
+
+@pytest.mark.asyncio
+async def test_mainline_playbook_scan_and_web_api(tmp_path: Path) -> None:
+    h = await Harness.create(tmp_path)
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.forge.set_permission(REPO, "alice", Permission.WRITE)
+
+        pr1 = _pr(101, "feat: arm driver v2", paths=["drivers/arm.py"])
+        h.forge.prs[(REPO, 101)] = pr1
+        await h.store.save_snapshot(pr1)
+
+        tracking = _issue(
+            500,
+            "[Call for Contribution] Q2 Task List",
+            body="## Real Hardware\n- [ ] Existing task\n",
+            labels=["tracking"],
+        )
+        h.forge.issues[(REPO, 500)] = tracking
+        await h.store.save_issue_snapshot(tracking)
+
+        # 1. Without roadmap/mainlines.yaml, MainlineScan and PR_OPENED make ZERO agent runs
+        await h.emit(
+            Event(kind=EventKind.SCHEDULE_TICK, payload={"name": "review_scan"})
+        )
+        await h.emit(
+            Event(kind=EventKind.PR_OPENED, repo=REPO, number=101, sha=pr1.head_sha)
+        )
+        assert not any(t.kind == TaskKind.MAINLINE_PLAN for t in h.runner.tasks)
+
+        # 2. Seed FakeFeishu doc and register deterministic agent responder
+        doc_url = "https://myorg.feishu.cn/docx/DocTok12345"
+        h.feishu.app_configured = True
+        h.feishu.docs["DocTok12345"] = FeishuFetchedDoc(
+            source_id="q2_roadmap",
+            title="Q2 Roadmap",
+            kind="docx",
+            revision="rev-1",
+            markdown="# Real Hardware\n- Arm driver v2\n- Vision pipeline\n",
+        )
+
+        def responder(task):
+            if task.kind != TaskKind.MAINLINE_PLAN:
+                return AgentResult(runtime="fake", ok=True, structured={})
+            if (
+                "Align" in task.prompt
+                or "align" in task.prompt.lower()
+                and "roadmap" in task.prompt.lower()
+                and "BatchAlign" in str(task.output_schema)
+            ):
+                return AgentResult(
+                    runtime="fake",
+                    ok=True,
+                    structured={
+                        "items": [
+                            {
+                                "number": 101,
+                                "mainline_id": "real_hardware",
+                                "deliverable_id": "arm_driver_v2",
+                                "alignment": "critical_path",
+                                "rationale": "Implements arm driver v2",
+                            }
+                        ]
+                    },
+                )
+            return AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "change_summary": ["Mapped 2 deliverables"],
+                    "notes": "Extracted Real Hardware mainline",
+                    "mainlines": [
+                        {
+                            "id": "real_hardware",
+                            "title": "Real Hardware",
+                            "objective": "Ship real robot support",
+                            "priority": "P0",
+                            "status": "active",
+                            "color": "blue",
+                            "owner_name": "maria",
+                            "milestone": "v0.2",
+                            "deliverables": [
+                                {
+                                    "id": "arm_driver_v2",
+                                    "title": "Arm driver v2",
+                                    "critical_path": True,
+                                    "linked_prs": [101],
+                                },
+                                {
+                                    "id": "vision_pipeline",
+                                    "title": "Vision pipeline",
+                                    "description": "Add stereo camera calibration",
+                                    "critical_path": True,
+                                },
+                            ],
+                        }
+                    ],
+                },
+            )
+
+        h.runner.on(TaskKind.MAINLINE_PLAN, responder)
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        async with _client(app, "maria") as c:
+            # Add Feishu source & sync immediately
+            add = await c.post(
+                f"/api/repos/{REPO}/mainlines/sources",
+                json={
+                    "title": "Q2 Roadmap",
+                    "url": doc_url,
+                    "role": "roadmap",
+                    "sync_now": True,
+                },
+            )
+            assert add.status_code == 200, add.text
+            assert add.json()["applied"] is True
+            await h.settle()
+
+            # Draft is ready -> apply it via ConfigGate
+            view = await c.get(f"/api/repos/{REPO}/mainlines")
+            assert view.status_code == 200, view.text
+            vdata = view.json()
+            assert vdata["draft"] is not None
+            assert vdata["draft"]["roadmap"]["mainlines"][0]["id"] == "real_hardware"
+
+            applied = await c.post(f"/api/repos/{REPO}/mainlines/draft/apply")
+            assert applied.status_code == 200, applied.text
+            assert applied.json()["applied"] is True
+
+            # Pin a manual deliverable and re-sync: pinned item must be preserved
+            saved_rm = applied.json()["roadmap"]
+            saved_rm["mainlines"][0]["deliverables"].append(
+                {
+                    "id": "manual_pinned",
+                    "title": "Manual safety interlock",
+                    "pinned": True,
+                }
+            )
+            put_res = await c.put(
+                f"/api/repos/{REPO}/mainlines",
+                json={
+                    "sources": saved_rm["sources"],
+                    "mainlines": saved_rm["mainlines"],
+                    "notes": "Keep pinned",
+                },
+            )
+            assert put_res.status_code == 200, put_res.text
+
+            resync = await c.post(
+                f"/api/repos/{REPO}/mainlines/sync", json={"mode": "sync"}
+            )
+            assert resync.status_code == 200
+            await h.settle()
+            view2 = (await c.get(f"/api/repos/{REPO}/mainlines")).json()
+            assert view2["draft"] is not None
+            draft_deliv_ids = [
+                d["id"]
+                for d in view2["draft"]["roadmap"]["mainlines"][0]["deliverables"]
+            ]
+            assert "manual_pinned" in draft_deliv_ids
+
+            # Manual PR override & verify in GET /api/prs, then reset
+            ov = await c.put(
+                f"/api/prs/{REPO}/101/mainline",
+                json={
+                    "mainline_id": "real_hardware",
+                    "deliverable_id": "arm_driver_v2",
+                    "alignment": "critical_path",
+                },
+            )
+            assert ov.status_code == 200, ov.text
+            assert ov.json()["mainline"]["alignment"] == "critical_path"
+            assert ov.json()["mainline"]["overridden"] is True
+
+            prs_res = await c.get(f"/api/prs?repo={REPO}")
+            assert prs_res.status_code == 200
+            row101 = next(r for r in prs_res.json() if r["number"] == 101)
+            assert row101["mainline"]["mainline_id"] == "real_hardware"
+
+            rst = await c.put(f"/api/prs/{REPO}/101/mainline", json={"reset": True})
+            assert rst.status_code == 200
+            assert rst.json()["mainline"]["overridden"] is False
+
+            # Stage Gap -> Tracking Issue proposal
+            gap_res = await c.post(
+                f"/api/repos/{REPO}/mainlines/gaps/vision_pipeline/to-tracking",
+                json={"issue_number": 500},
+            )
+            assert gap_res.status_code == 200, gap_res.text
+            assert gap_res.json()["issue_number"] == 500
+            assert gap_res.json()["action_id"]
+    finally:
+        await h.close()

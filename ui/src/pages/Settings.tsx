@@ -25,6 +25,7 @@ import { MyMachinesSection } from "../myMachines";
 import { MyNotesSection } from "../personNotes";
 import { ApiForm, ApiSummary, modelsFor, PROTOCOLS } from "../providerForm";
 import { ForgesCard } from "../forgeSetup";
+import { FeishuSettingsCard } from "../mainlines";
 import { OwnerCard } from "../ownerCard";
 import { NamesCard } from "../aliases";
 import { PeopleUsageTab } from "../tokenLimits";
@@ -173,6 +174,7 @@ export default function SettingsPage() {
       {tab === "system" && (
         <div className="stack" style={{ gap: 16 }}>
           <SystemTab v={v} ask={ask} />
+          <FeishuSettingsCard />
           <NamesCard />
           <OwnerCard />
           <ForgesCard canChange={v.access.allowed} />

@@ -78,6 +78,8 @@ AGENT_PLAYBOOKS = {
     "issue_diagnose": "issue_diagnose",
     "issue_comment_triage": "issue_comment_triage",
     "classify": "classify",
+    "mainline_sync": "mainline_plan",
+    "dispatch_plan": "mainline_plan",
 }
 """Playbooks whose work is an agent's, and the task kind of their main agent run:
 the Agents' work list shows their jobs, and a live view opened by the request that
@@ -732,7 +734,7 @@ def build_router() -> APIRouter:
             out = []
             for job in candidates:
                 if (
-                    job.playbook in ("evaluate", "classify")
+                    job.playbook in ("evaluate", "classify", "mainline_sync")
                     and _first_kind(job) not in ASKED_FOR
                     and not batch.steps_by_job.get(job.id)
                 ):

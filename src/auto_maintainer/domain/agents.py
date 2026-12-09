@@ -102,6 +102,8 @@ class TaskKind(StrEnum):
     """Classify whether unhandled tracking-issue comments need a reply."""
     CLASSIFY = "classify"
     """Classify pull requests into repository categories and concrete task topics."""
+    MAINLINE_PLAN = "mainline_plan"
+    """Synthesize and reconcile repository task mainlines from Feishu docs or notes."""
 
 
 class Capabilities(BaseModel):

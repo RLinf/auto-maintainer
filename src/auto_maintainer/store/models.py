@@ -324,3 +324,25 @@ service_state = Table(
     Column("key", String, primary_key=True),
     Column("value", Text, nullable=False),
 )
+
+issue_assignees = Table(
+    "issue_assignees",
+    metadata,
+    Column("repo", String, primary_key=True),
+    Column("number", Integer, primary_key=True),
+    Column("login", String, primary_key=True),
+    Column("role", String, primary_key=True),
+    Column("kind", String, nullable=False),
+    Column("by", String, nullable=False),
+    Column("at", String, nullable=False),
+)
+
+member_dispatch_profiles = Table(
+    "member_dispatch_profiles",
+    metadata,
+    Column("repo", String, primary_key=True),
+    Column("login", String, primary_key=True),
+    Column("display_login", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+    Column("data", Text, nullable=False),
+)

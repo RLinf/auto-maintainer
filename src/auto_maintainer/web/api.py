@@ -561,6 +561,8 @@ async def pr_rows(service: Service, name: str) -> list[dict[str, Any]]:
         and r.author.lower() != pr.author.lower()
     ]
     from ..playbooks.classify import resolve_taxonomy
+    from ..playbooks.mainline_sync import load_alignments
+    from .mainlines import pr_mainline_row
     from .taxonomy import classification_row
 
     (
@@ -573,6 +575,8 @@ async def pr_rows(service: Service, name: str) -> list[dict[str, Any]]:
         cls_list,
         topics_list,
         (taxonomy, _),
+        roadmap,
+        alignments,
     ) = await asyncio.gather(
         review_activity(service, name),
         review_qualities(service, name),
@@ -583,11 +587,14 @@ async def pr_rows(service: Service, name: str) -> list[dict[str, Any]]:
         service.store.list_pr_classifications(name),
         service.store.list_pr_topics(name, active_only=True),
         resolve_taxonomy(service.knowledge, service.store, name),
+        service.knowledge.mainlines(name),
+        load_alignments(service.store, name),
     )
     cls_by_num = {c.number: c for c in cls_list}
     topics_by_id = {tp.id: tp for tp in topics_list}
     owner_rules = _OwnerRules(service, name, profile.people.codeowners)
     for pr, cls, ev, assignees in kept:
+        pr_cls = cls_by_num.get(pr.number)
         out.append(
             {
                 "repo": name,
@@ -627,8 +634,13 @@ async def pr_rows(service: Service, name: str) -> list[dict[str, Any]]:
                 "quick_quality": quicks[pr.number].model_dump(mode="json")
                 if pr.number in quicks
                 else None,
-                "classification": classification_row(
-                    cls_by_num.get(pr.number), taxonomy, topics_by_id
+                "classification": classification_row(pr_cls, taxonomy, topics_by_id),
+                "mainline": pr_mainline_row(
+                    pr.number,
+                    roadmap,
+                    alignments,
+                    category_id=pr_cls.effective_category if pr_cls else None,
+                    topic_id=pr_cls.effective_topic if pr_cls else None,
                 ),
             }
         )
@@ -2561,10 +2573,14 @@ def build_router() -> APIRouter:
             await assessed_quality(service.store, repo, number),
         )
         from ..playbooks.classify import resolve_taxonomy
+        from ..playbooks.mainline_sync import load_alignments
+        from .mainlines import pr_mainline_row
         from .taxonomy import classification_row, related_prs_for
 
         pr_cls = await service.store.get_pr_classification(repo, number)
         taxonomy, _ = await resolve_taxonomy(service.knowledge, service.store, repo)
+        roadmap = await service.knowledge.mainlines(repo)
+        alignments = await load_alignments(service.store, repo)
         topics_by_id = {
             tp.id: tp
             for tp in await service.store.list_pr_topics(repo, active_only=True)
@@ -2582,6 +2598,13 @@ def build_router() -> APIRouter:
             ),
             "evaluation": ev.model_dump(mode="json") if ev and scored else None,
             "classification": classification_row(pr_cls, taxonomy, topics_by_id),
+            "mainline": pr_mainline_row(
+                number,
+                roadmap,
+                alignments,
+                category_id=pr_cls.effective_category if pr_cls else None,
+                topic_id=pr_cls.effective_topic if pr_cls else None,
+            ),
             "related_prs": related,
             "quality": quality.model_dump(mode="json") if quality and scored else None,
             "quick_quality": quick.model_dump(mode="json")

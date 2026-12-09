@@ -47,6 +47,7 @@ from ..domain.permissions import Permission
 from ..domain.ports import (
     AgentRunner,
     CiProvider,
+    FeishuPort,
     ForgeReader,
     GpuStatus,
     LabHost,
@@ -308,6 +309,8 @@ class PlaybookContext:
     """Record a live progress step for this job outside an agent run."""
     run_lab_checks: Callable[..., Awaitable[Any]] | None = None
     """Run self-improvement checks on a configured shared lab machine (CPU only)."""
+    feishu: FeishuPort | None = None
+    """Read Feishu Docx, Wiki, and Bitable planning sources (internal only)."""
     _codeowners: list[OwnerRule] | None = None
 
     async def read_pr(self, repo: str, number: int) -> PrSnapshot | None:

@@ -47,6 +47,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from ..domain.actions import ActionKind, Proposal, ProposalState
 from ..domain.agents import AgentQuestion, QuestionState
 from ..domain.clock import as_utc
+from ..domain.dispatch import IssueAssignee, MemberDispatchProfile
 from ..domain.issues import IssueDiagnosis, IssueEvaluation
 from ..domain.memory import MemoryChange, MemoryChangeState, Signal
 from ..domain.merge_gate import MergeArm
@@ -1171,6 +1172,118 @@ class SqliteStore:
             stmt = stmt.where(m.pr_assignees.c.number == number)
         rows = await self._fetch(stmt.order_by(m.pr_assignees.c.at))
         return [_assignee(r) for r in rows]
+
+    async def add_issue_assignee(self, assignee: IssueAssignee) -> IssueAssignee:
+        a = assignee
+        async with self._write, self._engine.begin() as conn:
+            row = (
+                await conn.execute(
+                    select(m.issue_assignees).where(
+                        m.issue_assignees.c.repo == a.repo,
+                        m.issue_assignees.c.number == a.number,
+                        func.lower(m.issue_assignees.c.login) == a.login.lower(),
+                        m.issue_assignees.c.role == a.role,
+                    )
+                )
+            ).first()
+            if row is not None:
+                kept = IssueAssignee(
+                    repo=row.repo,
+                    number=row.number,
+                    login=row.login,
+                    role=row.role,
+                    kind=row.kind,
+                    by=row.by,
+                    at=datetime.fromisoformat(row.at),
+                )
+                if kept.kind == "assigned" or a.kind == "claimed":
+                    return kept
+                await conn.execute(
+                    update(m.issue_assignees)
+                    .where(
+                        m.issue_assignees.c.repo == a.repo,
+                        m.issue_assignees.c.number == a.number,
+                        m.issue_assignees.c.login == kept.login,
+                        m.issue_assignees.c.role == a.role,
+                    )
+                    .values(kind=a.kind, by=a.by, at=ts(a.at))
+                )
+                return kept.model_copy(update={"kind": a.kind, "by": a.by, "at": a.at})
+            await conn.execute(
+                insert(m.issue_assignees).values(
+                    repo=a.repo,
+                    number=a.number,
+                    login=a.login,
+                    role=a.role,
+                    kind=a.kind,
+                    by=a.by,
+                    at=ts(a.at),
+                )
+            )
+            return a
+
+    async def remove_issue_assignee(
+        self, repo: str, number: int, login: str, role: str
+    ) -> bool:
+        async with self._write, self._engine.begin() as conn:
+            result = await conn.execute(
+                delete(m.issue_assignees).where(
+                    m.issue_assignees.c.repo == repo,
+                    m.issue_assignees.c.number == number,
+                    func.lower(m.issue_assignees.c.login) == login.lower(),
+                    m.issue_assignees.c.role == role,
+                )
+            )
+            return bool(result.rowcount)
+
+    async def list_issue_assignees(
+        self, repo: str | None = None, number: int | None = None
+    ) -> list[IssueAssignee]:
+        stmt = select(m.issue_assignees)
+        if repo is not None:
+            stmt = stmt.where(m.issue_assignees.c.repo == repo)
+        if number is not None:
+            stmt = stmt.where(m.issue_assignees.c.number == number)
+        rows = await self._fetch(stmt.order_by(m.issue_assignees.c.at))
+        return [
+            IssueAssignee(
+                repo=r.repo,
+                number=r.number,
+                login=r.login,
+                role=r.role,
+                kind=r.kind,
+                by=r.by,
+                at=datetime.fromisoformat(r.at),
+            )
+            for r in rows
+        ]
+
+    async def save_member_dispatch(self, profile: MemberDispatchProfile) -> None:
+        key = profile.login.lower()
+        async with self._write, self._engine.begin() as conn:
+            await conn.execute(
+                delete(m.member_dispatch_profiles).where(
+                    m.member_dispatch_profiles.c.repo == profile.repo,
+                    m.member_dispatch_profiles.c.login == key,
+                )
+            )
+            await conn.execute(
+                insert(m.member_dispatch_profiles).values(
+                    repo=profile.repo,
+                    login=key,
+                    display_login=profile.login,
+                    updated_at=ts(profile.updated_at),
+                    data=_dump(profile),
+                )
+            )
+
+    async def list_member_dispatch(self, repo: str) -> list[MemberDispatchProfile]:
+        rows = await self._fetch(
+            select(m.member_dispatch_profiles)
+            .where(m.member_dispatch_profiles.c.repo == repo)
+            .order_by(m.member_dispatch_profiles.c.login)
+        )
+        return _many(MemberDispatchProfile, rows)
 
     async def list_aliases(self) -> list[PersonAlias]:
         rows = await self._fetch(

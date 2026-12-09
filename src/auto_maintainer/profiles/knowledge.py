@@ -24,6 +24,12 @@ from typing import Any
 
 import yaml
 
+from ..domain.mainlines import (
+    MainlineRoadmap,
+    dump_mainlines_yaml,
+    mainlines_to_stage_goals,
+    parse_mainlines_yaml,
+)
 from ..domain.memory import repo_dir
 from ..domain.ports import MemoryStore
 from ..domain.pr_taxonomy import PrTaxonomy, dump_taxonomy_yaml, parse_taxonomy_yaml
@@ -33,6 +39,7 @@ from ..domain.scoring import StageGoal
 STAGE_GOALS = "rubric/stage_goals.yaml"
 LABEL_RULES = "knowledge/labels.yaml"
 PR_TAXONOMY = "knowledge/pr_taxonomy.yaml"
+MAINLINES = "roadmap/mainlines.yaml"
 FLAKES = "ci/flake_signatures.yaml"
 LESSONS = "knowledge/review_lessons.md"
 """What the maintainers taught about reviewing the repository's PRs: every review,
@@ -72,6 +79,11 @@ def pr_taxonomy_path(repo: str) -> str:
     return f"{repo_dir(repo)}/{PR_TAXONOMY}"
 
 
+def mainlines_path(repo: str) -> str:
+    """Where a repository's approved task mainlines roadmap lives in the memory repo."""
+    return f"{repo_dir(repo)}/{MAINLINES}"
+
+
 class Knowledge:
     def __init__(self, memory: MemoryStore) -> None:
         self._memory = memory
@@ -89,7 +101,20 @@ class Knowledge:
         path = profile.priority.stage_goals or STAGE_GOALS
         data = await self._yaml(f"{repo_dir(repo)}/{path}")
         items = data.get("stage_goals", data) if isinstance(data, dict) else data
-        return [StageGoal.model_validate(g) for g in items or []]
+        goals = [StageGoal.model_validate(g) for g in items or []]
+        roadmap = await self.mainlines(repo)
+        if roadmap is not None:
+            seen = {g.id for g in goals}
+            for synthesized in mainlines_to_stage_goals(roadmap):
+                if synthesized.id not in seen:
+                    goals.append(synthesized)
+                    seen.add(synthesized.id)
+        return goals
+
+    async def mainlines(self, repo: str) -> MainlineRoadmap | None:
+        """Approved task mainlines roadmap from ``roadmap/mainlines.yaml``, if any."""
+        text = await self._memory.read_text(mainlines_path(repo))
+        return parse_mainlines_yaml(text)
 
     async def label_rules(self, repo: str, profile: RepoProfile) -> list[LabelRule]:
         rules = profile.labels.rules
@@ -212,3 +237,7 @@ def dump_stage_goals(goals: list[StageGoal]) -> str:
 
 def dump_pr_taxonomy(taxonomy: PrTaxonomy) -> str:
     return dump_taxonomy_yaml(taxonomy)
+
+
+def dump_mainlines(roadmap: MainlineRoadmap) -> str:
+    return dump_mainlines_yaml(roadmap)

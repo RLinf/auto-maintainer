@@ -231,6 +231,7 @@ export interface PrRow {
   quality: ReviewQuality | null;
   quick_quality: QuickQuality | null;
   classification?: PrClassification | null;
+  mainline?: PrMainlineInfo | null;
 }
 
 export type CategoryColor = "blue" | "green" | "purple" | "amber" | "rose" | "teal" | "indigo" | "slate";
@@ -343,6 +344,347 @@ export interface RepoTaxonomyView {
   corrections_count: number;
   unclassified_count: number;
   total_open: number;
+  active_job: { id: string; status: string; updated_at: string } | null;
+}
+
+// ---- Task Mainlines & Feishu Integration -------------------------------------------------------
+
+export type FeishuSourceKind = "docx" | "wiki" | "bitable";
+export type FeishuSourceRole = "roadmap" | "weekly" | "bitable" | "spec";
+export type DeliverableStage = "gap" | "planned" | "in_progress" | "in_review" | "blocked" | "done";
+export type AlignmentKind = "critical_path" | "on_track" | "off_track";
+
+export interface FeishuSourceConfig {
+  id: string;
+  title: string;
+  url: string;
+  kind: FeishuSourceKind;
+  role: FeishuSourceRole;
+  enabled: boolean;
+  last_synced_at?: string | null;
+  last_revision?: string | null;
+}
+
+export interface MainlineDeliverable {
+  id: string;
+  title: string;
+  description: string;
+  owner: string | null;
+  owner_raw: string;
+  doc_status: string;
+  due_date: string | null;
+  critical_path: boolean;
+  linked_issues: number[];
+  linked_prs: number[];
+  linked_topics: string[];
+  source_id: string | null;
+  source_anchor: string;
+  pinned: boolean;
+}
+
+export interface Mainline {
+  id: string;
+  title: string;
+  objective: string;
+  priority: "P0" | "P1" | "P2";
+  status: "active" | "planning" | "paused" | "completed";
+  color: CategoryColor;
+  owner: string | null;
+  milestone: string;
+  target_date: string | null;
+  linked_categories: string[];
+  linked_tracking_issues?: number[];
+  boost?: number;
+  deliverables: MainlineDeliverable[];
+  source_id: string | null;
+  pinned: boolean;
+}
+
+export interface MainlineRoadmap {
+  version: number;
+  sources: FeishuSourceConfig[];
+  mainlines: Mainline[];
+  notes: string;
+  updated_at?: string | null;
+  updated_by?: string | null;
+}
+
+export interface DeliverableProgress {
+  deliverable_id: string;
+  stage: DeliverableStage;
+  open_prs: number[];
+  merged_prs: number[];
+  failing_prs: number[];
+  open_issues: number[];
+  drift: string | null;
+}
+
+export interface MainlineSummary {
+  id: string;
+  title: string;
+  priority: "P0" | "P1" | "P2";
+  status: "active" | "planning" | "paused" | "completed";
+  color: CategoryColor;
+  owner: string | null;
+  milestone: string;
+  target_date: string | null;
+  total_deliverables: number;
+  done_deliverables: number;
+  progress_pct: number;
+  gap_count: number;
+  blocker_count: number;
+  drift_count: number;
+  open_pr_count: number;
+  needs_review_count: number;
+  source_url: string | null;
+}
+
+export interface MainlineGapItem {
+  mainline_id: string;
+  mainline_title: string;
+  mainline_priority: "P0" | "P1" | "P2";
+  mainline_color: CategoryColor;
+  deliverable_id: string;
+  deliverable_title: string;
+  description: string;
+  owner: string | null;
+  owner_raw: string;
+  critical_path: boolean;
+  due_date: string | null;
+  stage: DeliverableStage;
+  open_prs: number[];
+  failing_prs: number[];
+  merged_prs: number[];
+  open_issues: number[];
+  drift: string | null;
+}
+
+export interface FocusRatio {
+  critical_path: number;
+  critical_path_needs_review: number;
+  on_track: number;
+  on_track_needs_review: number;
+  off_track: number;
+  off_track_needs_review: number;
+  total_open: number;
+}
+
+export interface PrMainlineInfo {
+  mainline_id: string;
+  mainline_title: string;
+  mainline_priority: "P0" | "P1" | "P2";
+  mainline_color: CategoryColor;
+  deliverable_id: string | null;
+  deliverable_title: string | null;
+  alignment: AlignmentKind;
+  rationale: string;
+  overridden: boolean;
+}
+
+export interface FeishuCachedDocInfo {
+  title: string;
+  revision: string;
+  fetched_at: string;
+  records_count: number;
+}
+
+export interface MainlineDraft {
+  roadmap: MainlineRoadmap;
+  change_summary: string[];
+  source_titles: string[];
+  fetch_errors: string[];
+  generated_at: string;
+}
+
+export interface RepoMainlinesView {
+  repo: string;
+  roadmap: MainlineRoadmap | null;
+  draft: MainlineDraft | null;
+  summaries: MainlineSummary[];
+  deliverable_progress: Record<string, DeliverableProgress>;
+  gaps: MainlineGapItem[];
+  drifts: MainlineGapItem[];
+  blockers: MainlineGapItem[];
+  focus_ratio: FocusRatio;
+  feishu_status: {
+    app_configured: boolean;
+    webhook_configured: boolean;
+    cached_docs: Record<string, FeishuCachedDocInfo>;
+  };
+  tracking_issues: { number: number; title: string }[];
+  can_configure: boolean;
+  gate: GateDecision | null;
+  active_job: { id: string; status: string; updated_at: string } | null;
+}
+
+export interface FeishuSettingsView {
+  secrets: SecretInfo[];
+  app_configured: boolean;
+  webhook_configured: boolean;
+  can_configure: boolean;
+  reason: string;
+}
+
+export interface FeishuTestResult {
+  ok: boolean;
+  detail: string;
+  app_configured: boolean;
+  webhook_configured: boolean;
+  card_sent?: boolean;
+  card_error?: string;
+}
+
+// ---- Task Dispatch Center, Workload, SLA Radar & My Desk ---------------------------------------
+
+export type BallInCourt = "triage" | "reviewer" | "author" | "ci" | "merge";
+export type MemberLoadStatus = "available" | "busy" | "overloaded" | "ooo";
+
+export interface IssueAssignee {
+  repo: string;
+  number: number;
+  login: string;
+  role: "owner" | "triager";
+  kind: "claimed" | "assigned";
+  by: string;
+  at: string;
+}
+
+export interface MemberWorkload {
+  login: string;
+  alias: string;
+  role: string;
+  areas: string[];
+  focus_areas: string[];
+  feishu_open_id: string;
+  ooo_until: string | null;
+  ooo_note: string;
+  is_ooo: boolean;
+  weekly_review_cap: number;
+  weekly_owner_cap: number;
+  active_reviews: number;
+  waiting_on_me_reviews: number;
+  owned_prs: number;
+  owned_issues: number;
+  load_ratio: number;
+  status: MemberLoadStatus;
+}
+
+export interface AssigneeSuggestion {
+  login: string;
+  alias: string;
+  score: number;
+  reason: string;
+  load_status: MemberLoadStatus;
+  active_reviews: number;
+  weekly_review_cap: number;
+}
+
+export interface UnstaffedPrItem {
+  number: number;
+  title: string;
+  author: string;
+  url: string;
+  tier: string | null;
+  court: BallInCourt;
+  waiting_hours: number;
+  overdue: boolean;
+  category_label: string | null;
+  mainline: PrMainlineInfo | null;
+  suggestions: AssigneeSuggestion[];
+}
+
+export interface UnownedIssueItem {
+  number: number;
+  title: string;
+  author: string;
+  url: string;
+  tier: string | null;
+  category: string;
+  suggestions: AssigneeSuggestion[];
+}
+
+export interface SlaAlert {
+  kind: "unstaffed_pr" | "review_overdue" | "ci_blocked_critical" | "unowned_p0_issue";
+  severity: "critical" | "warn";
+  repo: string;
+  number: number | null;
+  item_type: "pr" | "issue";
+  title: string;
+  mainline_title: string | null;
+  ball_in_court: string;
+  waiting_hours: number;
+  sla_hours: number;
+  holders: string[];
+  recommended_assignee: string | null;
+  summary: string;
+}
+
+export interface MyDeskPrItem {
+  number: number;
+  title: string;
+  url: string;
+  court: BallInCourt;
+  waiting_hours: number;
+  overdue: boolean;
+  tier: string | null;
+  mainline_title: string | null;
+  critical_path: boolean;
+  reason: string;
+}
+
+export interface MyDeskTaskItem {
+  kind: "deliverable" | "issue";
+  id: string;
+  number: number | null;
+  title: string;
+  subtitle: string;
+  stage: string;
+  tier: string | null;
+  critical_path: boolean;
+}
+
+export interface MyDeskView {
+  login: string;
+  is_ooo: boolean;
+  ooo_until: string | null;
+  blocking_others: MyDeskPrItem[];
+  my_prs_need_action: MyDeskPrItem[];
+  ready_to_land: MyDeskPrItem[];
+  my_tasks: MyDeskTaskItem[];
+}
+
+export interface SprintDispatchPlan {
+  headline: string;
+  must_land: { number: number; title: string; reason: string; next_step: string }[];
+  must_start: { deliverable_id?: string | null; issue_number?: number | null; title: string; suggested_owner?: string | null; reason: string }[];
+  rebalance: { kind: "pr" | "issue"; number: number; role: "owner" | "reviewer"; to_login: string; reason: string }[];
+  defer: { number: number; reason: string }[];
+  generated_at: string;
+  by: string | null;
+}
+
+export interface DigestConfig {
+  enabled: boolean;
+  chat_id: string;
+  cadence: "daily" | "weekly";
+  alert_on_sla: boolean;
+  last_sent_at: string | null;
+}
+
+export interface RepoDispatchView {
+  repo: string;
+  workloads: MemberWorkload[];
+  court_counts: Record<BallInCourt, number>;
+  unstaffed_prs: UnstaffedPrItem[];
+  unowned_issues: UnownedIssueItem[];
+  sla_alerts: SlaAlert[];
+  my_desk: MyDeskView;
+  sprint_plan: SprintDispatchPlan | null;
+  digest_config: DigestConfig;
+  digest_preview: string;
+  feishu_configured: boolean;
+  can_assign: boolean;
+  can_configure: boolean;
   active_job: { id: string; status: string; updated_at: string } | null;
 }
 
@@ -1047,6 +1389,7 @@ export interface PrDetail {
   own_review?: boolean;
   evaluation: Evaluation | null;
   classification?: PrClassification | null;
+  mainline?: PrMainlineInfo | null;
   related_prs?: RelatedPr[];
   quality: ReviewQuality | null;
   quick_quality: QuickQuality | null;

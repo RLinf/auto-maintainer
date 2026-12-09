@@ -25,6 +25,7 @@ from .ci_rules import CiRulesPlaybook
 from .classify import ClassifyPlaybook, ClassifyScan
 from .commands import Commands
 from .comment_check import CommentCheckPlaybook, CommentScan
+from .dispatch_plan import DispatchDigestTick, DispatchPlanPlaybook
 from .evaluate import EvaluatePlaybook
 from .fix import FixPlaybook
 from .fix_ci import FixCiPlaybook
@@ -37,6 +38,7 @@ from .issue_comment_triage import IssueCommentTriagePlaybook
 from .issue_diagnose import IssueDiagnosePlaybook
 from .issue_evaluate import IssueEvaluatePlaybook
 from .learn import LearnFromRejection
+from .mainline_sync import MainlinePlaybook, MainlineScan
 from .merge import MergePlaybook
 from .merge_base import MergeBasePlaybook
 from .onboard import Onboard, ProfileDrift
@@ -97,6 +99,10 @@ def all_playbooks() -> list[Playbook]:
         IssueCommentTriagePlaybook(),
         ClassifyPlaybook(),
         ClassifyScan(),
+        MainlinePlaybook(),
+        MainlineScan(),
+        DispatchPlanPlaybook(),
+        DispatchDigestTick(),
     ]
 
 

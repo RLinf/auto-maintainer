@@ -39,6 +39,8 @@ const PLAYBOOK: Record<string, { label: string; icon: IconName }> = {
   quality: { label: "Quality score", icon: "sparkles" },
   quick_quality: { label: "Quick quality score", icon: "sparkles" },
   classify: { label: "PR classification", icon: "filter" },
+  mainline_sync: { label: "Mainline & Feishu sync", icon: "compass" },
+  dispatch_plan: { label: "Sprint & dispatch plan", icon: "compass" },
 };
 
 export function playbookLabel(name: string): string {

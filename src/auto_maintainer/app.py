@@ -56,6 +56,7 @@ from .labs.executor import GpuThresholds, LabExecutor
 from .labs.hosts import LocalLabHost, SshLabHost
 from .labs.sessions import LabSessionServer
 from .memory.git_store import GitMemoryStore
+from .notify.feishu import FeishuClient
 from .notify.webhook import ChannelConfig, WebhookNotifier
 from .resources import data_dir, defaults_dir
 from .selfupdate import GitServiceUpdater, export_source
@@ -327,6 +328,7 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
             files,
         )
 
+    secrets_store = FileSecretStore(CONFIG_DIR / "provider-keys.json")
     adapters = Adapters(
         forge=reader,
         actuator_reader=fresh_reader,
@@ -343,12 +345,13 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
             pypi_mirror=host_mirror,
         ),
         notifier=WebhookNotifier(channels),
+        feishu=FeishuClient(secrets_store),
         clock=clock,
         labs=labs,
         lab_runner=lab_runner,
         publisher=workspace if cfg.code_repo else None,
         updater=updater,
-        secrets=FileSecretStore(CONFIG_DIR / "provider-keys.json"),
+        secrets=secrets_store,
         reconfigure=reconfigure,
         user_tokens=user_tokens,
         grant_scopes=grant_scopes,

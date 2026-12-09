@@ -41,6 +41,7 @@ import { ExplainCiButton, failedChecks, FixCiButton, FixCiForm } from "../fixCi"
 import { PrPeopleCards } from "../assignees";
 import { CodeOwnersCard } from "../codeOwners";
 import { PrClassificationCard, RelatedPrsCard } from "../taxonomy";
+import { PrMainlineCard } from "../mainlines";
 import { ReviewProgressPanel } from "../progress";
 import { ACTIVE, PrWork, usePrWork } from "../jobs";
 import { openJob } from "../openJob";
@@ -361,6 +362,7 @@ export default function PrPage({ me }: { me: Me }) {
         <aside key={rest} className="side">
           <PrPeopleCards repo={full} number={pr.number} author={pr.author} assignees={d.assignees ?? []} me={me.login} />
           <PrClassificationCard repo={full} number={pr.number} classification={d.classification} />
+          <PrMainlineCard repo={full} number={pr.number} mainline={d.mainline} />
           <RelatedPrsCard repo={full} number={pr.number} related={d.related_prs} />
           <CodeOwnersCard repo={full} number={pr.number} head={pr.head_sha} />
           <QualityCard

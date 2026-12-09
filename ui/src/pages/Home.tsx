@@ -19,6 +19,8 @@ import { Skeleton, useRememberedView, useTab } from "../ui";
 import { ACTIVE, useWork } from "../jobs";
 import { AgentWork, GettingStarted, ReviewCard } from "./homeParts";
 import { HomeCategoriesCard } from "../taxonomy";
+import { HomeMainlinesBar } from "../mainlines";
+import { HomeMyDeskCard } from "../dispatch";
 import { ToursCard } from "../tour";
 import { ChangeCard } from "./Memory";
 import { QuestionCard } from "./Questions";
@@ -84,7 +86,8 @@ export default function HomePage({ me }: { me: Me }) {
   const [, setSearchParams] = useSearchParams();
   const activeCategory = viewParams.get("rcat") || null;
   const activeTopic = viewParams.get("rtopic") || null;
-  const setHomeFilter = (changes: { rcat?: string | null; rtopic?: string | null }) =>
+  const activeMainline = viewParams.get("rmain") || null;
+  const setHomeFilter = (changes: { rcat?: string | null; rtopic?: string | null; rmain?: string | null }) =>
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
@@ -207,12 +210,20 @@ export default function HomePage({ me }: { me: Me }) {
       )}
       <AgentWork me={me} />
       {scope && (
+        <HomeMainlinesBar
+          repo={scope}
+          activeMainline={activeMainline}
+          onPickMainline={(id) => setHomeFilter({ rmain: id, rcat: null, rtopic: null })}
+        />
+      )}
+      {scope && <HomeMyDeskCard repo={scope} login={me.login} />}
+      {scope && (
         <HomeCategoriesCard
           repo={scope}
           activeCategory={activeCategory}
           activeTopic={activeTopic}
-          onPickCategory={(id) => setHomeFilter({ rcat: id, rtopic: null })}
-          onPickTopic={(id) => setHomeFilter({ rtopic: id, rcat: null })}
+          onPickCategory={(id) => setHomeFilter({ rcat: id, rtopic: null, rmain: null })}
+          onPickTopic={(id) => setHomeFilter({ rtopic: id, rcat: null, rmain: null })}
         />
       )}
       <ReviewCard
@@ -223,8 +234,10 @@ export default function HomePage({ me }: { me: Me }) {
         searchParams={viewParams}
         activeCategory={activeCategory}
         activeTopic={activeTopic}
-        onPickCategory={(id) => setHomeFilter({ rcat: id, rtopic: null })}
-        onPickTopic={(id) => setHomeFilter({ rtopic: id, rcat: null })}
+        activeMainline={activeMainline}
+        onPickCategory={(id) => setHomeFilter({ rcat: id, rtopic: null, rmain: null })}
+        onPickTopic={(id) => setHomeFilter({ rtopic: id, rcat: null, rmain: null })}
+        onPickMainline={(id) => setHomeFilter({ rmain: id, rcat: null, rtopic: null })}
       />
 
       <section id="decisions" className="stack" style={{ gap: 12, minWidth: 0 }}>

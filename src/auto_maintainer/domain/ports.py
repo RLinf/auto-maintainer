@@ -43,8 +43,10 @@ from .agents import (
     QuestionState,
     RuntimeHealth,
 )
+from .dispatch import IssueAssignee, MemberDispatchProfile
 from .events import Event
 from .issues import IssueDiagnosis, IssueEvaluation
+from .mainlines import FeishuDocRef, FeishuFetchedDoc
 from .memory import MemoryChange, MemoryChangeState, Signal
 from .merge_gate import MergeArm
 from .permissions import Permission
@@ -711,6 +713,20 @@ class Notifier(Protocol):
 
 
 @runtime_checkable
+class FeishuPort(Protocol):
+    """Feishu/Lark document reader (Docx, Wiki, Bitable) and interactive card sender."""
+
+    async def status(self) -> dict[str, Any]: ...
+    async def check_connection(self) -> dict[str, Any]: ...
+    async def fetch_doc(
+        self, ref: FeishuDocRef, *, source_id: str = ""
+    ) -> FeishuFetchedDoc: ...
+    async def send_card(
+        self, card: dict[str, Any], *, chat_id: str | None = None
+    ) -> bool: ...
+
+
+@runtime_checkable
 class EventSink(Protocol):
     async def publish(self, event: Event) -> None: ...
 
@@ -1054,6 +1070,20 @@ class Store(Protocol):
     ) -> list[PrAssignee]:
         """The owners and reviewers of PRs, oldest first."""
         ...
+
+    async def add_issue_assignee(self, assignee: IssueAssignee) -> IssueAssignee: ...
+
+    async def remove_issue_assignee(
+        self, repo: str, number: int, login: str, role: str
+    ) -> bool: ...
+
+    async def list_issue_assignees(
+        self, repo: str | None = None, number: int | None = None
+    ) -> list[IssueAssignee]: ...
+
+    async def save_member_dispatch(self, profile: MemberDispatchProfile) -> None: ...
+
+    async def list_member_dispatch(self, repo: str) -> list[MemberDispatchProfile]: ...
 
     async def list_aliases(self) -> list[PersonAlias]:
         """Every login's display name."""

@@ -41,6 +41,7 @@ from ..domain.agents import (
     RuntimeHealth,
 )
 from ..domain.clock import utc_now
+from ..domain.mainlines import FeishuDocRef, FeishuFetchedDoc
 from ..domain.memory import MemoryChange
 from ..domain.permissions import Permission
 from ..domain.ports import (
@@ -1414,6 +1415,47 @@ class RecordingNotifier:
 
     async def send(self, channel: str, text: str, event: str) -> None:
         self.sent.append((channel, text, event))
+
+
+class FakeFeishu:
+    """In-memory ``FeishuPort`` for tests and demo mode."""
+
+    def __init__(self) -> None:
+        self.app_configured: bool = False
+        self.webhook_configured: bool = False
+        self.docs: dict[str, FeishuFetchedDoc] = {}
+        self.sent_cards: list[tuple[str | None, dict[str, Any]]] = []
+
+    async def status(self) -> dict[str, Any]:
+        return {
+            "app_configured": self.app_configured,
+            "webhook_configured": self.webhook_configured,
+        }
+
+    async def check_connection(self) -> dict[str, Any]:
+        ok = self.app_configured or self.webhook_configured
+        return {
+            "app_configured": self.app_configured,
+            "webhook_configured": self.webhook_configured,
+            "ok": ok,
+            "detail": "ok" if ok else "not configured",
+        }
+
+    async def fetch_doc(
+        self, ref: FeishuDocRef, *, source_id: str = ""
+    ) -> FeishuFetchedDoc:
+        doc = self.docs.get(ref.token) or self.docs.get(ref.url)
+        if doc is None:
+            raise RuntimeError(f"Feishu doc not found in FakeFeishu: {ref.token}")
+        return doc.model_copy(update={"source_id": source_id or doc.source_id})
+
+    async def send_card(
+        self, card: dict[str, Any], *, chat_id: str | None = None
+    ) -> bool:
+        if not (self.webhook_configured or (chat_id and self.app_configured)):
+            return False
+        self.sent_cards.append((chat_id, card))
+        return True
 
 
 def report(text: str = "# Review\n\nNo findings.") -> AgentResult:

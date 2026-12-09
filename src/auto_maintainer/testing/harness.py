@@ -40,6 +40,7 @@ from ..service import Adapters, Service, ServiceSettings
 from ..store.sqlite import SqliteStore
 from .fakes import (
     ActingAs,
+    FakeFeishu,
     FakeForge,
     FakeLabRunner,
     FakeMemory,
@@ -135,6 +136,7 @@ class Harness:
         clock: FixedClock,
         sandbox: FakeSandbox,
         notifier: RecordingNotifier,
+        feishu: FakeFeishu,
     ) -> None:
         self.service = service
         self.forge = forge
@@ -143,6 +145,7 @@ class Harness:
         self.clock = clock
         self.sandbox = sandbox
         self.notifier = notifier
+        self.feishu = feishu
         self.store = service.store
 
     @classmethod
@@ -175,6 +178,7 @@ class Harness:
         clock = FixedClock()
         sandbox = FakeSandbox()
         notifier = RecordingNotifier()
+        feishu = FakeFeishu()
         defaults, routing, schedules = load_defaults()
         publisher = FakePublisher()
         adapters = Adapters(
@@ -188,6 +192,7 @@ class Harness:
             workspace=FakeWorkspace(tmp / "ws"),
             sandbox=sandbox,
             notifier=notifier,
+            feishu=feishu,
             clock=clock,
             publisher=publisher if code_repo else None,
             updater=FakeUpdater() if code_repo else None,
@@ -217,7 +222,7 @@ class Harness:
             settle_seconds=(),
         )
         service = Service(adapters, settings, playbooks)
-        h = cls(service, forge, memory, runner, clock, sandbox, notifier)
+        h = cls(service, forge, memory, runner, clock, sandbox, notifier, feishu)
         if layer is not None:
             memory.files[profile_path(repo)] = dump_yaml({"schema": 1, **layer})
         if approve:

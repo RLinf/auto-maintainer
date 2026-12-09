@@ -1248,6 +1248,38 @@ export const TOPICS: Topic[] = [
     ],
     open: [{ to: "/access", label: { en: "Open People & permissions", zh: "打开人员与权限" } }],
   },
+  {
+    id: "roadmap",
+    group: "maintain",
+    icon: "compass",
+    who: ["everyone", "maintainer"],
+    title: { en: "Task mainlines & dispatch", zh: "任务主线与分发中心" },
+    summary: {
+      en: "Connect Feishu planning documents, reconcile deliverables against live GitHub PRs, balance team workload, and track SLA bottlenecks.",
+      zh: "关联飞书规划文档，将主线交付项与 GitHub PR 实时对账，均衡团队负载并追踪 SLA 超时阻塞。",
+    },
+    steps: [
+      {
+        en: "Open [Task mainlines](/roadmap) and connect Feishu Docx, Wiki, or Bitable links under [[Feishu & Planning]] (or paste planning notes), then run [[Sync from Feishu]].",
+        zh: "打开 [任务主线](/roadmap)，在 [[飞书与规划源]] 中添加飞书文档、知识库或多维表格链接（或粘贴规划纪要），再点击 [[从飞书同步]]。",
+      },
+      {
+        en: "Use [[Dispatch & Workload]] to view the PR pipeline, set member capacity or OOO dates, triage unstaffed PRs, and run [[Generate weekly plan]].",
+        zh: "在 [[任务分发与负载]] 中查看 PR 责任球流转、设置成员容量与休假日期、为待分流 PR 指派人选，并点击 [[生成本周规划与分发建议]]。",
+      },
+      {
+        en: "Check [[Gaps & Drift]] for planned deliverables without PRs or Feishu status mismatches, and [[SLA Radar & Digest]] to push Feishu digest cards.",
+        zh: "在 [[缺口与偏差]] 中查看尚未开工的交付项和状态偏差，并在 [[超时雷达与简报]] 中配置或推送飞书简报卡片。",
+      },
+    ],
+    tips: [
+      {
+        en: "Configure Feishu app credentials on [Settings](/settings) under System; credentials stay in the host SecretStore and never enter the memory repository.",
+        zh: "飞书应用凭据在 [设置](/settings) 的系统页中配置；密钥仅保存在宿主机 SecretStore，不会写入记忆仓库。",
+      },
+    ],
+    open: [{ to: "/roadmap", label: { en: "Open Task mainlines", zh: "打开任务主线" } }],
+  },
 ];
 
 export const GLOSSARY: { term: Text; text: Text }[] = [
@@ -1438,7 +1470,7 @@ export const PATHS: { role: Exclude<Role, "everyone">; icon: string; label: Text
     icon: "shield",
     label: { en: "I maintain a repository", zh: "我维护仓库" },
     blurb: { en: "Decide what the service may do, and how it reviews and merges.", zh: "决定服务可以做什么，以及如何评审和合并。" },
-    topics: ["welcome", "approvals", "levels", "repo-settings", "people", "memory", "merge-schedule", "add-repo"],
+    topics: ["welcome", "roadmap", "approvals", "levels", "repo-settings", "people", "memory", "merge-schedule", "add-repo"],
   },
   {
     role: "admin",
@@ -1509,6 +1541,7 @@ export function helpTopicFor(pathname: string, search = ""): string | null {
     return (tab && byTab[tab]) || (tab ? "service-settings" : "my-agents");
   }
   const byPage: Record<string, string> = {
+    "/roadmap": "roadmap",
     "/prs": "find-prs",
     "/issues": "issues",
     "/merge": "merge-schedule",

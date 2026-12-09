@@ -32,6 +32,7 @@ import MergePage from "./pages/Merge";
 import PrPage from "./pages/Pr";
 import QuestionsPage from "./pages/Questions";
 import QueuePage from "./pages/Queue";
+import RoadmapPage from "./pages/Roadmap";
 import { RepoDetailPage, ReposPage } from "./pages/Repos";
 import ServicePage from "./pages/Service";
 import SettingsPage from "./pages/Settings";
@@ -372,6 +373,7 @@ function Shell({ me }: { me: Me }) {
         )}
         <Routes>
           <Route path="/" element={<HomePage me={me} />} />
+          <Route path="/roadmap" element={<RoadmapPage />} />
           <Route path="/merge" element={<MergePage />} />
           <Route path="/prs" element={<QueuePage me={me} />} />
           <Route path="/pr/*" element={<PrPage me={me} />} />

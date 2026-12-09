@@ -1,0 +1,952 @@
+// Repository Task Dispatch Center UI:
+// - useRepoDispatch(repo)
+// - HomeMyDeskCard (compact personal priority buckets for Home.tsx)
+// - DispatchTab (Ball-in-court pipeline, AI weekly sprint plan, team capacity/OOO roster, smart triage)
+// - RadarDigestTab (SLA & bottleneck radar, Feishu interactive digest & alert push center)
+
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
+import {
+  api,
+  type BallInCourt,
+  type DigestConfig,
+  type MemberLoadStatus,
+  type MemberWorkload,
+  type RepoDispatchView,
+} from "./api";
+import { Empty, ErrorBox, issuePath, prPath, Section, Tier, useAct, When } from "./components";
+import { useT } from "./i18n";
+import { Icon } from "./icons";
+import { MainlineBadge } from "./mainlines";
+import { Markdown } from "./markdown";
+import { openJob } from "./openJob";
+import { Skeleton, useToast } from "./ui";
+import { Person } from "./avatar";
+
+export function useRepoDispatch(repo: string) {
+  return useQuery({
+    queryKey: ["dispatch", repo],
+    queryFn: () => api.get<RepoDispatchView>(`/api/repos/${repo}/dispatch`),
+    enabled: !!repo,
+    refetchInterval: (q) => (q.state.data?.active_job ? 8_000 : false),
+  });
+}
+
+const COURT_META: { key: BallInCourt; label: string }[] = [
+  { key: "triage", label: "Needs triage" },
+  { key: "reviewer", label: "Waiting on reviewer" },
+  { key: "author", label: "Waiting on author" },
+  { key: "ci", label: "CI blocked" },
+  { key: "merge", label: "Ready to merge" },
+];
+
+const LOAD_STATUS_LABEL: Record<MemberLoadStatus, string> = {
+  available: "Available",
+  busy: "Busy",
+  overloaded: "Overloaded",
+  ooo: "OOO",
+};
+
+// ---- Home Page: Personal "My Desk" Strip -------------------------------------------------------
+
+export function HomeMyDeskCard({ repo, login }: { repo: string; login: string }) {
+  const t = useT();
+  const q = useRepoDispatch(repo);
+  const [bucket, setBucket] = useState<"blocking" | "action" | "ready" | "tasks">("blocking");
+
+  if (!repo || q.isLoading || !q.data) return null;
+  const desk = q.data.my_desk;
+  const total =
+    desk.blocking_others.length +
+    desk.my_prs_need_action.length +
+    desk.ready_to_land.length +
+    desk.my_tasks.length;
+  if (total === 0 && !desk.is_ooo) return null;
+
+  const buckets = [
+    { id: "blocking" as const, label: t("Blocking others"), count: desk.blocking_others.length },
+    { id: "action" as const, label: t("My PRs need action"), count: desk.my_prs_need_action.length },
+    { id: "ready" as const, label: t("Ready to land"), count: desk.ready_to_land.length },
+    { id: "tasks" as const, label: t("My deliverables & issues"), count: desk.my_tasks.length },
+  ].filter((b) => b.count > 0);
+
+  const activeBucket = buckets.some((b) => b.id === bucket) ? bucket : (buckets[0]?.id ?? "blocking");
+
+  return (
+    <section className="card home-mydesk">
+      <div className="home-cat-head">
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          <Icon name="user" size={16} />
+          <strong style={{ fontSize: 15 }}>{t("My desk")}</strong>
+          <span className="small muted">@{login}</span>
+          {desk.is_ooo && (
+            <span className="ml-alert-chip warn">
+              {t("OOO")}
+              {desk.ooo_until ? ` → ${desk.ooo_until}` : ""}
+            </span>
+          )}
+        </div>
+        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+          {buckets.map((b) => (
+            <button
+              key={b.id}
+              type="button"
+              className={`chip-btn ${activeBucket === b.id ? "on" : ""}`}
+              style={{ borderStyle: "solid", height: 28 }}
+              onClick={() => setBucket(b.id)}
+            >
+              {b.label} <span className="n">{b.count}</span>
+            </button>
+          ))}
+          <Link to={`/roadmap?repo=${encodeURIComponent(repo)}&tab=dispatch`} className="btn ghost sm">
+            {t("Dispatch center")} →
+          </Link>
+        </div>
+      </div>
+
+      {activeBucket === "tasks" ? (
+        <div className="list">
+          {desk.my_tasks.slice(0, 6).map((item) => (
+            <div key={item.id} className="list-row">
+              {item.tier && <Tier tier={item.tier} />}
+              <div className="stack tax-grow" style={{ gap: 2 }}>
+                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                  {item.kind === "issue" && item.number ? (
+                    <Link to={issuePath(repo, item.number)} style={{ fontWeight: 550 }}>
+                      {item.title}
+                    </Link>
+                  ) : (
+                    <Link to={`/roadmap?repo=${encodeURIComponent(repo)}`} style={{ fontWeight: 550 }}>
+                      {item.title}
+                    </Link>
+                  )}
+                  {item.critical_path && <span className="ml-alert-chip bad">{t("Critical path")}</span>}
+                </div>
+                <span className="small muted">{item.subtitle}</span>
+              </div>
+              <span className="pill">{t(item.stage)}</span>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="list">
+          {(activeBucket === "blocking"
+            ? desk.blocking_others
+            : activeBucket === "action"
+              ? desk.my_prs_need_action
+              : desk.ready_to_land
+          )
+            .slice(0, 6)
+            .map((p) => (
+              <div key={p.number} className="list-row">
+                <Tier tier={p.tier} />
+                <div className="stack tax-grow" style={{ gap: 2 }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <Link to={prPath(repo, p.number)} style={{ fontWeight: 550 }}>
+                      #{p.number} {p.title}
+                    </Link>
+                    {p.mainline_title && <span className="pill">{p.mainline_title}</span>}
+                    {p.overdue && <span className="ml-alert-chip bad">{Math.round(p.waiting_hours)}h</span>}
+                  </div>
+                  <span className="small muted">
+                    {t(p.reason)} · {Math.round(p.waiting_hours)}h
+                  </span>
+                </div>
+              </div>
+            ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+// ---- Roadmap Tab: Dispatch & Workload ----------------------------------------------------------
+
+export function DispatchTab({ repo }: { repo: string }) {
+  const t = useT();
+  const toast = useToast();
+  const q = useRepoDispatch(repo);
+  const [notifyFeishu, setNotifyFeishu] = useState(false);
+  const [editingMember, setEditingMember] = useState<MemberWorkload | null>(null);
+
+  const assignAct = useAct(
+    (payload: {
+      items: { kind: "pr" | "issue"; number: number; login: string; role: "owner" | "reviewer" | "triager"; reason?: string }[];
+      notify_feishu: boolean;
+    }) => api.post<{ assigned: number; feishu_sent: number }>(`/api/repos/${repo}/dispatch/assign`, payload),
+    [["dispatch", repo], ["prs"], ["issues"]],
+  );
+
+  const planAct = useAct(
+    () => api.post<{ run: string; event: string }>(`/api/repos/${repo}/dispatch/plan`, {}),
+    [["dispatch", repo], ["work"]],
+  );
+
+  const saveMember = useAct(
+    (payload: {
+      login: string;
+      weekly_review_cap: number;
+      weekly_owner_cap: number;
+      ooo_until: string | null;
+      ooo_note: string;
+      focus_areas: string[];
+      feishu_open_id: string;
+    }) =>
+      api.put(`/api/repos/${repo}/dispatch/members/${encodeURIComponent(payload.login)}`, {
+        weekly_review_cap: payload.weekly_review_cap,
+        weekly_owner_cap: payload.weekly_owner_cap,
+        ooo_until: payload.ooo_until,
+        ooo_note: payload.ooo_note,
+        focus_areas: payload.focus_areas,
+        feishu_open_id: payload.feishu_open_id,
+      }),
+    [["dispatch", repo]],
+  );
+
+  if (q.isLoading) {
+    return (
+      <div className="card">
+        <Skeleton rows={6} />
+      </div>
+    );
+  }
+  if (q.error) return <ErrorBox error={q.error} />;
+  const data = q.data;
+  if (!data) return null;
+
+  const busy = !!data.active_job || planAct.isPending;
+
+  const dispatchOne = (
+    kind: "pr" | "issue",
+    number: number,
+    login: string,
+    role: "owner" | "reviewer" | "triager",
+    reason = "",
+  ) =>
+    assignAct.mutate(
+      { items: [{ kind, number, login, role, reason }], notify_feishu: notifyFeishu },
+      {
+        onSuccess: (res) =>
+          toast({
+            title: `${t("Assigned")} @${login}`,
+            body: res.feishu_sent > 0 ? t("Notification card sent to Feishu.") : undefined,
+            icon: "check",
+          }),
+      },
+    );
+
+  const applyAllRebalance = () => {
+    const items = data.sprint_plan?.rebalance ?? [];
+    if (!items.length) return;
+    assignAct.mutate(
+      {
+        items: items.map((it) => ({
+          kind: it.kind,
+          number: it.number,
+          login: it.to_login,
+          role: it.role,
+          reason: it.reason,
+        })),
+        notify_feishu: notifyFeishu,
+      },
+      {
+        onSuccess: (res) =>
+          toast({
+            title: `${t("Applied")} ${res.assigned} ${t("dispatch assignments")}`,
+            icon: "check",
+          }),
+      },
+    );
+  };
+
+  return (
+    <div className="stack" style={{ gap: 16 }}>
+      {/* Ball-in-court pipeline strip */}
+      <section className="card stack" style={{ gap: 10 }}>
+        <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+          <strong>{t("PR ball-in-court pipeline")}</strong>
+          <span className="spacer" />
+          {data.feishu_configured && (
+            <label className="row small" style={{ gap: 5 }}>
+              <input
+                type="checkbox"
+                checked={notifyFeishu}
+                onChange={(e) => setNotifyFeishu(e.target.checked)}
+              />
+              {t("Notify assignee via Feishu")}
+            </label>
+          )}
+        </div>
+        <div className="dispatch-court-grid">
+          {COURT_META.map((c) => (
+            <div key={c.key} className={`dispatch-court-tile court-${c.key}`}>
+              <span className="dispatch-court-num">{data.court_counts[c.key] ?? 0}</span>
+              <span className="small muted">{t(c.label)}</span>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* AI Weekly Sprint & Dispatch Plan */}
+      <Section
+        title={t("AI weekly sprint & dispatch plan")}
+        aside={
+          <button
+            type="button"
+            className="primary sm"
+            disabled={busy}
+            onClick={() =>
+              planAct.mutate(undefined, {
+                onSuccess: (res) =>
+                  toast({
+                    title: t("Generating weekly sprint & dispatch plan"),
+                    body: t("Running in the background; this page updates automatically."),
+                    icon: "sparkles",
+                    action: res.event ? { label: t("Watch"), onClick: () => openJob(res.event) } : undefined,
+                  }),
+              })
+            }
+          >
+            <Icon name="sparkles" size={14} />
+            {busy ? t("Planning…") : t("Generate weekly plan")}
+          </button>
+        }
+      >
+        {!data.sprint_plan ? (
+          <div className="small muted">
+            {t("Let an agent synthesize this week's Must-Land PRs, Must-Start mainline gaps, reviewer rebalance assignments, and items to defer.")}
+          </div>
+        ) : (
+          <div className="stack" style={{ gap: 12 }}>
+            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <strong>{data.sprint_plan.headline}</strong>
+              <span className="small muted">
+                <When at={data.sprint_plan.generated_at} />
+              </span>
+            </div>
+            <div className="dispatch-plan-grid">
+              <div className="dispatch-plan-col">
+                <strong className="small">{t("Must land")} ({data.sprint_plan.must_land.length})</strong>
+                {data.sprint_plan.must_land.length === 0 ? (
+                  <span className="small muted">{t("None")}</span>
+                ) : (
+                  data.sprint_plan.must_land.map((it) => (
+                    <div key={`land-${it.number}`} className="dispatch-plan-item">
+                      <Link to={prPath(repo, it.number)} style={{ fontWeight: 550 }}>
+                        PR #{it.number} {it.title}
+                      </Link>
+                      <span className="small muted">{it.reason}</span>
+                      {it.next_step && <span className="small">→ {it.next_step}</span>}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="dispatch-plan-col">
+                <strong className="small">{t("Must start")} ({data.sprint_plan.must_start.length})</strong>
+                {data.sprint_plan.must_start.length === 0 ? (
+                  <span className="small muted">{t("None")}</span>
+                ) : (
+                  data.sprint_plan.must_start.map((it, idx) => (
+                    <div key={`start-${idx}`} className="dispatch-plan-item">
+                      <strong>{it.title}</strong>
+                      <span className="small muted">{it.reason}</span>
+                      {it.suggested_owner && (
+                        <span className="small">
+                          {t("Suggested owner")}: @{it.suggested_owner}
+                        </span>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="dispatch-plan-col">
+                <div className="row">
+                  <strong className="small">{t("Rebalance")} ({data.sprint_plan.rebalance.length})</strong>
+                  {data.can_assign && data.sprint_plan.rebalance.length > 0 && (
+                    <button
+                      type="button"
+                      className="primary sm right"
+                      disabled={assignAct.isPending}
+                      onClick={applyAllRebalance}
+                    >
+                      {t("Apply all")}
+                    </button>
+                  )}
+                </div>
+                {data.sprint_plan.rebalance.length === 0 ? (
+                  <span className="small muted">{t("None")}</span>
+                ) : (
+                  data.sprint_plan.rebalance.map((it, idx) => (
+                    <div key={`reb-${idx}`} className="dispatch-plan-item">
+                      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                        <Link
+                          to={it.kind === "pr" ? prPath(repo, it.number) : issuePath(repo, it.number)}
+                          style={{ fontWeight: 550 }}
+                        >
+                          {it.kind === "pr" ? "PR" : "Issue"} #{it.number}
+                        </Link>
+                        <span className="small">→ @{it.to_login} ({it.role})</span>
+                        {data.can_assign && (
+                          <button
+                            type="button"
+                            className="ghost sm right"
+                            disabled={assignAct.isPending}
+                            onClick={() => dispatchOne(it.kind, it.number, it.to_login, it.role, it.reason)}
+                          >
+                            {t("Apply")}
+                          </button>
+                        )}
+                      </div>
+                      <span className="small muted">{it.reason}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="dispatch-plan-col">
+                <strong className="small">{t("Defer")} ({data.sprint_plan.defer.length})</strong>
+                {data.sprint_plan.defer.length === 0 ? (
+                  <span className="small muted">{t("None")}</span>
+                ) : (
+                  data.sprint_plan.defer.map((it) => (
+                    <div key={`def-${it.number}`} className="dispatch-plan-item">
+                      <Link to={prPath(repo, it.number)} style={{ fontWeight: 550 }}>
+                        PR #{it.number}
+                      </Link>
+                      <span className="small muted">{it.reason}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+        <ErrorBox error={planAct.error || assignAct.error} />
+      </Section>
+
+      {/* Team Capacity & OOO Roster */}
+      <Section title={`${t("Team capacity & workload")} (${data.workloads.length})`}>
+        {editingMember && (
+          <MemberCapacityEditor
+            member={editingMember}
+            saving={saveMember.isPending}
+            onSave={(vals) =>
+              saveMember.mutate(vals, {
+                onSuccess: () => {
+                  setEditingMember(null);
+                  toast({ title: `${t("Capacity updated for")} @${vals.login}`, icon: "check" });
+                },
+              })
+            }
+            onCancel={() => setEditingMember(null)}
+          />
+        )}
+        {data.workloads.length === 0 ? (
+          <div className="small muted">
+            {t("No team members found yet. Add members to the repository's People record or assign PRs to track workload.")}
+          </div>
+        ) : (
+          <div className="dispatch-roster-grid">
+            {data.workloads.map((w) => {
+              const loadPct = Math.min(100, Math.round(w.load_ratio * 100));
+              return (
+                <div key={w.login} className={`dispatch-member-card status-${w.status}`}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <strong>
+                      <Person login={w.login} />
+                    </strong>
+                    {w.alias && <span className="small muted">({w.alias})</span>}
+                    <span className={`ml-stage load-${w.status} right`}>{t(LOAD_STATUS_LABEL[w.status])}</span>
+                  </div>
+                  <div className="ml-progress-track">
+                    <div className={`ml-progress-fill load-bar-${w.status}`} style={{ width: `${loadPct}%` }} />
+                  </div>
+                  <div className="row small muted" style={{ gap: 10, flexWrap: "wrap" }}>
+                    <span>
+                      {t("Reviews")}: {w.active_reviews}/{w.weekly_review_cap}
+                    </span>
+                    <span>
+                      {t("Owned PRs")}: {w.owned_prs}/{w.weekly_owner_cap}
+                    </span>
+                    {w.owned_issues > 0 && (
+                      <span>
+                        {t("Issues")}: {w.owned_issues}
+                      </span>
+                    )}
+                  </div>
+                  {w.is_ooo && (
+                    <div className="small" style={{ color: "var(--warn)" }}>
+                      {t("OOO until")} {w.ooo_until}
+                      {w.ooo_note ? ` · ${w.ooo_note}` : ""}
+                    </div>
+                  )}
+                  {(w.areas.length > 0 || w.focus_areas.length > 0) && (
+                    <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+                      {[...w.areas, ...w.focus_areas].slice(0, 4).map((a) => (
+                        <span key={a} className="pill">
+                          {a}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div className="row" style={{ gap: 6 }}>
+                    {w.feishu_open_id && (
+                      <span className="small muted" title={w.feishu_open_id}>
+                        Feishu ✓
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="ghost sm right"
+                      onClick={() => setEditingMember(w)}
+                    >
+                      <Icon name="pencil" size={12} />
+                      {t("Capacity / OOO")}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        <ErrorBox error={saveMember.error} />
+      </Section>
+
+      {/* Unstaffed PRs Triage Queue */}
+      <Section title={`${t("Unstaffed PRs needing triage")} (${data.unstaffed_prs.length})`}>
+        {data.unstaffed_prs.length === 0 ? (
+          <div className="small muted">{t("Every non-draft open PR already has an owner or reviewer.")}</div>
+        ) : (
+          <div className="list">
+            {data.unstaffed_prs.map((p) => (
+              <div key={p.number} className="list-row dispatch-triage-row">
+                <Tier tier={p.tier} />
+                <div className="stack tax-grow" style={{ gap: 4 }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <Link to={prPath(repo, p.number)} style={{ fontWeight: 550 }}>
+                      #{p.number} {p.title}
+                    </Link>
+                    {p.mainline && <MainlineBadge compact m={p.mainline} />}
+                    {p.category_label && <span className="pill">{p.category_label}</span>}
+                    {p.overdue && <span className="ml-alert-chip bad">{Math.round(p.waiting_hours)}h</span>}
+                  </div>
+                  <div className="small muted">
+                    @{p.author} · {Math.round(p.waiting_hours)}h {t("waiting")}
+                  </div>
+                  {p.suggestions.length > 0 && (
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      <span className="small muted">{t("Recommended")}:</span>
+                      {p.suggestions.map((s) => (
+                        <button
+                          key={s.login}
+                          type="button"
+                          className="chip-btn"
+                          style={{ borderStyle: "solid", height: 26 }}
+                          disabled={assignAct.isPending}
+                          title={s.reason}
+                          onClick={() => dispatchOne("pr", p.number, s.login, "reviewer", s.reason)}
+                        >
+                          <Icon name="plus" size={11} />
+                          @{s.login}
+                          <span className="muted">({s.reason})</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Section>
+
+      {/* Unowned P0/P1 Issues Queue */}
+      {data.unowned_issues.length > 0 && (
+        <Section title={`${t("Unowned P0/P1 & tracking issues")} (${data.unowned_issues.length})`}>
+          <div className="list">
+            {data.unowned_issues.map((iss) => (
+              <div key={iss.number} className="list-row dispatch-triage-row">
+                <Tier tier={iss.tier} />
+                <div className="stack tax-grow" style={{ gap: 4 }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <Link to={issuePath(repo, iss.number)} style={{ fontWeight: 550 }}>
+                      #{iss.number} {iss.title}
+                    </Link>
+                    <span className="pill">{iss.category}</span>
+                  </div>
+                  {iss.suggestions.length > 0 && (
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      <span className="small muted">{t("Assign owner")}:</span>
+                      {iss.suggestions.map((s) => (
+                        <button
+                          key={s.login}
+                          type="button"
+                          className="chip-btn"
+                          style={{ borderStyle: "solid", height: 26 }}
+                          disabled={assignAct.isPending}
+                          onClick={() => dispatchOne("issue", iss.number, s.login, "owner", s.reason)}
+                        >
+                          <Icon name="plus" size={11} />@{s.login}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </Section>
+      )}
+    </div>
+  );
+}
+
+function MemberCapacityEditor({
+  member,
+  saving,
+  onSave,
+  onCancel,
+}: {
+  member: MemberWorkload;
+  saving: boolean;
+  onSave: (vals: {
+    login: string;
+    weekly_review_cap: number;
+    weekly_owner_cap: number;
+    ooo_until: string | null;
+    ooo_note: string;
+    focus_areas: string[];
+    feishu_open_id: string;
+  }) => void;
+  onCancel: () => void;
+}) {
+  const t = useT();
+  const [revCap, setRevCap] = useState(member.weekly_review_cap);
+  const [ownCap, setOwnCap] = useState(member.weekly_owner_cap);
+  const [oooUntil, setOooUntil] = useState(member.ooo_until ?? "");
+  const [oooNote, setOooNote] = useState(member.ooo_note);
+  const [focus, setFocus] = useState(member.focus_areas.join(", "));
+  const [feishuId, setFeishuId] = useState(member.feishu_open_id);
+
+  return (
+    <div className="tax-cat-editor" style={{ marginBottom: 12 }}>
+      <strong className="small">
+        {t("Edit capacity & OOO")}: @{member.login}
+      </strong>
+      <div className="ml-editor-grid">
+        <label className="stack" style={{ gap: 4 }}>
+          <span className="small muted">{t("Weekly review cap")}</span>
+          <input type="number" min={0} max={50} value={revCap} onChange={(e) => setRevCap(Number(e.target.value))} />
+        </label>
+        <label className="stack" style={{ gap: 4 }}>
+          <span className="small muted">{t("Weekly owner cap")}</span>
+          <input type="number" min={0} max={50} value={ownCap} onChange={(e) => setOwnCap(Number(e.target.value))} />
+        </label>
+        <label className="stack" style={{ gap: 4 }}>
+          <span className="small muted">{t("OOO until (YYYY-MM-DD)")}</span>
+          <input value={oooUntil} onChange={(e) => setOooUntil(e.target.value)} placeholder="2026-05-01" />
+        </label>
+        <label className="stack" style={{ gap: 4 }}>
+          <span className="small muted">{t("Feishu open_id (optional)")}</span>
+          <input value={feishuId} onChange={(e) => setFeishuId(e.target.value)} placeholder="ou_..." />
+        </label>
+      </div>
+      <div className="ml-editor-grid">
+        <label className="stack" style={{ gap: 4 }}>
+          <span className="small muted">{t("Focus areas (comma-separated)")}</span>
+          <input value={focus} onChange={(e) => setFocus(e.target.value)} placeholder="envs, reward, real-robot" />
+        </label>
+        <label className="stack" style={{ gap: 4 }}>
+          <span className="small muted">{t("OOO note")}</span>
+          <input value={oooNote} onChange={(e) => setOooNote(e.target.value)} placeholder={t("Conference / vacation")} />
+        </label>
+      </div>
+      <div className="row" style={{ gap: 8 }}>
+        <button
+          type="button"
+          className="primary sm"
+          disabled={saving}
+          onClick={() =>
+            onSave({
+              login: member.login,
+              weekly_review_cap: revCap,
+              weekly_owner_cap: ownCap,
+              ooo_until: oooUntil.trim() || null,
+              ooo_note: oooNote.trim(),
+              focus_areas: focus
+                .split(",")
+                .map((x) => x.trim())
+                .filter(Boolean),
+              feishu_open_id: feishuId.trim(),
+            })
+          }
+        >
+          {saving ? t("Saving…") : t("Save")}
+        </button>
+        <button type="button" className="ghost sm" onClick={onCancel}>
+          {t("Cancel")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ---- Roadmap Tab: SLA Radar & Feishu Digest ----------------------------------------------------
+
+export function RadarDigestTab({ repo }: { repo: string }) {
+  const t = useT();
+  const toast = useToast();
+  const q = useRepoDispatch(repo);
+  const [cfg, setCfg] = useState<DigestConfig>({
+    enabled: false,
+    chat_id: "",
+    cadence: "daily",
+    alert_on_sla: false,
+    last_sent_at: null,
+  });
+  const [syncedCfg, setSyncedCfg] = useState(false);
+
+  useEffect(() => {
+    if (q.data?.digest_config && !syncedCfg) {
+      setCfg(q.data.digest_config);
+      setSyncedCfg(true);
+    }
+  }, [q.data?.digest_config, syncedCfg]);
+
+  const saveCfg = useAct(
+    (payload: { enabled: boolean; chat_id: string; cadence: "daily" | "weekly"; alert_on_sla: boolean }) =>
+      api.put(`/api/repos/${repo}/dispatch/digest-config`, payload),
+    [["dispatch", repo]],
+  );
+
+  const sendCard = useAct(
+    (payload: { kind: "digest" | "sla"; chat_id?: string | null }) =>
+      api.post<{ sent: boolean; items_count: number; detail?: string }>(`/api/repos/${repo}/dispatch/send-digest`, payload),
+    [["dispatch", repo]],
+  );
+
+  const assignAct = useAct(
+    (payload: { items: { kind: "pr" | "issue"; number: number; login: string; role: "owner" | "reviewer" }[]; notify_feishu: boolean }) =>
+      api.post(`/api/repos/${repo}/dispatch/assign`, payload),
+    [["dispatch", repo], ["prs"], ["issues"]],
+  );
+
+  if (q.isLoading) {
+    return (
+      <div className="card">
+        <Skeleton rows={6} />
+      </div>
+    );
+  }
+  if (q.error) return <ErrorBox error={q.error} />;
+  const data = q.data;
+  if (!data) return null;
+
+  return (
+    <div className="stack" style={{ gap: 16 }}>
+      {/* SLA & Bottleneck Radar */}
+      <Section
+        title={`${t("SLA & bottleneck radar")} (${data.sla_alerts.length})`}
+        aside={
+          data.feishu_configured &&
+          data.sla_alerts.length > 0 && (
+            <button
+              type="button"
+              className="sm"
+              disabled={sendCard.isPending}
+              onClick={() =>
+                sendCard.mutate(
+                  { kind: "sla", chat_id: cfg.chat_id || null },
+                  {
+                    onSuccess: (res) =>
+                      toast({
+                        title: res.sent ? t("SLA alerts pushed to Feishu") : t("Feishu card not sent"),
+                        icon: res.sent ? "check" : "alert",
+                      }),
+                  },
+                )
+              }
+            >
+              <Icon name="send" size={13} />
+              {t("Push SLA alerts to Feishu")}
+            </button>
+          )
+        }
+      >
+        {data.sla_alerts.length === 0 ? (
+          <Empty icon="check">{t("No SLA breaches or critical bottlenecks right now.")}</Empty>
+        ) : (
+          <div className="list">
+            {data.sla_alerts.map((al, idx) => (
+              <div key={`${al.kind}-${al.number ?? idx}`} className="list-row">
+                <span className={`ml-alert-chip ${al.severity === "critical" ? "bad" : "warn"}`}>
+                  {al.severity === "critical" ? t("Critical") : t("Warn")}
+                </span>
+                <div className="stack tax-grow" style={{ gap: 3 }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    {al.number ? (
+                      <Link
+                        to={al.item_type === "issue" ? issuePath(repo, al.number) : prPath(repo, al.number)}
+                        style={{ fontWeight: 550 }}
+                      >
+                        {al.item_type === "issue" ? "Issue" : "PR"} #{al.number} {al.title}
+                      </Link>
+                    ) : (
+                      <strong>{al.title}</strong>
+                    )}
+                    {al.mainline_title && <span className="pill">{al.mainline_title}</span>}
+                  </div>
+                  <span className="small muted">{al.summary}</span>
+                </div>
+                {al.recommended_assignee && al.number && data.can_assign && (
+                  <button
+                    type="button"
+                    className="sm"
+                    disabled={assignAct.isPending}
+                    onClick={() =>
+                      assignAct.mutate(
+                        {
+                          items: [
+                            {
+                              kind: al.item_type,
+                              number: al.number!,
+                              login: al.recommended_assignee!,
+                              role: al.item_type === "issue" ? "owner" : "reviewer",
+                            },
+                          ],
+                          notify_feishu: data.feishu_configured,
+                        },
+                        {
+                          onSuccess: () =>
+                            toast({
+                              title: `${t("Assigned")} @${al.recommended_assignee}`,
+                              icon: "check",
+                            }),
+                        },
+                      )
+                    }
+                  >
+                    {t("Assign")} @{al.recommended_assignee}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </Section>
+
+      {/* Feishu Digest & Push Center */}
+      <Section
+        title={t("Feishu digest & alert push")}
+        aside={
+          data.feishu_configured && (
+            <button
+              type="button"
+              className="primary sm"
+              disabled={sendCard.isPending}
+              onClick={() =>
+                sendCard.mutate(
+                  { kind: "digest", chat_id: cfg.chat_id || null },
+                  {
+                    onSuccess: (res) =>
+                      toast({
+                        title: res.sent ? t("Digest card sent to Feishu") : t("Feishu webhook/chat_id not configured"),
+                        icon: res.sent ? "check" : "alert",
+                      }),
+                  },
+                )
+              }
+            >
+              <Icon name="send" size={14} />
+              {sendCard.isPending ? t("Sending…") : t("Send digest to Feishu now")}
+            </button>
+          )
+        }
+      >
+        <div className="stack" style={{ gap: 12 }}>
+          {!data.feishu_configured && (
+            <div className="strip dev" role="status">
+              <Icon name="alert" />
+              <span>{t("Configure Feishu credentials or webhook in Settings to push digest cards.")}</span>
+              <Link to="/settings?tab=system" className="right">
+                {t("Configure Feishu")} →
+              </Link>
+            </div>
+          )}
+
+          <div className="ml-editor-grid">
+            <label className="row small" style={{ gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={cfg.enabled}
+                disabled={!data.can_configure}
+                onChange={(e) => setCfg({ ...cfg, enabled: e.target.checked })}
+              />
+              {t("Enable scheduled Feishu digest")}
+            </label>
+            <label className="stack" style={{ gap: 4 }}>
+              <span className="small muted">{t("Cadence")}</span>
+              <select
+                value={cfg.cadence}
+                disabled={!data.can_configure}
+                onChange={(e) => setCfg({ ...cfg, cadence: e.target.value as "daily" | "weekly" })}
+              >
+                <option value="daily">{t("Daily")}</option>
+                <option value="weekly">{t("Weekly (Monday)")}</option>
+              </select>
+            </label>
+            <label className="stack" style={{ gap: 4 }}>
+              <span className="small muted">{t("Feishu group chat_id (optional; defaults to Webhook)")}</span>
+              <input
+                value={cfg.chat_id}
+                disabled={!data.can_configure}
+                onChange={(e) => setCfg({ ...cfg, chat_id: e.target.value })}
+                placeholder="oc_..."
+              />
+            </label>
+          </div>
+
+          <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+            {data.can_configure && (
+              <button
+                type="button"
+                className="sm"
+                disabled={saveCfg.isPending}
+                onClick={() =>
+                  saveCfg.mutate(
+                    {
+                      enabled: cfg.enabled,
+                      chat_id: cfg.chat_id,
+                      cadence: cfg.cadence,
+                      alert_on_sla: cfg.alert_on_sla,
+                    },
+                    { onSuccess: () => toast({ title: t("Digest settings saved"), icon: "check" }) },
+                  )
+                }
+              >
+                {saveCfg.isPending ? t("Saving…") : t("Save digest settings")}
+              </button>
+            )}
+            {data.digest_config.last_sent_at && (
+              <span className="small muted">
+                {t("Last sent")} <When at={data.digest_config.last_sent_at} />
+              </span>
+            )}
+          </div>
+
+          <div className="dispatch-digest-preview">
+            <div className="small muted" style={{ marginBottom: 6 }}>
+              {t("Live digest preview")}
+            </div>
+            <Markdown className="md" text={data.digest_preview} />
+          </div>
+
+          <ErrorBox error={saveCfg.error || sendCard.error || assignAct.error} />
+        </div>
+      </Section>
+    </div>
+  );
+}

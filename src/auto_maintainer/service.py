@@ -74,6 +74,7 @@ from .domain.ports import (
     AgentRunner,
     BranchPublisher,
     CiProvider,
+    FeishuPort,
     ForgeReader,
     ForgeWriter,
     LabHost,
@@ -263,6 +264,8 @@ class Adapters:
     cleanup: Callable[[frozenset[Path]], Awaitable[None]] | None = None
     """Removes what the service no longer needs on disk (old run folders, the agent
     CLIs' old sessions, checkouts nothing uses), keeping the checkouts it is given."""
+    feishu: FeishuPort | None = None
+    """Feishu/Lark document reader and card sender (``notify/feishu.py``)."""
 
 
 REPRODUCTION_BRIEF_CHARS = 8_000
@@ -620,6 +623,7 @@ class Service:
             lab_sessions=LabSessions(self.a.lab_runner),
             workspace=self.a.workspace,
             sandbox=self.a.sandbox,
+            feishu=self.a.feishu,
             labs=LabStatus(self.a.labs),
             clock=self.a.clock,
             service=info,

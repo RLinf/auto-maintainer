@@ -17,6 +17,7 @@ import { holds, Person, PrPeopleLine } from "../avatar";
 import { useAliasOf } from "../aliases";
 import { ProgressInline } from "../progress";
 import { CategoryPill, TopicPill } from "../taxonomy";
+import { MainlineBadge } from "../mainlines";
 import { isHomeOrder, resolveHomeOrder, writeHomeOrder, type HomeOrder } from "../viewState";
 
 // ---- getting started ---------------------------------------------------------------------------
@@ -135,7 +136,8 @@ function activity(p: PrRow, me: Me, t: (s: string) => string): ReactNode {
 function matches(p: PrRow, words: string[], aliasOf: (login: string) => string | undefined): boolean {
   const names = [p.author, ...p.assignees.map((a) => a.login)].map((l) => `${l} ${aliasOf(l) ?? ""}`).join(" ");
   const cls = p.classification ? `${p.classification.category_label} ${p.classification.category_id} ${p.classification.topic_title ?? ""}` : "";
-  const hay = `${p.title} ${p.repo}#${p.number} #${p.number} ${p.labels.join(" ")} ${p.summary} ${cls} ${names}`.toLowerCase();
+  const ml = p.mainline ? `${p.mainline.mainline_title} ${p.mainline.deliverable_title ?? ""} ${p.mainline.alignment}` : "";
+  const hay = `${p.title} ${p.repo}#${p.number} #${p.number} ${p.labels.join(" ")} ${p.summary} ${cls} ${ml} ${names}`.toLowerCase();
   return words.every((w) => hay.includes(w));
 }
 
@@ -186,8 +188,10 @@ export function ReviewCard({
   searchParams,
   activeCategory = null,
   activeTopic = null,
+  activeMainline = null,
   onPickCategory,
   onPickTopic,
+  onPickMainline,
 }: {
   rows: PrRow[];
   all: PrRow[];
@@ -196,8 +200,10 @@ export function ReviewCard({
   searchParams?: URLSearchParams;
   activeCategory?: string | null;
   activeTopic?: string | null;
+  activeMainline?: string | null;
   onPickCategory?: (id: string | null) => void;
   onPickTopic?: (id: string | null) => void;
+  onPickMainline?: (id: string | null) => void;
 }) {
   const t = useT();
   const toast = useToast();
@@ -228,7 +234,8 @@ export function ReviewCard({
   const rawNeed = params.get("need") ?? "";
   const need: Needed = rawNeed in NEEDED ? (rawNeed as Needed) : "";
   const rawGroup = params.get("rgroup") ?? "";
-  const groupBy: "" | "category" | "topic" = rawGroup === "category" || rawGroup === "topic" ? rawGroup : "";
+  const groupBy: "" | "mainline" | "category" | "topic" =
+    rawGroup === "mainline" || rawGroup === "category" || rawGroup === "topic" ? rawGroup : "";
   const order = resolveHomeOrder(params);
   const urlOrder = params.get("rorder");
   useEffect(() => {
@@ -239,45 +246,53 @@ export function ReviewCard({
   const setOnly = (v: "owner" | "reviewer" | null) => updateParams({ only: v });
   const setStaffed = (v: Staffed) => updateParams({ staffed: v || null });
   const setNeed = (v: Needed) => updateParams({ need: v || null });
-  const setGroupBy = (v: "" | "category" | "topic") => updateParams({ rgroup: v || null });
+  const setGroupBy = (v: "" | "mainline" | "category" | "topic") => updateParams({ rgroup: v || null });
   const setOrder = (o: ReviewOrder) => {
     writeHomeOrder(o);
     updateParams({ rorder: o });
   };
   const setShowAll = (v: boolean) => updateParams({ rall: v ? "1" : null });
-  const filtering = Boolean(query || only || staffed || need || activeCategory || activeTopic);
+  const filtering = Boolean(query || only || staffed || need || activeCategory || activeTopic || activeMainline);
   const extraFilterCount = (staffed ? 1 : 0) + (need ? 1 : 0);
   const aliasOf = useAliasOf();
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const searching = words.length > 0;
   // The PRs one owns or reviews matter whatever their review state, so these two
   // filters look through every open PR, not only those waiting for a review.
-  // Focusing on a concrete task topic also shows all open PRs in that task.
+  // Focusing on a concrete task topic or mainline also shows all open PRs in that scope.
   const ownedCount = all.filter((p) => holds(p.assignees, me.login, "owner")).length;
   const reviewingCount = all.filter((p) => holds(p.assignees, me.login, "reviewer")).length;
-  const basePool = searching ? all.filter((p) => matches(p, words, aliasOf)) : only || activeTopic ? all : rows;
+  const basePool = searching ? all.filter((p) => matches(p, words, aliasOf)) : only || activeTopic || activeMainline ? all : rows;
   const pool = basePool.filter(
     (p) =>
       (!only || holds(p.assignees, me.login, only)) &&
       (!activeCategory || (p.classification?.category_id ?? "other") === activeCategory) &&
       (!activeTopic || p.classification?.topic_id === activeTopic) &&
+      (!activeMainline || p.mainline?.mainline_id === activeMainline) &&
       STAFFED[staffed].keep(p) &&
       NEEDED[need].keep(p),
   );
   const sorted = [...pool].sort(REVIEW_ORDERS[order].compare);
-  const shown = showAll || searching || activeCategory || activeTopic || groupBy ? sorted : sorted.slice(0, 8);
+  const shown = showAll || searching || activeCategory || activeTopic || activeMainline || groupBy ? sorted : sorted.slice(0, 8);
   const activeCatLabel = activeCategory
     ? all.find((p) => p.classification?.category_id === activeCategory)?.classification?.category_label ?? activeCategory
     : null;
   const activeTopicPr = activeTopic ? all.find((p) => p.classification?.topic_id === activeTopic) : null;
   const activeTopicTitle = activeTopicPr?.classification?.topic_title ?? activeTopic;
+  const activeMainlineTitle = activeMainline
+    ? all.find((p) => p.mainline?.mainline_id === activeMainline)?.mainline?.mainline_title ?? activeMainline
+    : null;
   const grouped = groupBy
     ? Array.from(
         shown.reduce((map, p) => {
           const k =
-            groupBy === "category"
-              ? p.classification?.category_label ?? t("Unclassified")
-              : p.classification?.topic_title ?? t("Standalone PRs");
+            groupBy === "mainline"
+              ? p.mainline
+                ? `${p.mainline.mainline_priority} ${p.mainline.mainline_title}`
+                : t("Off track")
+              : groupBy === "category"
+                ? p.classification?.category_label ?? t("Unclassified")
+                : p.classification?.topic_title ?? t("Standalone PRs");
           map.set(k, [...(map.get(k) ?? []), p]);
           return map;
         }, new Map<string, PrRow[]>()),
@@ -390,19 +405,20 @@ export function ReviewCard({
             <button
               type="button"
               className="ghost sm"
-              onClick={() => updateParams({ rq: null, only: null, staffed: null, need: null, rcat: null, rtopic: null })}
+              onClick={() => updateParams({ rq: null, only: null, staffed: null, need: null, rcat: null, rtopic: null, rmain: null })}
             >
               {t("Reset")}
             </button>
           )}
           <select
             value={groupBy}
-            onChange={(e) => setGroupBy(e.target.value as "" | "category" | "topic")}
+            onChange={(e) => setGroupBy(e.target.value as "" | "mainline" | "category" | "topic")}
             aria-label={t("Group by")}
             title={t("Group by")}
             className="review-sort"
           >
             <option value="">{t("No grouping")}</option>
+            <option value="mainline">{t("Group by mainline")}</option>
             <option value="category">{t("Group by category")}</option>
             <option value="topic">{t("Group by task")}</option>
           </select>
@@ -421,10 +437,14 @@ export function ReviewCard({
           </select>
         </div>
       </div>
-      {(activeCategory || activeTopic) && (
+      {(activeCategory || activeTopic || activeMainline) && (
         <div className="home-active-filter">
           <span className="small">
-            {activeCategory ? (
+            {activeMainline ? (
+              <>
+                {t("Mainline")}: <strong>{activeMainlineTitle}</strong>
+              </>
+            ) : activeCategory ? (
               <>
                 {t("Category")}: <strong>{activeCatLabel}</strong>
               </>
@@ -461,7 +481,7 @@ export function ReviewCard({
           <button
             type="button"
             className="ghost sm"
-            onClick={() => updateParams({ rcat: null, rtopic: null })}
+            onClick={() => updateParams({ rcat: null, rtopic: null, rmain: null })}
           >
             {t("Clear")}
           </button>
@@ -498,10 +518,11 @@ export function ReviewCard({
                         return next;
                       })
                     }
-                    searching={searching || !!activeTopic}
+                    searching={searching || !!activeTopic || !!activeMainline}
                     waiting={waiting}
                     onPickCategory={onPickCategory}
                     onPickTopic={onPickTopic}
+                    onPickMainline={onPickMainline}
                   />
                 ))}
               </div>
@@ -524,15 +545,16 @@ export function ReviewCard({
                   return next;
                 })
               }
-              searching={searching || !!activeTopic}
+              searching={searching || !!activeTopic || !!activeMainline}
               waiting={waiting}
               onPickCategory={onPickCategory}
               onPickTopic={onPickTopic}
+              onPickMainline={onPickMainline}
             />
           ))}
         </div>
       )}
-      {!searching && !activeCategory && !activeTopic && !groupBy && sorted.length > 8 && (
+      {!searching && !activeCategory && !activeTopic && !activeMainline && !groupBy && sorted.length > 8 && (
         <button className="ghost sm" style={{ marginTop: 8 }} onClick={() => setShowAll(!showAll)}>
           {showAll ? t("Show fewer") : `${t("Show all")} (${sorted.length})`}
         </button>
@@ -551,6 +573,7 @@ function HomePrRow({
   waiting,
   onPickCategory,
   onPickTopic,
+  onPickMainline,
 }: {
   p: PrRow;
   me: Me;
@@ -560,10 +583,12 @@ function HomePrRow({
   waiting: Set<string>;
   onPickCategory?: (id: string | null) => void;
   onPickTopic?: (id: string | null) => void;
+  onPickMainline?: (id: string | null) => void;
 }) {
   const t = useT();
   const agent = useAgent();
   const cls = p.classification;
+  const ml = p.mainline;
   return (
     <label className="list-row pr-row" style={{ cursor: "pointer" }}>
       <input type="checkbox" checked={checked} onChange={onToggle} />
@@ -573,6 +598,7 @@ function HomePrRow({
           <Link to={prPath(p.repo, p.number)} state={{ from: "home" }} className="t" style={{ color: "var(--text)" }} onClick={(e) => e.stopPropagation()}>
             {p.title}
           </Link>
+          {ml && <MainlineBadge compact m={ml} onClick={onPickMainline ? () => onPickMainline(ml.mainline_id) : undefined} />}
           {cls && <CategoryPill compact c={cls} onClick={onPickCategory ? () => onPickCategory(cls.category_id) : undefined} />}
           {cls?.topic_title && cls.topic_id && (
             <TopicPill
