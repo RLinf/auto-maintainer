@@ -688,6 +688,222 @@ async def resolve_feishu_incoming_message(
     )
 
 
+_FEISHU_KNOWN_CHATS_STATE = "feishu_known_chats"
+_FEISHU_GRP_THREAD_RE = re.compile(r"^feishu_grp_(oc_[A-Za-z0-9]+)_")
+_SYNC_MEMBERS_CMD_RE = re.compile(
+    r"^(?:请|帮我|帮忙)?\s*(?:"
+    r"同步(?:飞书)?(?:群)?(?:成员)?(?:身份|id|飞书\s*id)?"
+    r"|sync\s+(?:feishu\s+)?(?:group\s+)?(?:members?|ids?|identities)"
+    r")(?:\s+(oc_[A-Za-z0-9]+))?\s*[!！。.]*$",
+    re.IGNORECASE,
+)
+
+
+async def record_feishu_chat(
+    store: Any, chat_id: str, chat_type: str = "group"
+) -> None:
+    """Remember a Feishu group ``chat_id`` so the UI and bot can reuse it without manual lookup."""
+    cid = (chat_id or "").strip()
+    if not cid.startswith("oc_") or chat_type == "p2p":
+        return
+    raw = await store.get_state(_FEISHU_KNOWN_CHATS_STATE)
+    items: list[dict[str, str]] = (
+        [x for x in raw if isinstance(x, dict) and x.get("chat_id")]
+        if isinstance(raw, list)
+        else []
+    )
+    now_iso = datetime.now(UTC).isoformat()
+    items = [x for x in items if x.get("chat_id") != cid]
+    items.insert(0, {"chat_id": cid, "last_seen_at": now_iso})
+    await store.set_state(_FEISHU_KNOWN_CHATS_STATE, items[:20])
+
+
+async def list_known_feishu_chats(store: Any) -> list[str]:
+    """Return known Feishu group ``chat_id``s (most recently active first)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    raw = await store.get_state(_FEISHU_KNOWN_CHATS_STATE)
+    if isinstance(raw, list):
+        for item in raw:
+            cid = (
+                str(item.get("chat_id") or "").strip()
+                if isinstance(item, dict)
+                else str(item or "").strip()
+            )
+            if cid.startswith("oc_") and cid not in seen:
+                seen.add(cid)
+                out.append(cid)
+    try:
+        for thread in await store.list_threads(limit=200):
+            m = _FEISHU_GRP_THREAD_RE.match(thread.id or "")
+            if m and m.group(1) not in seen:
+                seen.add(m.group(1))
+                out.append(m.group(1))
+    except Exception:
+        pass
+    return out
+
+
+async def _handle_feishu_sync_members_command(
+    service: Service,
+    *,
+    user: User,
+    cleaned: str,
+    message_id: str,
+    chat_id: str,
+    chat_type: str,
+    base_url: str,
+    zh: bool,
+) -> dict[str, Any] | None:
+    """Instant in-Feishu command to sync group members' Feishu open_ids (0 LLM calls)."""
+    m = _SYNC_MEMBERS_CMD_RE.match((cleaned or "").strip())
+    if m is None:
+        return None
+    target_cid = (m.group(1) or "").strip()
+    if not target_cid and chat_type != "p2p" and (chat_id or "").startswith("oc_"):
+        target_cid = chat_id.strip()
+    if not target_cid:
+        known = await list_known_feishu_chats(service.store)
+        target_cid = known[0] if known else ""
+    if not target_cid:
+        msg = (
+            "请在目标飞书群里 `@我 同步群成员身份`，或在私聊中附带群 `chat_id`（例如：`同步群成员身份 oc_xxx`）。"
+            if zh
+            else "Run `sync group members` inside the target Feishu group, or pass its `chat_id` (`sync group members oc_xxx`)."
+        )
+        card = _reply_card(
+            "auto-maintainer · 同步飞书身份"
+            if zh
+            else "auto-maintainer · Sync Feishu IDs",
+            msg,
+            template="orange",
+            dashboard_url=base_url,
+            zh=zh,
+        )
+        await _send_reply(service, message_id, chat_id, card)
+        return {"ok": False, "bound": True, "reason": "missing chat_id"}
+
+    # Require service owner/admin or maintainer of at least one active repo
+    active_repos = [r.repo for r in await service.store.list_repos() if r.active]
+    is_admin = service.access.is_admin(user.login) or (
+        bool(service.settings.owner)
+        and service.settings.owner.lower() == user.login.lower()
+    )
+    allowed = is_admin
+    if not allowed:
+        for repo in active_repos:
+            eff = await access_of(service, user, repo)
+            if eff.maintains or eff.can(Grant.REPO_CONFIGURE):
+                allowed = True
+                break
+    if not allowed:
+        msg = (
+            f"@{user.login} 只有服务管理员或仓库维护者可以批量同步飞书群成员身份。"
+            if zh
+            else f"@{user.login} needs maintainer or service admin access to sync Feishu group identities."
+        )
+        card = _reply_card(
+            "auto-maintainer · 权限不足"
+            if zh
+            else "auto-maintainer · Permission Denied",
+            msg,
+            template="red",
+            dashboard_url=base_url,
+            zh=zh,
+        )
+        await _send_reply(service, message_id, chat_id, card)
+        return {"ok": False, "bound": True, "reason": "not allowed to sync"}
+
+    try:
+        matched_by_login: dict[str, dict[str, str]] = {}
+        unmatched_by_oid: dict[str, dict[str, str]] = {}
+        already_bound = 0
+        total_members = 0
+        for repo in active_repos:
+            res = await sync_feishu_chat_members(
+                service, repo, target_cid, actor=user.login
+            )
+            total_members = max(total_members, int(res.get("total_members", 0)))
+            already_bound = max(already_bound, int(res.get("already_bound", 0)))
+            for item in res.get("matched") or []:
+                matched_by_login[item["login"].lower()] = item
+            for item in res.get("unmatched") or []:
+                unmatched_by_oid[item["open_id"]] = item
+        matched = list(matched_by_login.values())
+        unmatched = list(unmatched_by_oid.values())
+    except Exception as exc:
+        err_txt, _ = redact_secrets(str(exc))
+        hint = (
+            "\n\n请确认飞书开放平台已为应用开通 **`im:chat:readonly`** 与 **`im:chat.members:read`** 权限并发布新版本。"
+            if zh
+            else "\n\nEnsure the Feishu app has **`im:chat:readonly`** and **`im:chat.members:read`** enabled and published."
+        )
+        card = _reply_card(
+            "auto-maintainer · 同步飞书身份失败"
+            if zh
+            else "auto-maintainer · Feishu ID Sync Failed",
+            f"无法读取群 `{target_cid}` 成员列表：{err_txt[:300]}{hint}"
+            if zh
+            else f"Could not fetch members of `{target_cid}`: {err_txt[:300]}{hint}",
+            template="red",
+            dashboard_url=f"{base_url}/access" if base_url else "",
+            zh=zh,
+        )
+        await _send_reply(service, message_id, chat_id, card)
+        return {"ok": False, "bound": True, "error": err_txt}
+
+    await record_feishu_chat(service.store, target_cid, "group")
+    if zh:
+        lines = [
+            f"已完成群 `{target_cid}` 的飞书身份同步（共扫描 **{total_members}** 人）：",
+            f"- 新匹配绑定：**{len(matched)}** 人"
+            + (
+                "（" + "、".join(f"@{x['login']}" for x in matched[:10]) + "）"
+                if matched
+                else ""
+            ),
+            f"- 此前已绑定：**{already_bound}** 人",
+            f"- 未自动识别：**{len(unmatched)}** 人"
+            + (
+                "（" + "、".join(x["name"] for x in unmatched[:8]) + "）"
+                if unmatched
+                else ""
+            ),
+        ]
+        if unmatched:
+            lines.append(
+                "\n未识别的成员可以直接私聊我发一句任意消息并点击确认链接自助绑定，或在 **设置 → 飞书** 中填写自己的飞书邮箱 / `open_id`。"
+            )
+    else:
+        lines = [
+            f"Synced Feishu identities for group `{target_cid}` ({total_members} members):",
+            f"- Newly matched: **{len(matched)}**"
+            + (
+                " (" + ", ".join(f"@{x['login']}" for x in matched[:10]) + ")"
+                if matched
+                else ""
+            ),
+            f"- Already linked: **{already_bound}**",
+            f"- Unmatched: **{len(unmatched)}**",
+        ]
+    card = _reply_card(
+        "✅ 飞书群成员身份已同步" if zh else "✅ Feishu Group IDs Synced",
+        "\n".join(lines),
+        template="green" if matched else "blue",
+        dashboard_url=f"{base_url}/access" if base_url else "",
+        zh=zh,
+    )
+    await _send_reply(service, message_id, chat_id, card)
+    return {
+        "ok": True,
+        "bound": True,
+        "synced_chat_id": target_cid,
+        "matched": matched,
+        "already_bound": already_bound,
+        "unmatched": unmatched,
+    }
+
+
 def _safe_thread_id(chat_type: str, chat_id: str, login: str) -> str:
     raw = (
         f"feishu_p2p_{chat_id or login}"
@@ -1249,6 +1465,7 @@ async def handle_feishu_message(
     github_login, email, display_name = await resolve_feishu_sender(
         service, sender_open_id
     )
+    await record_feishu_chat(service.store, chat_id, chat_type)
     active_repos = [r.repo for r in await service.store.list_repos() if r.active]
     default_repo = await _infer_repo(service, active_repos, chat_id, plain_cleaned)
     dcfg = (
@@ -1412,6 +1629,18 @@ async def handle_feishu_message(
         )
         if decided is not None:
             return decided
+        synced = await _handle_feishu_sync_members_command(
+            service,
+            user=user,
+            cleaned=plain_cleaned,
+            message_id=message_id,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            base_url=base_url,
+            zh=zh,
+        )
+        if synced is not None:
+            return synced
     saved_attachments = []
     saved_by_key: dict[str, str] = {}
     failed_keys: set[str] = set()
@@ -1496,7 +1725,8 @@ async def handle_feishu_message(
     prompt = "\n\n".join(
         part
         for part in [
-            f"You are auto-maintainer responding inside Feishu ({'1-on-1 DM' if chat_type == 'p2p' else 'group chat'}) "
+            f"You are auto-maintainer responding inside Feishu ({'1-on-1 DM' if chat_type == 'p2p' else 'group chat'}, "
+            f"chat_id={chat_id or 'unknown'}) "
             f"to @{user.login} (managed repositories visible to them: {', '.join(repos) or 'none'}; "
             f"default repository for this chat: {target_repo or 'none'}). "
             f"{reply_lang_line} "

@@ -312,8 +312,21 @@ class FeishuClient:
             params=params,
             json=json_body,
         )
+        data: dict[str, Any] | None = None
+        try:
+            parsed = resp.json()
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            data = None
+        if data is not None and data.get("code") not in (None, 0):
+            msg, _ = redact_secrets(str(data.get("msg") or "request failed"))
+            raise RuntimeError(
+                f"Feishu API {path} failed (code {data.get('code')}): {msg}"
+            )
         resp.raise_for_status()
-        data = resp.json()
+        if data is None:
+            data = resp.json()
         if data.get("code") != 0:
             msg, _ = redact_secrets(str(data.get("msg") or "request failed"))
             raise RuntimeError(

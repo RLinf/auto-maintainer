@@ -45,7 +45,11 @@ from ..domain.records import AuditEntry
 from ..playbooks.dispatch_plan import load_digest_config
 from .api import access_of, permissions_of, service_of, shows_owner
 from .auth import User, current_user
-from .feishu_bot import sync_feishu_chat_members
+from .feishu_bot import (
+    list_known_feishu_chats,
+    record_feishu_chat,
+    sync_feishu_chat_members,
+)
 
 
 class AccessBody(BaseModel):
@@ -269,6 +273,7 @@ def build_router() -> APIRouter:
                     "merge_enabled": bool(profile and profile.merge.enabled),
                 }
             )
+        known_chats: list[str] = []
         default_chat_id = ""
         for record in await service.store.list_repos():
             if not record.active:
@@ -276,8 +281,15 @@ def build_router() -> APIRouter:
             dcfg = await load_digest_config(service.store, record.repo)
             cid = str(dcfg.get("chat_id") or "").strip()
             if cid:
-                default_chat_id = cid
-                break
+                if not default_chat_id:
+                    default_chat_id = cid
+                if cid not in known_chats:
+                    known_chats.append(cid)
+        for cid in await list_known_feishu_chats(service.store):
+            if cid not in known_chats:
+                known_chats.append(cid)
+        if not default_chat_id and known_chats:
+            default_chat_id = known_chats[0]
         return {
             "path": ACCESS_PATH,
             "text": await service.a.memory.read_text(ACCESS_PATH) or "",
@@ -290,6 +302,7 @@ def build_router() -> APIRouter:
             "machines": sorted(n for n, m in service.machines.items() if not m.owner),
             "feishu_configured": await _feishu_ready(service),
             "default_feishu_chat_id": default_chat_id,
+            "feishu_chats": known_chats,
             **_catalog(),
         }
 
@@ -475,24 +488,32 @@ def build_router() -> APIRouter:
                     chat_id = cid
                     break
         if not chat_id:
+            known = await list_known_feishu_chats(service.store)
+            if known:
+                chat_id = known[0]
+        if not chat_id:
             raise HTTPException(
                 400,
                 "Provide a Feishu group chat_id (oc_...) where the app bot is a member.",
             )
+        await record_feishu_chat(service.store, chat_id, "group")
         matched_by_login: dict[str, dict[str, str]] = {}
         unmatched_by_oid: dict[str, dict[str, str]] = {}
         already_bound = 0
         total_members = 0
-        for repo in active_repos:
-            res = await sync_feishu_chat_members(
-                service, repo, chat_id, actor=user.login
-            )
-            total_members = max(total_members, int(res.get("total_members", 0)))
-            already_bound = max(already_bound, int(res.get("already_bound", 0)))
-            for m in res.get("matched") or []:
-                matched_by_login[m["login"].lower()] = m
-            for u in res.get("unmatched") or []:
-                unmatched_by_oid[u["open_id"]] = u
+        try:
+            for repo in active_repos:
+                res = await sync_feishu_chat_members(
+                    service, repo, chat_id, actor=user.login
+                )
+                total_members = max(total_members, int(res.get("total_members", 0)))
+                already_bound = max(already_bound, int(res.get("already_bound", 0)))
+                for m in res.get("matched") or []:
+                    matched_by_login[m["login"].lower()] = m
+                for u in res.get("unmatched") or []:
+                    unmatched_by_oid[u["open_id"]] = u
+        except Exception as exc:
+            raise HTTPException(502, str(exc)) from exc
         return {
             "matched": list(matched_by_login.values()),
             "already_bound": already_bound,

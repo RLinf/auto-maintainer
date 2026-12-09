@@ -3882,6 +3882,7 @@ const zh: Record<string, string> = {
   "Show diagram": "显示图表",
   "Could not render Mermaid diagram.": "无法渲染 Mermaid 图表。",
   "Feishu": "飞书",
+  "Detected groups": "已识别飞书群",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

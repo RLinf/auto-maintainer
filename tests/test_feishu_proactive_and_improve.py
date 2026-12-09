@@ -488,3 +488,82 @@ async def test_proactive_feishu_notifications_and_personal_settings_api(
         assert "ou_alice" not in dests2
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_feishu_group_chat_id_context_and_instant_sync_command(
+    tmp_path: Path,
+) -> None:
+    """Group messages remember chat_id for /api/access, expose chat_id in the agent
+    prompt, and let maintainers run `同步群成员身份` directly in-group with 0 LLM calls."""
+    from auto_maintainer.web.feishu_bot import list_known_feishu_chats
+
+    h = await Harness.create(tmp_path)
+    try:
+        h.service.settings.owner = "maria"
+        h.service.settings.code_repo = REPO
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.forge.set_permission(REPO, "bob", Permission.WRITE)
+        h.feishu.app_configured = True
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="bob", feishu_open_id="")
+        )
+        h.feishu.chat_members["oc_grp_test_1"] = [
+            {"open_id": "ou_maria", "name": "Maria"},
+            {"open_id": "ou_bob", "name": "bob"},
+        ]
+        h.feishu.user_info["ou_bob"] = {"name": "bob", "email": "bob@example.com"}
+
+        seen_prompts: list[str] = []
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: (
+                seen_prompts.append(task.prompt),
+                AgentResult(runtime="fake", ok=True, structured={"reply": "hi"}),
+            )[1],
+        )
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+
+        # 1. Normal group chat records chat_id and passes it into agent prompt
+        r1 = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_grp_1",
+            chat_id="oc_grp_test_1",
+            sender_open_id="ou_maria",
+            text="这个群的 chat_id 是什么？",
+            chat_type="group",
+        )
+        assert r1["ok"] is True
+        assert "chat_id=oc_grp_test_1" in seen_prompts[-1]
+        assert "oc_grp_test_1" in await list_known_feishu_chats(h.store)
+
+        # 2. /api/access exposes known feishu_chats & default_feishu_chat_id
+        async with _client(app, "maria") as c_maria:
+            acc = await c_maria.get("/api/access")
+            assert acc.status_code == 200, acc.text
+            assert "oc_grp_test_1" in acc.json()["feishu_chats"]
+            assert acc.json()["default_feishu_chat_id"] == "oc_grp_test_1"
+
+        # 3. Instant in-group `同步群成员身份` runs with 0 LLM calls and binds @bob
+        llm_before = len(seen_prompts)
+        r_sync = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_grp_sync",
+            chat_id="oc_grp_test_1",
+            sender_open_id="ou_maria",
+            text="同步群成员身份",
+            chat_type="group",
+        )
+        assert r_sync["ok"] is True
+        assert len(seen_prompts) == llm_before  # 0 LLM calls!
+        assert r_sync["synced_chat_id"] == "oc_grp_test_1"
+        assert [m["login"] for m in r_sync["matched"]] == ["bob"]
+        profs = {p.login: p for p in await h.store.list_member_dispatch(REPO)}
+        assert profs["bob"].feishu_open_id == "ou_bob"
+    finally:
+        await h.close()

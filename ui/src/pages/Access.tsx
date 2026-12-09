@@ -101,6 +101,7 @@ interface AccessView extends Catalog {
   machines: string[];
   feishu_configured?: boolean;
   default_feishu_chat_id?: string;
+  feishu_chats?: string[];
 }
 
 interface PersonRepoAccess {
@@ -747,40 +748,57 @@ function PeopleSection({ v, rows, loading, error, draft, setDraft }: DraftProps 
     >
       <div className="stack" style={{ gap: 12 }}>
         {syncOpen && v.feishu_configured && (
-          <div className="card row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center", padding: "10px 12px" }}>
-            <span className="small muted">{t("Feishu group chat_id")}:</span>
-            <input
-              className="mono"
-              style={{ flex: "1 1 200px" }}
-              value={syncChatId}
-              placeholder="oc_..."
-              onChange={(e) => setSyncChatId(e.target.value)}
-            />
-            <button
-              type="button"
-              className="primary sm"
-              disabled={syncFeishu.isPending || !syncChatId.trim()}
-              onClick={() =>
-                syncFeishu.mutate(syncChatId.trim(), {
-                  onSuccess: (res) => {
-                    toast({
-                      title:
-                        res.matched.length > 0
-                          ? `${t("Synced Feishu IDs")}: ${res.matched.map((m) => `@${m.login}`).join(", ")}`
-                          : t("No new Feishu members matched"),
-                      body: `${t("Already linked")}: ${res.already_bound} · ${t("Unmatched")}: ${res.unmatched.length}`,
-                      icon: res.matched.length > 0 ? "check" : "alert",
-                    });
-                    setSyncOpen(false);
-                  },
-                })
-              }
-            >
-              {syncFeishu.isPending ? t("Syncing…") : t("Sync now")}
-            </button>
-            <button type="button" className="ghost sm" onClick={() => setSyncOpen(false)}>
-              {t("Close")}
-            </button>
+          <div className="card stack" style={{ gap: 8, padding: "10px 12px" }}>
+            <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <span className="small muted">{t("Feishu group chat_id")}:</span>
+              <input
+                className="mono"
+                style={{ flex: "1 1 200px" }}
+                value={syncChatId}
+                placeholder="oc_..."
+                onChange={(e) => setSyncChatId(e.target.value)}
+              />
+              <button
+                type="button"
+                className="primary sm"
+                disabled={syncFeishu.isPending || !syncChatId.trim()}
+                onClick={() =>
+                  syncFeishu.mutate(syncChatId.trim(), {
+                    onSuccess: (res) => {
+                      toast({
+                        title:
+                          res.matched.length > 0
+                            ? `${t("Synced Feishu IDs")}: ${res.matched.map((m) => `@${m.login}`).join(", ")}`
+                            : t("No new Feishu members matched"),
+                        body: `${t("Already linked")}: ${res.already_bound} · ${t("Unmatched")}: ${res.unmatched.length}`,
+                        icon: res.matched.length > 0 ? "check" : "alert",
+                      });
+                      setSyncOpen(false);
+                    },
+                  })
+                }
+              >
+                {syncFeishu.isPending ? t("Syncing…") : t("Sync now")}
+              </button>
+              <button type="button" className="ghost sm" onClick={() => setSyncOpen(false)}>
+                {t("Close")}
+              </button>
+            </div>
+            {(v.feishu_chats ?? []).length > 0 && (
+              <div className="row small" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <span className="muted">{t("Detected groups")}:</span>
+                {(v.feishu_chats ?? []).map((cid) => (
+                  <button
+                    key={cid}
+                    type="button"
+                    className={`ghost sm mono${syncChatId === cid ? " active" : ""}`}
+                    onClick={() => setSyncChatId(cid)}
+                  >
+                    {cid}
+                  </button>
+                ))}
+              </div>
+            )}
             <ErrorBox error={syncFeishu.error} />
           </div>
         )}
