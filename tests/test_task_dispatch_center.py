@@ -1271,3 +1271,118 @@ async def test_feishu_bot_full_parity_merge_schedule_binding_group_sync_and_dms(
             assert "直接回复我操作" in dm_md
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_lightweight_quick_model_and_smart_escalation(
+    tmp_path: Path,
+) -> None:
+    """When the primary agent has quick_model configured (e.g. gemini-4-hydrogen),
+    chat starts on budget='quick', stays fast for routine questions, escalates once
+    to budget='normal' when the lightweight agent returns escalate=True, and goes
+    straight to budget='normal' when the user explicitly requests deep thinking."""
+    from auto_maintainer.domain.settings import ServiceConfig
+
+    h = await Harness.create(tmp_path)
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+        h.feishu.webhook_configured = True
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+        # Configure primary chat runtime with quick_model (like antigravity -> gemini-4-hydrogen)
+        primary = h.service.settings.routing["chat"].primary
+        h.service.service_config = ServiceConfig(
+            agents={
+                primary: {
+                    "effort": "high",
+                    "quick_model": "gemini-4-hydrogen",
+                }
+            }
+        )
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+
+        # 1. Routine question stays on lightweight budget='quick' (single call)
+        seen_budgets: list[str] = []
+
+        def _routine(task: Any) -> AgentResult:
+            seen_budgets.append(task.budget)
+            return AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={"reply": "当前有 0 个阻塞 PR。", "proposals": []},
+            )
+
+        h.runner.on(TaskKind.CHAT, _routine)
+        r1 = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_q1",
+            chat_id="oc_dm_esc",
+            sender_open_id="ou_maria",
+            text="现在有阻塞的 PR 吗？",
+            chat_type="p2p",
+        )
+        assert r1["ok"] is True
+        assert seen_budgets == ["quick"]
+        assert "深度思考" not in r1["reply"]
+
+        # 2. Complex question: quick pass returns escalate=True -> escalates once to budget='normal'
+        seen_budgets.clear()
+        seen_prompts: list[str] = []
+
+        def _escalate(task: Any) -> AgentResult:
+            seen_budgets.append(task.budget)
+            seen_prompts.append(task.prompt)
+            if task.budget == "quick":
+                return AgentResult(
+                    runtime="fake",
+                    ok=True,
+                    structured={
+                        "reply": "需要跨模块分析调度死锁原因",
+                        "proposals": [],
+                        "escalate": True,
+                        "escalate_reason": "涉及并发调度器死锁的深层代码分析",
+                    },
+                )
+            return AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "reply": "深入分析完成：根因在于锁顺序不一致。",
+                    "proposals": [],
+                },
+            )
+
+        h.runner.on(TaskKind.CHAT, _escalate)
+        r2 = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_q2",
+            chat_id="oc_dm_esc",
+            sender_open_id="ou_maria",
+            text="帮我分析一下并发调度器为什么偶发死锁？",
+            chat_type="p2p",
+        )
+        assert r2["ok"] is True
+        assert seen_budgets == ["quick", "normal"]
+        assert "Escalated to Deep Reasoning Model" in seen_prompts[1]
+        assert "已自动升级至深度思考模式" in r2["reply"]
+        assert "锁顺序不一致" in r2["reply"]
+
+        # 3. Explicit user hint ("深度思考") skips quick tier directly to budget='normal'
+        seen_budgets.clear()
+        r3 = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_q3",
+            chat_id="oc_dm_esc",
+            sender_open_id="ou_maria",
+            text="请用深度思考重新设计一下队列架构",
+            chat_type="p2p",
+        )
+        assert r3["ok"] is True
+        assert seen_budgets == ["normal"]
+    finally:
+        await h.close()

@@ -65,6 +65,7 @@ from .chat import (
     _settings_block,
     apply_chat_proposals,
     keep_session,
+    run_chat_with_escalation,
     turn_route,
 )
 from .records import open_door, reading_line
@@ -635,7 +636,13 @@ async def handle_feishu_message(
             records_token=token,
             env=door_env,
         )
-        result = await service.a.agents.run(task, route, ChatAnswer)
+        result, esc_meta = await run_chat_with_escalation(
+            service,
+            task,
+            route,
+            latest_user_text=cleaned,
+            agent_pinned=bool(thread.agent),
+        )
     finally:
         door.revoke(token)
 
@@ -685,6 +692,13 @@ async def handle_feishu_message(
     jobs = applied["jobs"]
     requests_list = applied["requests"]
     notes = applied["notes"]
+    if esc_meta.get("escalated"):
+        esc_reason = str(esc_meta.get("reason") or "")
+        notes.append(
+            f"🧠 已自动升级至深度思考模式（{esc_reason}）"
+            if zh
+            else f"🧠 Escalated to deep reasoning model ({esc_reason})"
+        )
     denied = any("Permission denied" in n for n in notes)
 
     keep_session(thread, result)

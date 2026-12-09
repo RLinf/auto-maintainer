@@ -619,6 +619,169 @@ class ProposedAction(BaseModel):
 class ChatAnswer(BaseModel):
     reply: str
     proposals: list[ProposedAction] = Field(default_factory=list)
+    escalate: bool = Field(
+        default=False,
+        description=(
+            "Available in lightweight quick chat mode. Set true ONLY when this request "
+            "genuinely needs deep multi-step reasoning, complex codebase/architecture "
+            "investigation, hard CI root-cause analysis, or intricate design/config work "
+            "that should be handed off to the stronger deep-thinking model. When true, "
+            "leave `proposals` empty and put any brief preliminary notes in `reply`."
+        ),
+    )
+    escalate_reason: str = Field(
+        default="",
+        max_length=240,
+        description="When escalate=true, a short one-line reason why deeper reasoning is needed.",
+    )
+
+
+_DEEP_HINT_RE = re.compile(
+    r"(?:深度思考|深度分析|仔细分析|详细分析|用强模型|强模型|重思考|高思考|"
+    r"\bdeep\s*think|\bthink\s*hard|\bstrong\s*model|\bheavy\s*model)",
+    re.IGNORECASE,
+)
+
+
+def _supports_quick_chat(service: Any, route: Route) -> tuple[bool, str]:
+    """Return ``(enabled, label)`` when ``route.primary`` has a lightweight quick tier."""
+    if route.model:
+        return False, ""
+    runtimes = getattr(service.a.agents, "runtimes", None)
+    if isinstance(runtimes, dict):
+        rt = runtimes.get(route.primary)
+        if rt is not None:
+            qm = getattr(rt, "quick_model", None)
+            if qm:
+                return True, str(qm)
+            eff = str(getattr(rt, "effort", "") or "").lower()
+            if eff in ("high", "xhigh", "max"):
+                return True, "low-effort"
+    cfg = getattr(service, "service_config", None)
+    if cfg is not None and isinstance(getattr(cfg, "agents", None), dict):
+        ac = cfg.agents.get(route.primary)
+        if isinstance(ac, dict):
+            if ac.get("quick_model"):
+                return True, str(ac["quick_model"])
+            eff = str(ac.get("effort") or "").lower()
+            if eff in ("high", "xhigh", "max"):
+                return True, "low-effort"
+        elif ac is not None:
+            if getattr(ac, "quick_model", None):
+                return True, str(ac.quick_model)
+            eff = str(getattr(ac, "effort", "") or "").lower()
+            if eff in ("high", "xhigh", "max"):
+                return True, "low-effort"
+    return False, ""
+
+
+async def run_chat_with_escalation(
+    service: Any,
+    task: AgentTask,
+    route: Route,
+    *,
+    latest_user_text: str = "",
+    agent_pinned: bool = False,
+) -> tuple[AgentResult, dict[str, Any]]:
+    """Run chat on the lightweight quick tier first (e.g. ``quick_model``) when
+    available, and automatically escalate once to the full deep-thinking model if
+    the lightweight agent judges deeper reasoning is needed (or hits a timeout)."""
+    can_quick, quick_label = _supports_quick_chat(service, route)
+    use_quick = (
+        can_quick
+        and not agent_pinned
+        and not _DEEP_HINT_RE.search(latest_user_text or "")
+    )
+    if not use_quick:
+        res = await service.a.agents.run(task, route, ChatAnswer)
+        return res, {
+            "escalated": False,
+            "reason": "",
+            "quick_used": False,
+            "quick_model": "",
+        }
+
+    quick_note = (
+        "\n\n[Lightweight Mode]\n"
+        f"You are answering first on the fast lightweight tier ({quick_label}). "
+        "Answer directly and concisely whenever you can (PR/queue/CI/mainline lookup, "
+        "assignments, merge/CI scheduling, lessons/preferences, dashboard Q&A, routine proposals). "
+        "ONLY set `escalate: true` (with a concise `escalate_reason` and empty `proposals`) "
+        "when this question genuinely requires deep multi-step reasoning, complex codebase/architecture "
+        "analysis, hard CI root-cause debugging, or intricate design — the service will immediately "
+        "hand off this turn to the stronger deep-thinking model."
+    )
+    quick_task = task.model_copy(
+        update={
+            "budget": "quick",
+            "prompt": task.prompt + quick_note,
+        }
+    )
+    quick_res = await service.a.agents.run(quick_task, route, ChatAnswer)
+    if quick_res.ok and quick_res.structured is not None:
+        try:
+            ans = ChatAnswer.model_validate(quick_res.structured)
+        except Exception:
+            return quick_res, {
+                "escalated": False,
+                "reason": "",
+                "quick_used": True,
+                "quick_model": quick_label,
+            }
+        if not ans.escalate:
+            return quick_res, {
+                "escalated": False,
+                "reason": "",
+                "quick_used": True,
+                "quick_model": quick_label,
+            }
+        reason = ans.escalate_reason.strip() or "complex reasoning required"
+        prelim = (ans.reply or "").strip()[:800]
+        handoff = (
+            "\n\n[Escalated to Deep Reasoning Model]\n"
+            f"The lightweight agent ({quick_label}) handed this turn over because: {reason}."
+            + (f"\nPreliminary notes:\n{prelim}" if prelim else "")
+            + "\nNow give the complete, thorough answer with `escalate: false`."
+        )
+        deep_task = task.model_copy(
+            update={
+                "id": f"{task.id}-deep",
+                "budget": "normal",
+                "resume_session": None,
+                "prompt": task.prompt + handoff,
+            }
+        )
+        deep_res = await service.a.agents.run(deep_task, route, ChatAnswer)
+        return deep_res, {
+            "escalated": True,
+            "reason": reason,
+            "quick_used": True,
+            "quick_model": quick_label,
+        }
+
+    # If the lightweight pass timed out, automatically retry once on the full model
+    if quick_res.error_kind == "timeout":
+        deep_task = task.model_copy(
+            update={
+                "id": f"{task.id}-deep",
+                "budget": "normal",
+                "resume_session": None,
+            }
+        )
+        deep_res = await service.a.agents.run(deep_task, route, ChatAnswer)
+        return deep_res, {
+            "escalated": True,
+            "reason": "lightweight tier timed out",
+            "quick_used": True,
+            "quick_model": quick_label,
+        }
+
+    return quick_res, {
+        "escalated": False,
+        "reason": "",
+        "quick_used": True,
+        "quick_model": quick_label,
+    }
 
 
 class PageContext(BaseModel):
@@ -1077,11 +1240,16 @@ async def _run_turn(
     """Run one chat turn in the background, recording the answer, stop note, or error."""
     thread_id = thread.id
     repos: list[str] = []
+    esc_meta: dict[str, Any] = {}
+    latest_user_text = ""
 
     async def execute() -> AgentResult:
-        nonlocal repos
+        nonlocal repos, esc_meta, latest_user_text
         repos = await visible_repos(service, user)
         history = await service.store.list_messages(thread_id)
+        latest_user_text = next(
+            (m.text for m in reversed(history) if m.role == "user"), ""
+        )
         page = context.page if context else ""
         recent = " ".join(m.text for m in history[-3:] if m.role == "user")
         queue_block = settings_block = ""
@@ -1206,7 +1374,14 @@ async def _run_turn(
                 records_token=token,
                 env=door_env,
             )
-            return await service.a.agents.run(task, route, ChatAnswer)
+            res, esc_meta = await run_chat_with_escalation(
+                service,
+                task,
+                route,
+                latest_user_text=latest_user_text,
+                agent_pinned=bool(thread.agent),
+            )
+            return res
         finally:
             door.revoke(token)
 
@@ -1274,6 +1449,14 @@ async def _run_turn(
         jobs = applied["jobs"]
         requests = applied["requests"]
         notes = applied["notes"]
+        if esc_meta.get("escalated"):
+            esc_reason = str(esc_meta.get("reason") or "")
+            is_zh = bool(re.search(r"[\u4e00-\u9fff]", latest_user_text))
+            notes.append(
+                f"已自动升级至深度思考模型（{esc_reason}）。"
+                if is_zh
+                else f"Automatically escalated to the deeper reasoning model ({esc_reason})."
+            )
         reply = "\n\n".join([answer.reply, *notes]) if notes else answer.reply
         message = ChatMessage(
             thread_id=thread_id,
