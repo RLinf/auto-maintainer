@@ -639,6 +639,13 @@ def build_router() -> APIRouter:
 
             if body.notify_feishu and service.a.feishu is not None:
                 prof = profiles_by_low.get(login.lower())
+                by_prof = profiles_by_low.get(user.login.lower())
+                b_url = str(getattr(service.settings, "base_url", "") or "").rstrip("/")
+                item_url = (
+                    f"{b_url}/{'pr' if item.kind == 'pr' else 'issues'}/{repo}/{item.number}"
+                    if b_url
+                    else ""
+                )
                 card = build_feishu_assignment_card(
                     repo,
                     kind=item.kind,
@@ -648,7 +655,9 @@ def build_router() -> APIRouter:
                     assignee_login=login,
                     assigned_by=user.login,
                     feishu_open_id=prof.feishu_open_id if prof else "",
+                    assigned_by_open_id=by_prof.feishu_open_id if by_prof else "",
                     reason=item.reason,
+                    dashboard_url=item_url,
                     language=lang,
                 )
                 sent_one = False

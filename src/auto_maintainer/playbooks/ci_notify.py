@@ -257,6 +257,14 @@ class CiNotify(Playbook):
         lang = str(cfg.get("language") or "zh")
         base_url = str(ctx.service.base_url or "").rstrip("/")
         dash_url = f"{base_url}/pr/{pr.repo}/{pr.number}" if base_url else ""
+        author_open_id = ""
+        if pr.author:
+            for prof in await ctx.store.list_member_dispatch(pr.repo):
+                if prof.login.lower() == pr.author.lower() and (
+                    prof.feishu_open_id or ""
+                ).strip().lower().startswith("ou_"):
+                    author_open_id = prof.feishu_open_id.strip()
+                    break
 
         async with self._lock(pr.repo, pr.number):
             state = await load_ci_notify_state(ctx.store, pr.repo, pr.number)
@@ -286,6 +294,7 @@ class CiNotify(Playbook):
                         pr,
                         summaries,
                         dashboard_url=dash_url,
+                        author_open_id=author_open_id,
                         language=lang,
                     )
                     sent_to = await _send_dms(ctx, targets, card)
@@ -354,6 +363,7 @@ class CiNotify(Playbook):
                                     approve_url=approve_url,
                                     note=skip_note,
                                     dashboard_url=dash_url,
+                                    author_open_id=author_open_id,
                                     language=lang,
                                 )
                                 sent_to = await _send_dms(ctx, targets, card)
@@ -395,6 +405,7 @@ class CiNotify(Playbook):
                             kind="gated",
                             gate_label=gate_label,
                             dashboard_url=dash_url,
+                            author_open_id=author_open_id,
                             language=lang,
                         )
                         sent_to = await _send_dms(ctx, targets, card)

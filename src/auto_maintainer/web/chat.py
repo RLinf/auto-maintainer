@@ -67,6 +67,10 @@ from ..domain.dispatch import (
 from ..domain.events import Event, EventKind
 from ..domain.feishu_prefs import (
     allows_notification,
+    enrich_feishu_markdown,
+    extract_feishu_item_refs,
+    feishu_issue_url,
+    feishu_pr_url,
     feishu_user_prefs_key,
     parse_feishu_user_prefs,
 )
@@ -363,6 +367,84 @@ async def can_access_thread(service: Any, user: User, thread: ChatThread) -> boo
     return bool(await visible_repos(service, user))
 
 
+async def build_feishu_mention_map(
+    service: Service,
+    *,
+    extra_mentions: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return lowercase ``login`` / ``alias`` -> ``feishu_open_id`` across active repos."""
+    by_login: dict[str, str] = {}
+    try:
+        repos = [r.repo for r in await service.store.list_repos() if r.active]
+        for repo in repos:
+            for prof in await service.store.list_member_dispatch(repo):
+                oid = (prof.feishu_open_id or "").strip()
+                if oid.lower().startswith("ou_"):
+                    by_login[prof.login.lower()] = oid
+        out: dict[str, str] = dict(by_login)
+        for alias in await service.store.list_aliases():
+            oid = by_login.get(alias.login.lower())
+            name = (alias.alias or "").strip()
+            if oid and name:
+                out.setdefault(name.lower(), oid)
+    except Exception:
+        out = {}
+    for k, v in (extra_mentions or {}).items():
+        oid = (v or "").strip()
+        key = (k or "").strip().lower()
+        if key and oid.lower().startswith("ou_"):
+            out[key] = oid
+    return out
+
+
+async def enrich_feishu_reply_md(
+    service: Service,
+    text: str,
+    *,
+    default_repo: str = "",
+    managed_repos: list[str] | tuple[str, ...] = (),
+    extra_mentions: dict[str, str] | None = None,
+) -> str:
+    """Enrich Feishu reply markdown with Auto-Maintainer links and ``<at id=ou_...>`` mentions."""
+    if not text:
+        return text
+    base_url = str(getattr(service.settings, "base_url", "") or "").rstrip("/")
+    all_repos: list[str] = list(managed_repos)
+    try:
+        for rec in await service.store.list_repos():
+            if rec.active and rec.repo not in all_repos:
+                all_repos.append(rec.repo)
+    except Exception:
+        pass
+    if default_repo and default_repo not in all_repos:
+        all_repos.append(default_repo)
+
+    issue_numbers: set[tuple[str, int]] = set()
+    if base_url:
+        refs = extract_feishu_item_refs(
+            text, default_repo=default_repo, managed_repos=all_repos
+        )
+        for repo, num in list(refs)[:30]:
+            try:
+                if (
+                    await service.store.get_snapshot(repo, num) is None
+                    and await service.store.get_issue_snapshot(repo, num) is not None
+                ):
+                    issue_numbers.add((repo, num))
+            except Exception:
+                pass
+
+    mention_map = await build_feishu_mention_map(service, extra_mentions=extra_mentions)
+    return enrich_feishu_markdown(
+        text,
+        base_url=base_url,
+        default_repo=default_repo,
+        managed_repos=all_repos,
+        issue_numbers=issue_numbers,
+        mention_map=mention_map,
+    )
+
+
 async def _mirror_web_group_reply_to_feishu(
     service: Service,
     *,
@@ -396,9 +478,15 @@ async def _mirror_web_group_reply_to_feishu(
             body_parts.append(
                 f"[在控制台打开群聊]({link})" if zh else f"[Open group chat]({link})"
             )
-        elements: list[dict[str, Any]] = [
-            {"tag": "markdown", "content": "\n\n".join(p for p in body_parts if p)}
-        ]
+        active_repos = [r.repo for r in await service.store.list_repos() if r.active]
+        default_repo = thread.repo or (active_repos[0] if active_repos else "")
+        content = await enrich_feishu_reply_md(
+            service,
+            "\n\n".join(p for p in body_parts if p),
+            default_repo=default_repo,
+            managed_repos=active_repos,
+        )
+        elements: list[dict[str, Any]] = [{"tag": "markdown", "content": content}]
         pending_reqs = [r for r in requests if r.state == "pending"]
         if pending_reqs:
             actions: list[dict[str, Any]] = []
@@ -2595,6 +2683,8 @@ async def _chat_assign(
             )
             if p.notify_feishu and service.a.feishu is not None:
                 prof = profiles_by_low.get(lg.lower())
+                by_prof = profiles_by_low.get(user.login.lower())
+                b_url = str(getattr(service.settings, "base_url", "") or "").rstrip("/")
                 card = build_feishu_assignment_card(
                     matched,
                     kind="issue",
@@ -2604,7 +2694,9 @@ async def _chat_assign(
                     assignee_login=lg,
                     assigned_by=user.login,
                     feishu_open_id=prof.feishu_open_id if prof else "",
+                    assigned_by_open_id=by_prof.feishu_open_id if by_prof else "",
                     reason=p.summary,
+                    dashboard_url=feishu_issue_url(b_url, matched, p.number),
                     language=lang,
                 )
                 if prof and prof.feishu_open_id:
@@ -2676,6 +2768,8 @@ async def _chat_assign(
         )
         if p.notify_feishu and service.a.feishu is not None:
             prof = profiles_by_low.get(lg.lower())
+            by_prof = profiles_by_low.get(user.login.lower())
+            b_url = str(getattr(service.settings, "base_url", "") or "").rstrip("/")
             card = build_feishu_assignment_card(
                 matched,
                 kind="pr",
@@ -2685,7 +2779,9 @@ async def _chat_assign(
                 assignee_login=lg,
                 assigned_by=user.login,
                 feishu_open_id=prof.feishu_open_id if prof else "",
+                assigned_by_open_id=by_prof.feishu_open_id if by_prof else "",
                 reason=p.summary,
+                dashboard_url=feishu_pr_url(b_url, matched, p.number),
                 language=lang,
             )
             sent_one = False

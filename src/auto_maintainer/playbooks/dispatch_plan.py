@@ -586,6 +586,7 @@ class DispatchDigestTick(Playbook):
             for p in dispatch_profiles
             if (p.feishu_open_id or "").strip()
         }
+        base_url = str(getattr(ctx.service, "base_url", "") or "").rstrip("/")
         action_items, suggestions = build_digest_action_items(
             open_prs=open_prs,
             courts=courts,
@@ -593,8 +594,9 @@ class DispatchDigestTick(Playbook):
             workloads=workloads,
             feishu_ids=feishu_ids,
             language=lang,
+            base_url=base_url,
+            repo=repo,
         )
-        base_url = str(getattr(ctx.service, "base_url", "") or "").rstrip("/")
         dash_url = f"{base_url}/roadmap?repo={repo}&tab=dispatch" if base_url else ""
         card = build_feishu_digest_card(
             repo,

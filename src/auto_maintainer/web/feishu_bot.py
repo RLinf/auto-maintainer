@@ -49,6 +49,7 @@ from ..domain.access import Grant
 from ..domain.agents import AgentTask, TaskKind
 from ..domain.dispatch import MemberDispatchProfile
 from ..domain.feishu_prefs import (
+    feishu_chat_url,
     feishu_user_prefs_key,
     parse_feishu_user_prefs,
 )
@@ -74,6 +75,7 @@ from .chat import (
     _settings_block,
     apply_chat_proposals,
     decide_chat_request,
+    enrich_feishu_reply_md,
     keep_session,
     run_chat_with_escalation,
     turn_route,
@@ -1242,8 +1244,12 @@ async def _handle_feishu_decision_command(
             )
             + "\n".join(errors)
         )
-    full_md = "\n\n".join(parts)
-    thread_url = f"{base_url}/chat?thread={thread.id}" if base_url else ""
+    full_md = await enrich_feishu_reply_md(
+        service,
+        "\n\n".join(parts),
+        default_repo=thread.repo or "",
+    )
+    thread_url = feishu_chat_url(base_url, thread.id)
     card = _reply_card(
         "auto-maintainer · 审批已生效"
         if (decision == "approve" and decided_rows and zh)
@@ -1917,6 +1923,17 @@ async def handle_feishu_message(
                 f"{reply_lang_line} "
                 "You have the EXACT same capabilities as the dashboard's 'Ask the agent' assistant, governed by the user's real permissions. "
                 "Keep your reply concise and scannable in Feishu Markdown. "
+                + (
+                    f"Prefer Auto-Maintainer dashboard links ({base_url}) over GitHub URLs whenever referencing PRs, issues, or views: "
+                    f"PR={base_url}/pr/<owner>/<repo>/<number> (NEVER /prs/...), "
+                    f"Issue={base_url}/issues/<owner>/<repo>/<number>, "
+                    f"Merge={base_url}/merge, Inbox={base_url}/inbox, "
+                    f"Dispatch={base_url}/roadmap?repo={target_repo or '<owner>/<repo>'}&tab=dispatch, "
+                    f"Service={base_url}/service. "
+                    if base_url
+                    else ""
+                )
+                + "Whenever addressing, assigning, or mentioning a teammate in Feishu, write `@github_login` (e.g. `@panhe1818`, without backticks) so Feishu automatically pings them with a native @mention. "
                 "Put any requested state change in `proposals`: "
                 "assign (add/remove/replace PR or issue assignees — runs at once if permitted), "
                 "schedule_merge (arm/unarm/reorder PRs on the Merge Schedule — runs at once if permitted), "
@@ -2106,7 +2123,7 @@ async def handle_feishu_message(
     if notes:
         reply_parts.append("\n".join(f"- {n}" for n in notes))
 
-    thread_url = f"{base_url}/chat?thread={thread.id}" if base_url else ""
+    thread_url = feishu_chat_url(base_url, thread.id)
     if created_proposals:
         link = f"：[前往确认]({thread_url or f'{base_url}/inbox'})" if base_url else ""
         reply_parts.append(
@@ -2185,7 +2202,20 @@ async def handle_feishu_message(
             else f"🔧 Started **{len(jobs)}** background agent job(s){link}"
         )
 
-    full_md = "\n\n".join(reply_parts) or ("已完成。" if zh else "Done.")
+    raw_full_md = "\n\n".join(reply_parts) or ("已完成。" if zh else "Done.")
+    extra_mentions: dict[str, str] = {}
+    if sender_open_id and user.login:
+        extra_mentions[user.login] = sender_open_id
+    for mu in mentioned_users:
+        if mu.get("name") and mu.get("open_id"):
+            extra_mentions[str(mu["name"])] = str(mu["open_id"])
+    full_md = await enrich_feishu_reply_md(
+        service,
+        raw_full_md,
+        default_repo=target_repo,
+        managed_repos=repos,
+        extra_mentions=extra_mentions,
+    )
     dash = thread_url or (
         f"{base_url}/roadmap?repo={target_repo}&tab=dispatch"
         if (base_url and target_repo)

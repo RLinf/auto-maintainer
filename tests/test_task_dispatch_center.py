@@ -362,7 +362,7 @@ def test_court_workload_recommendations_radar_mydesk_and_cards() -> None:
         feishu_open_id="ou_carol",
         reason="area match",
     )
-    assert '<at id="ou_carol"></at>' in a_card["elements"][0]["content"]
+    assert "<at id=ou_carol></at>" in a_card["elements"][0]["content"]
 
 
 def test_unreviewed_or_ci_gated_prs_are_never_ci_blocked() -> None:
@@ -548,7 +548,7 @@ async def test_dispatch_store_web_api_plan_and_feishu_digest(tmp_path: Path) -> 
             assert assign.json()["feishu_sent"] == 2
             assert len(h.feishu.sent_cards) == 2
             assert (
-                '<at id="ou_alice"></at>'
+                "<at id=ou_alice></at>"
                 in h.feishu.sent_cards[0][1]["elements"][0]["content"]
             )
 
@@ -1232,7 +1232,7 @@ async def test_feishu_bot_full_parity_merge_schedule_binding_group_sync_and_dms(
         msgs = await h.store.list_messages(res_maria["thread_id"])
         assert len(msgs) == 2 and msgs[1].requests[0].kind == "improve"
         card_md = h.feishu.replied_messages[-1][1]["elements"][0]["content"]
-        assert "/chat?thread=feishu_p2p_oc_dm_maria" in card_md
+        assert "/chat/feishu_p2p_oc_dm_maria" in card_md
 
         # 5. Concise person-assigned Daily Digest + proactive personal DM reminders
         h.feishu.sent_cards.clear()

@@ -404,6 +404,11 @@ async def test_proactive_feishu_notifications_and_personal_settings_api(
             "PR 评审完成" in c["header"]["title"]["content"]
             for _, c in h.feishu.sent_user_cards
         )
+        # PR link MUST use singular /pr/{repo}/{number} (never broken /prs/{repo}/{number})
+        for _, c in h.feishu.sent_user_cards:
+            md_txt = c["elements"][0]["content"]
+            assert "https://am.example.com/pr/acme/widget/55" in md_txt
+            assert "/prs/acme/widget/55" not in md_txt
 
         # 4. Proactive DM when self-improvement opens a PR (ACTION_EXECUTED code.pr)
         h.feishu.sent_user_cards.clear()
@@ -1065,6 +1070,101 @@ async def test_shared_group_chat_system_with_strict_permission_isolation(
         assert "网页端群聊已同步回飞书群" in json.dumps(
             mirrored_card, ensure_ascii=False
         )
-        assert "@maria" in json.dumps(mirrored_card, ensure_ascii=False)
+        assert "<at id=ou_maria></at>" in json.dumps(mirrored_card, ensure_ascii=False)
+    finally:
+        await h.close()
+
+
+def test_enrich_feishu_markdown_links_and_mentions() -> None:
+    """Feishu markdown enricher rewrites PR/Issue refs & GitHub URLs to Auto-Maintainer
+    links (never /prs/...) and converts @login / @alias into native <at id=ou_...>."""
+    from auto_maintainer.domain.feishu_prefs import enrich_feishu_markdown
+
+    raw = (
+        "请 **@panhe1818** 和 @颜宇辰 优先看 PR #2051、Issue #1943、"
+        "以及 RLinf/RLinf#2060 和 https://github.com/RLinf/RLinf/pull/2055。\n"
+        "也顺手修复错链 [看草稿](https://am.example.com/prs/RLinf/RLinf/2051) "
+        "并保留 [GitHub 原文](https://github.com/RLinf/RLinf/pull/2051)、"
+        "代码 `#2051 @panhe1818` 与邮箱 test@panhe1818.com。"
+    )
+    out = enrich_feishu_markdown(
+        raw,
+        base_url="https://am.example.com",
+        default_repo="RLinf/RLinf",
+        managed_repos=["RLinf/RLinf", "RLinf/RPent"],
+        issue_numbers={("RLinf/RLinf", 1943)},
+        mention_map={"panhe1818": "ou_panhe", "颜宇辰": "ou_yuchen"},
+    )
+    assert "<at id=ou_panhe></at>" in out
+    assert "<at id=ou_yuchen></at>" in out
+    assert "**<at" not in out
+    assert "[PR #2051](https://am.example.com/pr/RLinf/RLinf/2051)" in out
+    assert "[Issue #1943](https://am.example.com/issues/RLinf/RLinf/1943)" in out
+    assert "[RLinf/RLinf#2060](https://am.example.com/pr/RLinf/RLinf/2060)" in out
+    assert "[PR #2055](https://am.example.com/pr/RLinf/RLinf/2055)" in out
+    assert "[看草稿](https://am.example.com/pr/RLinf/RLinf/2051)" in out
+    assert "/prs/RLinf/RLinf/2051" not in out
+    # Explicit GitHub link, inline code, and email remain intact
+    assert "[GitHub 原文](https://github.com/RLinf/RLinf/pull/2051)" in out
+    assert "`#2051 @panhe1818`" in out
+    assert "test@panhe1818.com" in out
+
+
+@pytest.mark.asyncio
+async def test_feishu_bot_reply_enriches_am_links_and_mentions(tmp_path: Path) -> None:
+    """Bot replies in Feishu automatically link PR/Issue numbers to Auto-Maintainer
+    and convert @teammate / @中文名 into native Feishu <at id=ou_...> mentions."""
+    h = await Harness.create(tmp_path)
+    try:
+        h.service.settings.owner = "maria"
+        h.service.info.owner = "maria"
+        h.service.settings.base_url = "https://am.example.com"
+        h.service.info.base_url = "https://am.example.com"
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.forge.set_permission(REPO, "alice", Permission.WRITE)
+        h.feishu.app_configured = True
+        h.feishu.bot_open_id = "ou_bot"
+
+        pr = make_pr(REPO, 88, title="feat: enrich links", author="alice")
+        h.forge.prs[(REPO, 88)] = pr
+        await h.store.save_snapshot(pr)
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="alice", feishu_open_id="ou_alice")
+        )
+        from auto_maintainer.domain.records import PersonAlias
+
+        await h.store.set_alias(
+            PersonAlias(login="alice", alias="爱丽丝", set_by="maria")
+        )
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "reply": "已通知 @alice 和 @爱丽丝 查看 PR #88 与 https://github.com/acme/widget/pull/88。"
+                },
+            ),
+        )
+        res = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_enrich_1",
+            chat_id="oc_group_enrich",
+            sender_open_id="ou_maria",
+            text="看下 PR #88",
+            chat_type="group",
+        )
+        assert res["ok"] is True
+        reply_md = res["reply"]
+        assert "<at id=ou_alice></at>" in reply_md
+        assert "https://am.example.com/pr/acme/widget/88" in reply_md
+        assert "https://github.com/acme/widget/pull/88" not in reply_md
+        assert "/prs/acme/widget/88" not in reply_md
     finally:
         await h.close()

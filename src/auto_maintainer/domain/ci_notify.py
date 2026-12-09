@@ -226,17 +226,34 @@ def summarize_failed_check(
     )
 
 
-def _pr_link_line(pr: PrSnapshot, *, zh: bool) -> str:
+def _pr_link_line(
+    pr: PrSnapshot,
+    *,
+    zh: bool,
+    dashboard_url: str = "",
+    author_open_id: str = "",
+) -> str:
     title = pr.title.strip()
     if len(title) > 100:
         title = title[:99].rstrip() + "…"
-    link = (
-        f"[#{pr.number} {title}]({pr.url})" if pr.url else f"**#{pr.number}** {title}"
-    )
+    if dashboard_url:
+        link = f"[#{pr.number} {title}]({dashboard_url})"
+        if pr.url:
+            link += f" ([GitHub]({pr.url}))"
+    elif pr.url:
+        link = f"[#{pr.number} {title}]({pr.url})"
+    else:
+        link = f"**#{pr.number}** {title}"
     sha = short_sha(pr.head_sha)
+    oid = (author_open_id or "").strip()
+    author_md = (
+        f"<at id={oid}></at> (@{pr.author})"
+        if oid.lower().startswith("ou_")
+        else f"@{pr.author}"
+    )
     if zh:
-        return f"**PR：** {link}\n**仓库：** `{pr.repo}` · **作者：** @{pr.author} · **提交：** `{sha}`"
-    return f"**PR:** {link}\n**Repo:** `{pr.repo}` · **Author:** @{pr.author} · **Head:** `{sha}`"
+        return f"**PR：** {link}\n**仓库：** `{pr.repo}` · **作者：** {author_md} · **提交：** `{sha}`"
+    return f"**PR:** {link}\n**Repo:** `{pr.repo}` · **Author:** {author_md} · **Head:** `{sha}`"
 
 
 def build_feishu_ci_actionable_card(
@@ -248,11 +265,16 @@ def build_feishu_ci_actionable_card(
     approve_url: str | None = None,
     note: str = "",
     dashboard_url: str = "",
+    author_open_id: str = "",
     language: str = "zh",
 ) -> dict[str, Any]:
     """Build a proactive Feishu DM card notifying a maintainer of schedulable CI."""
     zh = language.lower().startswith("zh")
-    lines = [_pr_link_line(pr, zh=zh)]
+    lines = [
+        _pr_link_line(
+            pr, zh=zh, dashboard_url=dashboard_url, author_open_id=author_open_id
+        )
+    ]
     if kind == "approval":
         wf_list = (
             ", ".join(f"`{w}`" for w in workflows) if workflows else "GitHub Actions"
@@ -322,12 +344,17 @@ def build_feishu_ci_failure_card(
     failures: Sequence[FailedCheckSummary],
     *,
     dashboard_url: str = "",
+    author_open_id: str = "",
     language: str = "zh",
 ) -> dict[str, Any]:
     """Build a proactive Feishu DM card notifying a maintainer of CI failures."""
     zh = language.lower().startswith("zh")
     count = len(failures)
-    lines = [_pr_link_line(pr, zh=zh)]
+    lines = [
+        _pr_link_line(
+            pr, zh=zh, dashboard_url=dashboard_url, author_open_id=author_open_id
+        )
+    ]
     lines.append(
         f"\n**失败检查 ({count})：**" if zh else f"\n**Failed checks ({count}):**"
     )

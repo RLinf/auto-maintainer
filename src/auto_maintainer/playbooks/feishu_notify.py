@@ -33,6 +33,9 @@ from ..domain.feishu_prefs import (
     FeishuUserPrefs,
     allows_notification,
     build_proactive_card,
+    feishu_chat_url,
+    feishu_mention,
+    feishu_pr_url,
     feishu_user_prefs_key,
     parse_feishu_user_prefs,
     pref_is_zh,
@@ -268,7 +271,7 @@ class FeishuProactiveNotify(Playbook):
                     thread_id = str(p["thread_id"])
                     break
             link = (
-                f"{base_url}/chat?thread={thread_id}"
+                feishu_chat_url(base_url, thread_id)
                 if (base_url and thread_id)
                 else f"{base_url}/service"
                 if base_url
@@ -316,6 +319,7 @@ class FeishuProactiveNotify(Playbook):
 
         recipients = list(requesters)
         pr_title = ""
+        pr_author = ""
         if job.repo and job.number is not None:
             for a in await ctx.store.list_assignees(job.repo, job.number):
                 if a.login not in recipients:
@@ -323,11 +327,18 @@ class FeishuProactiveNotify(Playbook):
             snap = await ctx.store.get_snapshot(job.repo, job.number)
             if snap is not None:
                 pr_title = snap.title
+                pr_author = snap.author
         if not recipients:
             return PlaybookResult(result={"skipped": "no recipients"})
 
+        author_oid = ""
+        if pr_author:
+            author_oid, _ = await resolve_user_feishu_target(
+                ctx.store, pr_author, repo_hint=job.repo
+            )
+
         pr_link = (
-            f"{base_url}/prs/{job.repo}/{job.number}"
+            feishu_pr_url(base_url, job.repo, job.number)
             if (base_url and job.repo and job.number is not None)
             else base_url
         )
@@ -347,11 +358,17 @@ class FeishuProactiveNotify(Playbook):
                 if job.repo and job.number
                 else (job.repo or "")
             )
+            ref_md = f"[{ref}]({pr_link})" if (pr_link and ref) else f"**{ref}**"
+            author_md = ""
+            if pr_author:
+                who = feishu_mention(author_oid, f"@{pr_author}")
+                author_md = f" · 作者 {who}" if zh else f" · by {who}"
             if ok:
                 if zh:
                     md = (
-                        f"**{label}** 已完成：**{ref}**"
+                        f"**{label}** 已完成：{ref_md}"
                         + (f" — {pr_title[:80]}" if pr_title else "")
+                        + author_md
                         + "\n\n评审草稿或结果已就绪，可前往 PR 页面查看并确认发布。"
                     )
                     return build_proactive_card(
@@ -364,8 +381,9 @@ class FeishuProactiveNotify(Playbook):
                         secondary_label="前往审批页",
                     )
                 md = (
-                    f"**{label}** finished for **{ref}**"
+                    f"**{label}** finished for {ref_md}"
                     + (f" — {pr_title[:80]}" if pr_title else "")
+                    + author_md
                     + "\n\nThe draft or result is ready to inspect on the PR page."
                 )
                 return build_proactive_card(
@@ -379,8 +397,9 @@ class FeishuProactiveNotify(Playbook):
                 )
             if zh:
                 md = (
-                    f"**{label}** 执行失败：**{ref}**"
+                    f"**{label}** 执行失败：{ref_md}"
                     + (f" — {pr_title[:80]}" if pr_title else "")
+                    + author_md
                     + f"\n\n**原因：** {err_txt[:400] or '未知错误'}"
                 )
                 return build_proactive_card(
@@ -391,8 +410,9 @@ class FeishuProactiveNotify(Playbook):
                     link_label="查看详情",
                 )
             md = (
-                f"**{label}** failed for **{ref}**"
+                f"**{label}** failed for {ref_md}"
                 + (f" — {pr_title[:80]}" if pr_title else "")
+                + author_md
                 + f"\n\n**Error:** {err_txt[:400] or 'unknown error'}"
             )
             return build_proactive_card(
@@ -510,7 +530,7 @@ class FeishuProactiveNotify(Playbook):
                     if a.role == "owner":
                         recipients.append(a.login)
             pr_link = (
-                f"{base_url}/prs/{event.repo}/{event.number}"
+                feishu_pr_url(base_url, event.repo, event.number)
                 if (base_url and event.repo and event.number is not None)
                 else base_url
             )
@@ -519,19 +539,22 @@ class FeishuProactiveNotify(Playbook):
                 if event.repo and event.number is not None
                 else (event.repo or "")
             )
+            pr_md = (
+                f"[{pr_ref}]({pr_link})" if (pr_link and pr_ref) else f"**{pr_ref}**"
+            )
 
             def _build_merge(_lg: str, zh: bool) -> dict[str, Any]:
                 if zh:
                     return build_proactive_card(
                         title=f"🎉 PR 已自动合入 · {pr_ref}",
-                        markdown=f"**{pr_ref}** 已通过合并门禁并成功合入主分支。",
+                        markdown=f"{pr_md} 已通过合并门禁并成功合入主分支。",
                         template="green",
                         link_url=pr_link,
                         link_label="查看 PR",
                     )
                 return build_proactive_card(
                     title=f"🎉 PR Merged · {pr_ref}",
-                    markdown=f"**{pr_ref}** passed the merge gate and has been merged.",
+                    markdown=f"{pr_md} passed the merge gate and has been merged.",
                     template="green",
                     link_url=pr_link,
                     link_label="Open PR",
@@ -573,25 +596,26 @@ class FeishuProactiveNotify(Playbook):
             else (rec.action.repo or "service")
         )
         link = (
-            f"{base_url}/prs/{rec.action.repo}/{rec.action.number}"
+            feishu_pr_url(base_url, rec.action.repo, rec.action.number)
             if (base_url and rec.action.repo and rec.action.number is not None)
             else f"{base_url}/inbox"
             if base_url
             else ""
         )
+        ref_md = f"[{ref}]({link})" if (link and ref) else f"**{ref}**"
 
         def _build_fail(_lg: str, zh: bool) -> dict[str, Any]:
             if zh:
                 return build_proactive_card(
                     title=f"⚠️ 操作执行失败 · {ref}",
-                    markdown=f"**动作：** `{rec.action.kind}`\n**原因：** {err[:400]}",
+                    markdown=f"**对象：** {ref_md}\n**动作：** `{rec.action.kind}`\n**原因：** {err[:400]}",
                     template="red",
                     link_url=link,
                     link_label="查看详情",
                 )
             return build_proactive_card(
                 title=f"⚠️ Action Failed · {ref}",
-                markdown=f"**Action:** `{rec.action.kind}`\n**Error:** {err[:400]}",
+                markdown=f"**Target:** {ref_md}\n**Action:** `{rec.action.kind}`\n**Error:** {err[:400]}",
                 template="red",
                 link_url=link,
                 link_label="View details",
@@ -619,27 +643,37 @@ class FeishuProactiveNotify(Playbook):
             if owner:
                 recipients = [owner]
         q_link = f"{base_url}/questions" if base_url else ""
+        pr_link = (
+            feishu_pr_url(base_url, event.repo, event.number)
+            if (base_url and event.repo and event.number is not None)
+            else ""
+        )
         ref = (
             f"{event.repo}#{event.number}"
             if event.repo and event.number is not None
             else (event.repo or "service")
         )
+        ref_md = f"[{ref}]({pr_link})" if pr_link else f"**{ref}**"
 
         def _build_q(_lg: str, zh: bool) -> dict[str, Any]:
             if zh:
                 return build_proactive_card(
                     title=f"❓ 智能体等待你的回复 · {ref}",
-                    markdown=f"**问题：** {title or '智能体正在等待你的确认'}\n\n请前往「智能体提问」回复，回复后任务将继续执行。",
+                    markdown=f"**对象：** {ref_md}\n**问题：** {title or '智能体正在等待你的确认'}\n\n请前往「智能体提问」回复，回复后任务将继续执行。",
                     template="orange",
                     link_url=q_link,
                     link_label="前往回复问题",
+                    secondary_url=pr_link,
+                    secondary_label="查看 PR" if pr_link else "",
                 )
             return build_proactive_card(
                 title=f"❓ Agent Question Waiting · {ref}",
-                markdown=f"**Question:** {title or 'An agent is waiting for your answer.'}\n\nAnswer on the Questions page so the job can continue.",
+                markdown=f"**Target:** {ref_md}\n**Question:** {title or 'An agent is waiting for your answer.'}\n\nAnswer on the Questions page so the job can continue.",
                 template="orange",
                 link_url=q_link,
                 link_label="Answer Question",
+                secondary_url=pr_link,
+                secondary_label="Open PR" if pr_link else "",
             )
 
         sent = await _send_to_users(

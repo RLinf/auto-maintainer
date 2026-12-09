@@ -25,6 +25,8 @@ Pure domain module (zero I/O):
 
 from __future__ import annotations
 
+import re
+from collections.abc import Collection, Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -34,6 +36,268 @@ FEISHU_USER_PREFS_PREFIX = "feishu_user_prefs:"
 
 def feishu_user_prefs_key(login: str) -> str:
     return f"{FEISHU_USER_PREFS_PREFIX}{login.strip().lower()}"
+
+
+def feishu_pr_url(base_url: str, repo: str, number: int) -> str:
+    """Canonical Auto-Maintainer dashboard URL for a pull request (``/pr/...``)."""
+    b = (base_url or "").rstrip("/")
+    return f"{b}/pr/{repo}/{number}" if (b and repo) else ""
+
+
+def feishu_issue_url(base_url: str, repo: str, number: int) -> str:
+    """Canonical Auto-Maintainer dashboard URL for an issue (``/issues/...``)."""
+    b = (base_url or "").rstrip("/")
+    return f"{b}/issues/{repo}/{number}" if (b and repo) else ""
+
+
+def feishu_chat_url(base_url: str, thread_id: str) -> str:
+    """Canonical Auto-Maintainer dashboard URL for a chat thread."""
+    b = (base_url or "").rstrip("/")
+    return f"{b}/chat/{thread_id}" if (b and thread_id) else ""
+
+
+def feishu_mention(open_id: str, fallback: str = "") -> str:
+    """Render a native Feishu card markdown ``@`` mention (``<at id=ou_...></at>``)."""
+    oid = (open_id or "").strip()
+    if oid.lower().startswith("ou_"):
+        return f"<at id={oid}></at>"
+    return fallback
+
+
+_PROTECTED_TOKEN_RE = re.compile(
+    r"(```[\s\S]*?```|`[^`\n]+`|<at\b[^>]*>.*?</at>|\[[^\]]+\]\([^)\s]+\))",
+    re.IGNORECASE,
+)
+_QUOTED_AT_RE = re.compile(r'<at\s+id="(ou_[A-Za-z0-9_-]+)"\s*></at>')
+_GH_ITEM_URL_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(pull|issues)/(\d+)(?:/)?(?![/\w#?-])",
+    re.IGNORECASE,
+)
+_WRONG_PRS_PATH_RE = re.compile(
+    r"/prs/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(\d+)(?=[)\s.,;!?]|$)"
+)
+_REPO_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b"
+)
+_KIND_NUM_RE = re.compile(r"\b(PR|pr|Issue|issue)\s*#(\d+)\b")
+_BARE_NUM_RE = re.compile(r"(?<![A-Za-z0-9_./&#])#(\d+)\b")
+_AT_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])(?:\*\*@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})|[\u4e00-\u9fff]{2,6})\*\*|@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})|[\u4e00-\u9fff]{2,6}))(?![A-Za-z0-9_.-])"
+)
+_BARE_URL_RE = re.compile(r"https?://[^\s<>)\]]+")
+
+
+def extract_feishu_item_refs(
+    text: str,
+    *,
+    default_repo: str = "",
+    managed_repos: Collection[str] = (),
+) -> set[tuple[str, int]]:
+    """Extract ``(canonical_repo, number)`` references mentioned in ``text``."""
+    repo_by_low = {r.lower(): r for r in managed_repos if r}
+    if default_repo:
+        repo_by_low.setdefault(default_repo.lower(), default_repo)
+    found: set[tuple[str, int]] = set()
+    for m in _REPO_NUM_RE.finditer(text or ""):
+        canon = repo_by_low.get(m.group(1).lower())
+        if canon:
+            found.add((canon, int(m.group(2))))
+    if default_repo:
+        for m in _BARE_NUM_RE.finditer(text or ""):
+            num = int(m.group(1))
+            if num > 0:
+                found.add((default_repo, num))
+    return found
+
+
+def enrich_feishu_markdown(
+    text: str,
+    *,
+    base_url: str = "",
+    default_repo: str = "",
+    managed_repos: Collection[str] = (),
+    issue_numbers: Collection[tuple[str, int]] = (),
+    mention_map: Mapping[str, str] | None = None,
+) -> str:
+    """Enrich Feishu card markdown with Auto-Maintainer links and native ``@`` mentions.
+
+    - Rewrites managed-repo GitHub PR/Issue URLs (unless explicitly labeled GitHub)
+      and bare ``owner/repo#N`` / ``PR #N`` / ``Issue #N`` / ``#N`` into clickable
+      Auto-Maintainer URLs (``/pr/...`` or ``/issues/...``).
+    - Fixes accidental ``/prs/{owner}/{repo}/{num}`` links to ``/pr/...``.
+    - Converts ``@login`` / ``@中文名`` (and ``**@login**``) into native Feishu
+      ``<at id=ou_...></at>`` mentions when present in ``mention_map``.
+    - Preserves code fences, inline code spans, existing ``<at>`` tags, and email addresses.
+    """
+    if not text:
+        return text
+
+    b = (base_url or "").rstrip("/")
+    repo_by_low = {r.lower(): r for r in managed_repos if r}
+    if default_repo:
+        repo_by_low.setdefault(default_repo.lower(), default_repo)
+    issue_set = {(r.lower(), int(n)) for r, n in issue_numbers}
+    mentions_low = {
+        k.strip().lower(): v.strip()
+        for k, v in (mention_map or {}).items()
+        if k and v and v.strip().lower().startswith("ou_")
+    }
+
+    def _item_url(repo: str, num: int, *, force_kind: str | None = None) -> str:
+        if not b or not repo:
+            return ""
+        is_issue = (
+            force_kind == "issue"
+            if force_kind in ("pr", "issue")
+            else (repo.lower(), num) in issue_set
+        )
+        return (
+            feishu_issue_url(b, repo, num) if is_issue else feishu_pr_url(b, repo, num)
+        )
+
+    def _rewrite_md_link(token: str) -> str:
+        if not b:
+            return token
+        sep = token.rfind("](")
+        if sep <= 0 or not token.endswith(")"):
+            return token
+        label = token[1:sep]
+        url = token[sep + 2 : -1]
+        # Fix accidental /prs/{owner}/{repo}/{num} -> /pr/{owner}/{repo}/{num}
+        if url.startswith(b + "/prs/"):
+            fixed = _WRONG_PRS_PATH_RE.sub(r"/pr/\1/\2", url)
+            return f"[{label}]({fixed})"
+        # Rewrite managed-repo GitHub PR/Issue URLs unless label explicitly says GitHub
+        if "github" not in label.lower():
+            m = _GH_ITEM_URL_RE.fullmatch(url)
+            if m:
+                canon = repo_by_low.get(m.group(1).lower())
+                if canon:
+                    kind = "issue" if m.group(2).lower() == "issues" else "pr"
+                    new_url = _item_url(canon, int(m.group(3)), force_kind=kind)
+                    if new_url:
+                        return f"[{label}]({new_url})"
+        return token
+
+    def _enrich_plain_no_urls(seg: str) -> str:
+        out = seg
+        if b:
+            # 1. Explicit owner/repo#N
+            def _sub_repo_num(m: re.Match[str]) -> str:
+                canon = repo_by_low.get(m.group(1).lower())
+                if not canon:
+                    return m.group(0)
+                num = int(m.group(2))
+                url = _item_url(canon, num)
+                return f"[{canon}#{num}]({url})" if url else m.group(0)
+
+            out = _REPO_NUM_RE.sub(_sub_repo_num, out)
+
+            # 2. Explicit PR #N / Issue #N (skip ones already converted inside [...](...))
+            if default_repo:
+                parts_inner = _PROTECTED_TOKEN_RE.split(out)
+                rebuilt: list[str] = []
+                for idx, piece in enumerate(parts_inner):
+                    if idx % 2 == 1:
+                        rebuilt.append(piece)
+                        continue
+
+                    def _sub_kind_num(m: re.Match[str]) -> str:
+                        word = m.group(1)
+                        num = int(m.group(2))
+                        kind = "issue" if word.lower() == "issue" else "pr"
+                        url = _item_url(default_repo, num, force_kind=kind)
+                        return f"[{word} #{num}]({url})" if url else m.group(0)
+
+                    piece = _KIND_NUM_RE.sub(_sub_kind_num, piece)
+
+                    # 3. Bare #N (only outside links created in step 2)
+                    sub_parts = _PROTECTED_TOKEN_RE.split(piece)
+                    sub_rebuilt: list[str] = []
+                    for j, sp in enumerate(sub_parts):
+                        if j % 2 == 1:
+                            sub_rebuilt.append(sp)
+                            continue
+
+                        def _sub_bare_num(m: re.Match[str]) -> str:
+                            num = int(m.group(1))
+                            if num <= 0:
+                                return m.group(0)
+                            url = _item_url(default_repo, num)
+                            return f"[#{num}]({url})" if url else m.group(0)
+
+                        sub_rebuilt.append(_BARE_NUM_RE.sub(_sub_bare_num, sp))
+                    rebuilt.append("".join(sub_rebuilt))
+                out = "".join(rebuilt)
+
+        # 4. @login / @中文名 -> native Feishu <at id=ou_...></at>
+        if mentions_low:
+            parts_m = _PROTECTED_TOKEN_RE.split(out)
+            out_m: list[str] = []
+            for idx, piece in enumerate(parts_m):
+                if idx % 2 == 1:
+                    out_m.append(piece)
+                    continue
+
+                def _sub_mention(m: re.Match[str]) -> str:
+                    name = m.group(1) or m.group(2)
+                    oid = mentions_low.get(name.lower())
+                    if oid:
+                        return f"<at id={oid}></at>"
+                    return m.group(0)
+
+                out_m.append(_AT_MENTION_RE.sub(_sub_mention, piece))
+            out = "".join(out_m)
+
+        return out
+
+    def _enrich_plain(seg: str) -> str:
+        # Handle bare URLs separately so we don't mangle URL fragments or query params
+        out_chunks: list[str] = []
+        last = 0
+        for m in _BARE_URL_RE.finditer(seg):
+            if m.start() > last:
+                out_chunks.append(_enrich_plain_no_urls(seg[last : m.start()]))
+            raw_url = m.group(0)
+            trailing = ""
+            while raw_url and raw_url[-1] in ".,;:!?)。，；！？":
+                trailing = raw_url[-1] + trailing
+                raw_url = raw_url[:-1]
+            replaced = raw_url
+            if b:
+                if raw_url.startswith(b + "/prs/"):
+                    replaced = _WRONG_PRS_PATH_RE.sub(r"/pr/\1/\2", raw_url)
+                else:
+                    gm = _GH_ITEM_URL_RE.fullmatch(raw_url)
+                    if gm:
+                        canon = repo_by_low.get(gm.group(1).lower())
+                        if canon:
+                            kind = "issue" if gm.group(2).lower() == "issues" else "pr"
+                            num = int(gm.group(3))
+                            url = _item_url(canon, num, force_kind=kind)
+                            label = f"Issue #{num}" if kind == "issue" else f"PR #{num}"
+                            if url:
+                                replaced = f"[{label}]({url})"
+            out_chunks.append(replaced + trailing)
+            last = m.end()
+        if last < len(seg):
+            out_chunks.append(_enrich_plain_no_urls(seg[last:]))
+        return "".join(out_chunks)
+
+    tokens = _PROTECTED_TOKEN_RE.split(text)
+    result: list[str] = []
+    for idx, tok in enumerate(tokens):
+        if idx % 2 == 0:
+            result.append(_enrich_plain(tok))
+        elif tok.startswith("`"):
+            result.append(tok)
+        elif tok.lower().startswith("<at"):
+            result.append(_QUOTED_AT_RE.sub(r"<at id=\1></at>", tok))
+        elif tok.startswith("["):
+            result.append(_rewrite_md_link(tok))
+        else:
+            result.append(tok)
+    return "".join(result)
 
 
 class FeishuUserPrefs(BaseModel):
