@@ -1099,7 +1099,7 @@ Until the MCP server exists, the chat agent returns its proposals as structured 
 
 ### 5.14 Notifications
 
-Adapters for Feishu/Lark bots, Slack webhooks, and email. Routes are configured per event type (a top-tier PR arrived, a proposal waiting more than N hours, a runner offline, a scope paused, a deploy failed, a digest) and per repository, so each repository's maintainers get their own channel. Quiet hours hold non-urgent messages.
+Adapters for Feishu/Lark bots, Slack webhooks, and email. Routes are configured per event type (a top-tier PR arrived, a proposal waiting more than N hours, a runner offline, a scope paused, a deploy failed, a digest) and per repository, so each repository's maintainers get their own channel. Quiet hours hold non-urgent messages. Inbound Feishu bot messages (`web/feishu_bot.py`), including `merge_forward` bundles, expand child messages and download referenced images and files into the thread's read-only attachment folder (`FeishuClient.download_message_resource` across enclosing container and child message IDs, falling back to `FeishuClient.download_image` for images) so the chat agent can inspect them in context alongside each message.
 
 ### 5.15 Observability and audit
 

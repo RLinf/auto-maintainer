@@ -1671,3 +1671,233 @@ async def test_feishu_bot_all_message_types_forward_post_card_quote_and_attachme
             assert wh.json()["accepted"] is True
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_feishu_bot_merge_forward_images_container_nested_fallback_and_failure(
+    tmp_path: Path,
+) -> None:
+    """Images inside merge_forward (post, image, interactive card, nested forwards)
+    try container, upper, and child message IDs plus download_image fallback, map
+    each saved filename inline in context, and note undownloadable media cleanly."""
+    import json
+
+    from auto_maintainer.web.feishu_bot import extract_feishu_message_content
+
+    # Extraction handles double-wrapped {"post": {"zh_cn": ...}}, img_key alias, and card img
+    wrapped_post_txt, wrapped_post_res = extract_feishu_message_content(
+        "post",
+        json.dumps(
+            {
+                "post": {
+                    "zh_cn": {
+                        "title": "",
+                        "content": [
+                            [{"tag": "text", "text": "看下这个报错"}],
+                            [{"tag": "img", "img_key": "img_wrapped_1"}],
+                        ],
+                    }
+                }
+            }
+        ),
+        message_id="om_wrap",
+    )
+    assert "看下这个报错" in wrapped_post_txt and "[图片]" in wrapped_post_txt
+    assert [r["file_key"] for r in wrapped_post_res] == ["img_wrapped_1"]
+
+    card_img_txt, card_img_res = extract_feishu_message_content(
+        "interactive",
+        json.dumps(
+            {
+                "title": "告警卡片",
+                "elements": [
+                    [{"tag": "img", "img_key": "img_card_1"}],
+                ],
+            }
+        ),
+        message_id="om_card",
+    )
+    assert "告警卡片" in card_img_txt and "[图片]" in card_img_txt
+    assert [r["file_key"] for r in card_img_res] == ["img_card_1"]
+
+    h = await Harness.create(tmp_path)
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+        h.feishu.webhook_configured = True
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+        h.feishu.user_info["ou_alice"] = {
+            "open_id": "ou_alice",
+            "name": "Alice",
+            "email": "alice@company.com",
+        }
+
+        jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIFfake_jpeg"
+        png_bytes = b"\x89PNG\r\n\x1a\nfake_png"
+
+        # 1. merge_forward with a post child (text + inline img) downloadable ONLY via outer container ID,
+        #    plus an inline nested merge_forward child downloadable via root container ID,
+        #    plus an image child downloadable only via /im/v1/images/{key} fallback.
+        h.feishu.messages["om_fwd_root"] = [
+            {
+                "message_id": "om_fwd_root",
+                "msg_type": "merge_forward",
+                "body": {"content": '{"text":"Merged and Forwarded Message"}'},
+            },
+            {
+                "message_id": "om_post_child",
+                "upper_message_id": "om_fwd_root",
+                "msg_type": "post",
+                "create_time": "1796809380000",
+                "sender": {"id": "ou_alice", "sender_type": "user"},
+                "body": {
+                    "content": json.dumps(
+                        {
+                            "title": "",
+                            "content": [
+                                [{"tag": "text", "text": "我感觉 am 这有些在胡说啊"}],
+                                [
+                                    {
+                                        "tag": "img",
+                                        "image_key": "img_v3_post_shot",
+                                    }
+                                ],
+                            ],
+                        }
+                    )
+                },
+            },
+            {
+                "message_id": "om_nested_fwd",
+                "upper_message_id": "om_fwd_root",
+                "msg_type": "merge_forward",
+                "create_time": "1796809440000",
+                "sender": {"id": "ou_alice", "sender_type": "user"},
+                "body": {"content": '{"text":"Merged and Forwarded Message"}'},
+            },
+            {
+                "message_id": "om_nested_leaf",
+                "upper_message_id": "om_nested_fwd",
+                "msg_type": "image",
+                "create_time": "1796809450000",
+                "sender": {"id": "ou_alice", "sender_type": "user"},
+                "body": {"content": json.dumps({"image_key": "img_v3_nested"})},
+            },
+            {
+                "message_id": "om_app_img_child",
+                "upper_message_id": "om_fwd_root",
+                "msg_type": "image",
+                "create_time": "1796809500000",
+                "sender": {"id": "ou_alice", "sender_type": "user"},
+                "body": {"content": json.dumps({"image_key": "img_v3_app_fallback"})},
+            },
+        ]
+        # Only outer container ID works for both post child and nested leaf (simulating 234003 on child ID)
+        h.feishu.resources[("om_fwd_root", "img_v3_post_shot")] = (
+            jpeg_bytes,
+            "image/jpeg",
+        )
+        h.feishu.resources[("om_fwd_root", "img_v3_nested")] = (
+            png_bytes,
+            "image/png",
+        )
+        # Only /im/v1/images/{key} fallback works for img_v3_app_fallback
+        h.feishu.images["img_v3_app_fallback"] = (png_bytes, "image/png")
+
+        # 2. merge_forward whose image cannot be downloaded from any endpoint (e.g. Feishu 234043)
+        h.feishu.messages["om_fwd_blocked"] = [
+            {
+                "message_id": "om_fwd_blocked",
+                "msg_type": "merge_forward",
+                "body": {"content": '{"text":"Merged and Forwarded Message"}'},
+            },
+            {
+                "message_id": "om_blocked_child",
+                "upper_message_id": "om_fwd_blocked",
+                "msg_type": "post",
+                "create_time": "1796809600000",
+                "sender": {"id": "ou_alice", "sender_type": "user"},
+                "body": {
+                    "content": json.dumps(
+                        {
+                            "title": "",
+                            "content": [
+                                [{"tag": "text", "text": "见截图"}],
+                                [{"tag": "img", "image_key": "img_v3_denied"}],
+                            ],
+                        }
+                    )
+                },
+            },
+        ]
+
+        seen_prompts: list[str] = []
+        seen_ref_dirs: list[list[Any]] = []
+
+        def _capture(task: Any) -> AgentResult:
+            seen_prompts.append(task.prompt)
+            seen_ref_dirs.append(list(task.reference_dirs))
+            return AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={"reply": "已查看截图。", "proposals": []},
+            )
+
+        h.runner.on(TaskKind.CHAT, _capture)
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+
+        res_ok = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_fwd_root",
+            chat_id="oc_dm_maria_img",
+            sender_open_id="ou_maria",
+            chat_type="p2p",
+            message_type="merge_forward",
+            raw_content='{"text":"Merged and Forwarded Message"}',
+        )
+        assert res_ok["ok"] is True
+        prompt_ok = seen_prompts[-1]
+        assert len(seen_ref_dirs[-1]) == 1
+        # Inline placeholders map directly to each saved filename (with true .jpg/.png extension)
+        assert "[图片: img_v3_post_shot.jpg]" in prompt_ok
+        assert "[图片: img_v3_nested.png]" in prompt_ok
+        assert "[图片: img_v3_app_fallback.png]" in prompt_ok
+        # Nested leaf was expanded once (not duplicated at outer level)
+        assert prompt_ok.count("[图片: img_v3_nested.png]") == 1
+        assert "attached file: img_v3_post_shot.jpg (image/jpeg" in prompt_ok
+        assert "attached file: img_v3_nested.png (image/png" in prompt_ok
+        assert "attached file: img_v3_app_fallback.png (image/png" in prompt_ok
+        # No internal marker leaked
+        assert "\x00" not in prompt_ok
+
+        # Saved files on disk hold the real image bytes
+        msgs = await h.store.list_messages(res_ok["thread_id"])
+        user_msg = next(m for m in msgs if m.role == "user")
+        assert len(user_msg.attachments) == 3
+        att_dir = seen_ref_dirs[-1][0]
+        jpg_att = next(
+            a for a in user_msg.attachments if a.name == "img_v3_post_shot.jpg"
+        )
+        assert (att_dir / jpg_att.id / jpg_att.name).read_bytes() == jpeg_bytes
+
+        # Blocked merge_forward image degrades cleanly with inline + prompt guidance
+        res_blocked = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_fwd_blocked",
+            chat_id="oc_dm_maria_blocked",
+            sender_open_id="ou_maria",
+            chat_type="p2p",
+            message_type="merge_forward",
+            raw_content='{"text":"Merged and Forwarded Message"}',
+        )
+        assert res_blocked["ok"] is True
+        prompt_blocked = seen_prompts[-1]
+        assert "[图片（未能从飞书下载）]" in prompt_blocked
+        assert "234043" in prompt_blocked
+        assert "\x00" not in prompt_blocked
+    finally:
+        await h.close()

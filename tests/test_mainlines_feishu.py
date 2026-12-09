@@ -1159,3 +1159,84 @@ async def test_set_multiple_secrets_and_feishu_settings_filter(tmp_path: Path) -
             assert all(s["configured"] is True for s in fs.json()["secrets"])
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_feishu_client_download_message_resource_and_image_fallback() -> None:
+    secrets = FakeSecrets()
+    await secrets.set(FEISHU_APP_ID, "cli_test_app", "maria")
+    await secrets.set(FEISHU_APP_SECRET, "sec_test_secret", "maria")
+
+    jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIFfake_jpeg"
+    webp_bytes = b"RIFF\x10\x00\x00\x00WEBPfake_webp"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/auth/v3/tenant_access_token/internal"):
+            return httpx.Response(
+                200,
+                json={"code": 0, "tenant_access_token": "t-media-tok", "expire": 7200},
+            )
+        if path.endswith("/im/v1/messages/om_fwd/resources/img_jpeg"):
+            return httpx.Response(
+                200,
+                content=jpeg_bytes,
+                headers={"content-type": "application/octet-stream"},
+            )
+        if path.endswith("/im/v1/messages/om_child/resources/img_json_200"):
+            return httpx.Response(
+                200,
+                json={"code": 234003, "msg": "File not in msg"},
+            )
+        if path.endswith("/im/v1/messages/om_child/resources/img_blocked"):
+            return httpx.Response(
+                400,
+                json={"code": 234043, "msg": "sub-message resource unsupported"},
+            )
+        if path.endswith("/im/v1/images/img_app_webp"):
+            return httpx.Response(
+                200,
+                content=webp_bytes,
+                headers={"content-type": "application/octet-stream"},
+            )
+        return httpx.Response(404, json={"code": 404, "msg": "not found"})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = FeishuClient(secrets, client=http)
+    try:
+        # Sniffs JPEG MIME even when Feishu serves application/octet-stream
+        got = await client.download_message_resource(
+            "om_fwd", "img_jpeg", resource_type="image"
+        )
+        assert got == (jpeg_bytes, "image/jpeg")
+
+        # Enforces max_bytes cap
+        assert (
+            await client.download_message_resource(
+                "om_fwd", "img_jpeg", resource_type="image", max_bytes=4
+            )
+            is None
+        )
+
+        # Rejects HTTP 200 JSON error body instead of saving it as an image
+        assert (
+            await client.download_message_resource(
+                "om_child", "img_json_200", resource_type="image"
+            )
+            is None
+        )
+
+        # Rejects HTTP 400 error body cleanly
+        assert (
+            await client.download_message_resource(
+                "om_child", "img_blocked", resource_type="image"
+            )
+            is None
+        )
+
+        # App image endpoint fallback downloads and sniffs WebP
+        got_img = await client.download_image("img_app_webp")
+        assert got_img == (webp_bytes, "image/webp")
+        assert await client.download_image("img_missing") is None
+    finally:
+        await http.aclose()
