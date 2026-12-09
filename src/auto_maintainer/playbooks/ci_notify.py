@@ -261,6 +261,7 @@ class CiNotify(Playbook):
         async with self._lock(pr.repo, pr.number):
             state = await load_ci_notify_state(ctx.store, pr.repo, pr.number)
             before = state.model_copy(deep=True)
+            arm = await ctx.store.get_arm(pr.repo, pr.number)
             gate_label = profile.label_for("ci_gate")
             view = ci_view(pr, gate_label, profile.ci.start)
 
@@ -268,14 +269,16 @@ class CiNotify(Playbook):
                 state.gated_notified = False
             if view.state != "approval":
                 state.approval_key = ""
-            if view.state == "passed":
+            if view.state == "passed" or arm is None:
                 state.failure_key = ""
 
             sent_kinds: list[str] = []
             dms_sent = 0
 
-            # 1. CI failure alert
-            failed = failing_checks_for_alert(pr, profile, view)
+            # 1. CI failure alert (only for scheduled PRs in the Merge Schedule)
+            failed = (
+                failing_checks_for_alert(pr, profile, view) if arm is not None else []
+            )
             if failed:
                 fkey = failure_dedupe_key(pr.head_sha, failed)
                 if fkey and fkey != state.failure_key:
@@ -311,7 +314,6 @@ class CiNotify(Playbook):
 
             # 2a. Held fork workflow approval alert
             if view.state == "approval" and view.held:
-                arm = await ctx.store.get_arm(pr.repo, pr.number)
                 if arm is None or arm.auto:
                     approved = await _approved_runs_at_head(ctx.store, pr)
                     held = [
@@ -379,7 +381,6 @@ class CiNotify(Playbook):
             # 2b. Ready for ci_gate label alert — strictly aligned with the
             # Merge Schedule's "Ready to schedule" queue (holding_back == []).
             elif is_ready_for_ci_gate(pr, profile, view):
-                arm = await ctx.store.get_arm(pr.repo, pr.number)
                 if arm is None:
                     info = await ctx.forge.get_repo(pr.repo)
                     gate = await gate_for(ctx, profile, info, pr, None)

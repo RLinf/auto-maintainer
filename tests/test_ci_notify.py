@@ -789,7 +789,7 @@ async def test_proactive_dm_for_ci_failure_with_summary_dedupe_and_rerun(
             "2026-06-10T09:00:02Z FAILED tests/test_env.py::test_step - RuntimeError: shape mismatch\n"
         )
 
-        # Pre-gate lint failure sends failure DM (not gated DM).
+        # Unscheduled PR with failing CI must NOT trigger a CI failure DM.
         pr = make_pr(
             number=301,
             title="Refactor env step",
@@ -816,6 +816,28 @@ async def test_proactive_dm_for_ci_failure_with_summary_dedupe_and_rerun(
             ],
         )
         h.forge.put_pr(pr)
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.CHECKS_COMPLETED,
+                repo=REPO,
+                number=301,
+                sha=pr.head_sha,
+            )
+        )
+        await h.settle()
+        assert h.feishu.sent_user_cards == []
+
+        # Once scheduled (armed), failing CI sends the failure DM (not gated DM).
+        await h.service.store.save_arm(
+            MergeArm(
+                repo=REPO,
+                number=301,
+                sha=pr.head_sha,
+                armed_by="maria",
+                armed_at=T0,
+                armer_permission=Permission.ADMIN,
+            )
+        )
         await h.service.bus.publish(
             Event(
                 kind=EventKind.CHECKS_COMPLETED,
@@ -916,8 +938,9 @@ async def test_proactive_dm_for_ci_failure_with_summary_dedupe_and_rerun(
             h.feishu.sent_user_cards[1][1]
         )
 
-        # Once lint passes while run-ci is still absent (and PR is approved/schedulable),
-        # NOW it sends the gated DM!
+        # Once unscheduled and lint passes while run-ci is still absent (and PR is
+        # approved/schedulable), NOW it sends the gated DM!
+        await h.service.store.delete_arm(REPO, 301)
         pr_fixed = pr.model_copy(
             update={
                 "head_sha": "c" * 40,
@@ -996,6 +1019,16 @@ async def test_ci_dm_alerts_toggle_standby_and_playbook_disable(tmp_path: Path) 
             ],
         )
         h.forge.put_pr(pr)
+        await h.service.store.save_arm(
+            MergeArm(
+                repo=REPO,
+                number=401,
+                sha=pr.head_sha,
+                armed_by="maria",
+                armed_at=T0,
+                armer_permission=Permission.ADMIN,
+            )
+        )
         await h.service.bus.publish(
             Event(
                 kind=EventKind.CHECKS_COMPLETED,
