@@ -18,7 +18,7 @@ import { ProposalCard, ServiceFixCiButton, ServiceMergeBaseButton } from "../pro
 import { Skeleton, useRememberedView, useTab } from "../ui";
 import { ACTIVE, useWork } from "../jobs";
 import { AgentWork, GettingStarted, ReviewCard } from "./homeParts";
-import { HomeCategoriesCard } from "../taxonomy";
+import { HomeCategoriesCard, TaskTopicsQueue } from "../taxonomy";
 import { HomeMainlinesBar } from "../mainlines";
 import { HomeMyDeskCard } from "../dispatch";
 import { ToursCard } from "../tour";
@@ -221,9 +221,15 @@ export default function HomePage({ me }: { me: Me }) {
         <HomeCategoriesCard
           repo={scope}
           activeCategory={activeCategory}
-          activeTopic={activeTopic}
           onPickCategory={(id) => setHomeFilter({ rcat: id, rtopic: null, rmain: null })}
-          onPickTopic={(id) => setHomeFilter({ rtopic: id, rcat: null, rmain: null })}
+        />
+      )}
+      {scope && (
+        <TaskTopicsQueue
+          repo={scope}
+          prs={rows}
+          activeTopicId={activeTopic}
+          onPickTopicId={(id) => setHomeFilter({ rtopic: id, rcat: null, rmain: null })}
         />
       )}
       <ReviewCard

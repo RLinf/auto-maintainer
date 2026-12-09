@@ -3636,6 +3636,17 @@ const zh: Record<string, string> = {
   "Weekly review cap": "每周审阅 PR 上限",
   "assigned": "已指派",
   "dispatch assignments": "项任务派单",
+  // Prominent task topic queues
+  "Focus queue": "聚焦此专题",
+  "Focused": "已聚焦",
+  "Related PRs grouped by concrete feature or fix track": "按具体特性或修复主线归组的关联 PR 队列",
+  "Show all topics": "展开全部专题",
+  "Show top 6": "收起至前 6 个",
+  "Task topic queues": "任务专题队列",
+  "Task topics": "任务专题",
+  "more PRs": "个更多 PR",
+  "new": "个新增",
+  "overlap alerts": "处潜在重叠",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

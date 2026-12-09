@@ -97,7 +97,7 @@ export function MainlineBadge({
   const inner = (
     <>
       <Icon name="compass" size={compact ? 10 : 11} />
-      <span className="truncate ml-badge-label">{m.mainline_title}</span>
+      <span className="ml-badge-label">{m.mainline_title}</span>
       {isCritical && <span className="ml-badge-prio">{m.mainline_priority}</span>}
     </>
   );

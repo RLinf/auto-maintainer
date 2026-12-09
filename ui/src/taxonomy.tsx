@@ -10,13 +10,16 @@ import {
   type CategoryStat,
   type PrCategoryDef,
   type PrClassification,
+  type PrRow,
   type PrTopicSummary,
   type RelatedPr,
   type RepoTaxonomyView,
   type TaxonomySuggestion,
 } from "./api";
 import { useAgent } from "./agent";
+import { Person } from "./avatar";
 import { Empty, ErrorBox, issuePath, prPath, ReviewState, Section, Tier, useAct } from "./components";
+import { priorityRank } from "./data";
 import { useT } from "./i18n";
 import { Icon } from "./icons";
 import { ACTIVE, currentBatch, useRepoWork } from "./jobs";
@@ -128,9 +131,7 @@ export function TopicPill({
   const content = (
     <>
       <Icon name={overlap ? "alert" : "tag"} size={11} />
-      <span className="truncate" style={{ maxWidth: 180 }}>
-        {title}
-      </span>
+      <span>{title}</span>
       {count != null && count > 1 && <span className="n">{count}</span>}
     </>
   );
@@ -197,15 +198,11 @@ export function ClassifyProgress({ repo }: { repo: string }) {
 export function HomeCategoriesCard({
   repo,
   activeCategory,
-  activeTopic,
   onPickCategory,
-  onPickTopic,
 }: {
   repo: string;
   activeCategory: string | null;
-  activeTopic: string | null;
   onPickCategory: (id: string | null) => void;
-  onPickTopic: (id: string | null) => void;
 }) {
   const t = useT();
   const toast = useToast();
@@ -241,7 +238,6 @@ export function HomeCategoriesCard({
 
   const nonEmpty = data.stats.filter((s) => s.total > 0);
   const totalClassified = nonEmpty.reduce((acc, s) => acc + s.total, 0);
-  const multiTopics = data.topics.filter((tp) => tp.pr_count >= 2 || !!tp.overlap_warning).slice(0, 8);
   const busy = !!data.active_job || run.isPending;
 
   // Zero-state before taxonomy/classification exists
@@ -380,15 +376,11 @@ export function HomeCategoriesCard({
                 }
               }}
             >
-              <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
-                <span className={`cat-dot cat-dot-${s.color}`} aria-hidden="true" />
-                <strong className="truncate" style={{ fontSize: 13 }}>
-                  {s.label}
-                </strong>
+              <div className="row home-cat-tile-top">
+                <span className={`cat-dot cat-dot-${s.color} home-cat-dot`} aria-hidden="true" />
+                <strong className="home-cat-title">{s.label}</strong>
                 <span className="spacer" />
-                <span className="num" style={{ fontWeight: 650, fontSize: 13 }}>
-                  {s.total}
-                </span>
+                <span className="num home-cat-total">{s.total}</span>
                 <Link
                   to={`/prs?repo=${encodeURIComponent(repo)}&f.category=${encodeURIComponent(s.label)}`}
                   className="cat-tile-jump"
@@ -398,7 +390,7 @@ export function HomeCategoriesCard({
                   →
                 </Link>
               </div>
-              <div className="row small muted" style={{ gap: 6, marginTop: 4 }}>
+              <div className="row small muted" style={{ gap: 6, marginTop: 6 }}>
                 {s.needs_review > 0 ? (
                   <span className="cat-review-count">
                     {s.needs_review} {t("needs review")}
@@ -408,46 +400,227 @@ export function HomeCategoriesCard({
                 )}
                 {s.p0_p1 > 0 && <span className="cat-prio-count">P0/P1: {s.p0_p1}</span>}
               </div>
-              {s.top_topics.length > 0 && (
-                <div className="small muted truncate" style={{ marginTop: 4, fontSize: 11 }}>
-                  {s.top_topics[0].overlap ? "⚠ " : ""}
-                  {s.top_topics[0].title} ({s.top_topics[0].count})
-                </div>
-              )}
             </div>
           );
         })}
       </div>
 
-      {/* Active multi-PR task tracks & overlap warnings */}
-      {multiTopics.length > 0 && (
-        <div className="home-topics-row">
-          <span className="small muted" style={{ whiteSpace: "nowrap" }}>
-            {t("Active tasks")}:
-          </span>
-          <div className="row" style={{ gap: 6, flexWrap: "wrap", flex: 1 }}>
-            {multiTopics.map((tp) => {
-              const on = activeTopic === tp.id;
-              return (
-                <button
-                  key={tp.id}
-                  type="button"
-                  aria-pressed={on}
-                  className={`topic-pill clickable${tp.overlap_warning ? " warn" : ""}${on ? " on" : ""}`}
-                  title={tp.overlap_warning ? `${t("Possible overlap")}: ${tp.overlap_warning}` : tp.summary || tp.title}
-                  onClick={() => onPickTopic(on ? null : tp.id)}
-                >
-                  <Icon name={tp.overlap_warning ? "alert" : "tag"} size={11} />
-                  <span>{tp.title}</span>
-                  <span className="n">{tp.pr_count}</span>
-                  {tp.overlap_warning && <span className="topic-warn-tag">{t("Overlap")}</span>}
-                </button>
-              );
-            })}
-          </div>
+      <ErrorBox error={run.error} />
+    </section>
+  );
+}
+
+// ---- Prominent Task Topic Queues (Home & PR Queue) ---------------------------------------------
+
+const TOPIC_NEEDS_REVIEW = new Set(["NEW_REVIEW", "FOLLOWUP_REVIEW", "APPROVED_NEW_COMMITS"]);
+
+export function TaskTopicsQueue({
+  repo,
+  prs,
+  activeTopicId = null,
+  selectedTopicTitles = [],
+  onPickTopicId,
+  onToggleTopicTitle,
+  onStartReview,
+  defaultExpandedAll = false,
+}: {
+  repo: string;
+  prs: PrRow[];
+  activeTopicId?: string | null;
+  selectedTopicTitles?: string[];
+  onPickTopicId?: (id: string | null) => void;
+  onToggleTopicTitle?: (title: string) => void;
+  onStartReview?: (prs: PrRow[]) => void;
+  defaultExpandedAll?: boolean;
+}) {
+  const t = useT();
+  const agent = useAgent();
+  const tax = useRepoTaxonomy(repo);
+  const [showAll, setShowAll] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
+
+  if (!repo || !tax.data) return null;
+  const topics = tax.data.topics.filter(
+    (tp) => tp.pr_count >= 2 || !!tp.overlap_warning || tp.source === "human",
+  );
+  if (topics.length === 0) return null;
+
+  const overlapCount = topics.filter((tp) => !!tp.overlap_warning).length;
+  const visible = defaultExpandedAll || showAll ? topics : topics.slice(0, 6);
+
+  return (
+    <section className="card topic-queue-section" aria-label={t("Task topic queues")}>
+      <div className="home-cat-head">
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          <Icon name="list" size={16} />
+          <h2 className="topic-section-heading">{t("Task topic queues")}</h2>
+          <span className="pill">{topics.length}</span>
+          {overlapCount > 0 && (
+            <span className="ml-alert-chip warn">
+              <Icon name="alert" size={11} /> {overlapCount} {t("overlap alerts")}
+            </span>
+          )}
+          <span className="small muted">{t("Related PRs grouped by concrete feature or fix track")}</span>
+        </div>
+        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+          {!defaultExpandedAll && topics.length > 6 && (
+            <button type="button" className="ghost sm" onClick={() => setShowAll((v) => !v)}>
+              {showAll ? t("Show top 6") : `${t("Show all topics")} (${topics.length})`}
+            </button>
+          )}
+          <button type="button" className="ghost sm" onClick={() => setCollapsed((v) => !v)}>
+            <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={13} />
+            {collapsed ? t("Expand") : t("Collapse")}
+          </button>
+        </div>
+      </div>
+
+      {!collapsed && (
+        <div className="topic-queue-grid">
+          {visible.map((tp) => {
+            const isSelected = activeTopicId === tp.id || selectedTopicTitles.includes(tp.title);
+            const memberPrs = prs
+              .filter((p) => p.classification?.topic_id === tp.id || tp.pr_numbers.includes(p.number))
+              .sort((a, b) => priorityRank(b) - priorityRank(a));
+            const needsReviewPrs = memberPrs.filter((p) => TOPIC_NEEDS_REVIEW.has(p.review_state));
+            const isCardExpanded = !!expandedCards[tp.id];
+            const shownPrs = isCardExpanded ? memberPrs : memberPrs.slice(0, 4);
+
+            return (
+              <article
+                key={tp.id}
+                className={`topic-queue-card cat-${tp.category_color ?? "slate"}${isSelected ? " on" : ""}${tp.overlap_warning ? " has-warn" : ""}`}
+              >
+                <div className="topic-card-meta">
+                  {tp.category_label && (
+                    <CategoryPill
+                      compact
+                      c={{
+                        category_id: tp.category_id ?? "other",
+                        category_label: tp.category_label,
+                        category_color: tp.category_color ?? "slate",
+                      }}
+                    />
+                  )}
+                  {tp.issue_number != null && (
+                    <Link to={issuePath(repo, tp.issue_number)} className="pill">
+                      #{tp.issue_number}
+                    </Link>
+                  )}
+                  {tp.overlap_warning && (
+                    <span className="ml-alert-chip warn">
+                      <Icon name="alert" size={11} /> {t("Possible overlap")}
+                    </span>
+                  )}
+                  <span className="spacer" />
+                  <span className="topic-count-badge">{tp.pr_count} PRs</span>
+                  {tp.needs_review > 0 && (
+                    <span className="ml-alert-chip info">
+                      {tp.needs_review} {t("needs review")}
+                    </span>
+                  )}
+                  {tp.p0_p1 > 0 && <span className="cat-prio-count">P0/P1: {tp.p0_p1}</span>}
+                </div>
+
+                <h3 className="topic-card-title">{tp.title}</h3>
+                {tp.summary && <p className="topic-card-summary">{tp.summary}</p>}
+                {tp.overlap_warning && (
+                  <div className="topic-overlap-banner">
+                    <Icon name="alert" size={13} />
+                    <span>{tp.overlap_warning}</span>
+                  </div>
+                )}
+
+                {memberPrs.length > 0 && (
+                  <div className="topic-pr-queue">
+                    {shownPrs.map((p) => {
+                      const needRev = TOPIC_NEEDS_REVIEW.has(p.review_state);
+                      return (
+                        <div key={p.number} className="topic-pr-row">
+                          <Tier tier={p.tier} />
+                          <span className="mono small muted">#{p.number}</span>
+                          <Link to={prPath(p.repo, p.number)} className="topic-pr-title">
+                            {p.title}
+                          </Link>
+                          <span className="topic-pr-meta">
+                            <Person login={p.author} />
+                          </span>
+                          {needRev ? (
+                            <span className="topic-pr-status need">
+                              {p.review_state === "NEW_REVIEW" ? t("Needs review") : t("Follow up")}
+                            </span>
+                          ) : p.review_state === "UP_TO_DATE" ? (
+                            <span className="topic-pr-status ok">{t("Reviewed")}</span>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                    {memberPrs.length > 4 && (
+                      <button
+                        type="button"
+                        className="ghost sm topic-more-btn"
+                        onClick={() =>
+                          setExpandedCards((prev) => ({ ...prev, [tp.id]: !isCardExpanded }))
+                        }
+                      >
+                        {isCardExpanded
+                          ? t("Show fewer")
+                          : `+${memberPrs.length - 4} ${t("more PRs")}`}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="topic-card-actions">
+                  {(onPickTopicId || onToggleTopicTitle) && (
+                    <button
+                      type="button"
+                      className={isSelected ? "primary sm" : "sm"}
+                      aria-pressed={isSelected}
+                      onClick={() => {
+                        if (onPickTopicId) onPickTopicId(isSelected ? null : tp.id);
+                        else onToggleTopicTitle?.(tp.title);
+                      }}
+                    >
+                      <Icon name={isSelected ? "check" : "filter"} size={12} />
+                      {isSelected ? t("Focused") : t("Focus queue")}
+                    </button>
+                  )}
+                  {onStartReview && needsReviewPrs.length > 0 && (
+                    <button
+                      type="button"
+                      className="ghost sm"
+                      onClick={() => onStartReview(needsReviewPrs)}
+                    >
+                      <Icon name="pr" size={12} />
+                      {t("Review")} ({needsReviewPrs.length})
+                    </button>
+                  )}
+                  {memberPrs.length >= 2 && (
+                    <button
+                      type="button"
+                      className="ghost sm right"
+                      onClick={() =>
+                        agent.open({
+                          prompt: `${t("Compare these PRs, check for duplicate work or shared design, and tell me which to review first")}: ${memberPrs
+                            .slice(0, 8)
+                            .map((p) => `${p.repo}#${p.number}`)
+                            .join(", ")}`,
+                          send: true,
+                        })
+                      }
+                    >
+                      <Icon name="sparkles" size={12} />
+                      {t("Compare")}
+                    </button>
+                  )}
+                </div>
+              </article>
+            );
+          })}
         </div>
       )}
-      <ErrorBox error={run.error} />
     </section>
   );
 }
@@ -457,15 +630,11 @@ export function HomeCategoriesCard({
 export function CategoryStrip({
   repo,
   selectedCategories,
-  selectedTopics,
   onToggleCategory,
-  onToggleTopic,
 }: {
   repo: string;
   selectedCategories: string[];
-  selectedTopics: string[];
   onToggleCategory: (label: string) => void;
-  onToggleTopic: (title: string) => void;
 }) {
   const t = useT();
   const toast = useToast();
@@ -477,7 +646,6 @@ export function CategoryStrip({
   if (!data || data.total_open === 0) return null;
 
   const nonEmpty = data.stats.filter((s) => s.total > 0);
-  const multiTopics = data.topics.filter((tp) => tp.pr_count >= 2 || !!tp.overlap_warning).slice(0, 8);
   const busy = !!data.active_job || run.isPending;
 
   const start = (mode: "discover" | "batch" | "reconcile") =>
@@ -549,29 +717,6 @@ export function CategoryStrip({
           {t("Manage categories")}
         </Link>
       </div>
-
-      {multiTopics.length > 0 && (
-        <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
-          <span className="small muted">{t("Tasks")}:</span>
-          {multiTopics.map((tp) => {
-            const on = selectedTopics.includes(tp.title);
-            return (
-              <button
-                key={tp.id}
-                type="button"
-                aria-pressed={on}
-                className={`topic-pill clickable${tp.overlap_warning ? " warn" : ""}${on ? " on" : ""}`}
-                title={tp.overlap_warning ? `${t("Possible overlap")}: ${tp.overlap_warning}` : tp.summary || tp.title}
-                onClick={() => onToggleTopic(tp.title)}
-              >
-                <Icon name={tp.overlap_warning ? "alert" : "tag"} size={11} />
-                <span>{tp.title}</span>
-                <span className="n">{tp.pr_count}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
     </div>
   );
 }
@@ -1305,11 +1450,10 @@ export function CategoryBacklogCard({ repo }: { repo: string }) {
       <div className="stack" style={{ gap: 8 }}>
         {rows.map((s: CategoryStat) => (
           <div key={s.id} className="cat-stat-row">
-            <div className="row" style={{ gap: 8, width: 180, flexShrink: 0 }}>
+            <div className="row cat-stat-label">
               <span className={`cat-dot cat-dot-${s.color}`} />
               <Link
                 to={`/prs?repo=${encodeURIComponent(repo)}&f.category=${encodeURIComponent(s.label)}`}
-                className="truncate"
                 style={{ color: "var(--text)", fontWeight: 550, fontSize: 13 }}
               >
                 {s.label}
@@ -1321,7 +1465,7 @@ export function CategoryBacklogCard({ repo }: { repo: string }) {
                 style={{ width: `${Math.max(4, Math.round((s.total / maxTotal) * 100))}%` }}
               />
             </div>
-            <div className="row small num" style={{ gap: 10, width: 220, justifyContent: "flex-end", flexShrink: 0 }}>
+            <div className="row small num cat-stat-nums">
               <strong>{s.total}</strong>
               <span className="muted">
                 {s.needs_review} {t("needs review")}

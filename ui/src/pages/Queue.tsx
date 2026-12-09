@@ -18,7 +18,7 @@ import { MenuItem, Popover, Skeleton, Tabs, useRememberedView, useTab, useToast 
 import { holds, Person, PrPeopleLine } from "../avatar";
 import { useAliasOf } from "../aliases";
 import { ProgressInline } from "../progress";
-import { CategoryPill, CategoryStrip, ClassifyProgress, TopicPill, useBatchAssign, useRepoTaxonomy, useTriggerClassify } from "../taxonomy";
+import { CategoryPill, CategoryStrip, ClassifyProgress, TaskTopicsQueue, TopicPill, useBatchAssign, useRepoTaxonomy, useTriggerClassify } from "../taxonomy";
 import { MainlineBadge } from "../mainlines";
 
 const NEEDS_REVIEW = new Set(["NEW_REVIEW", "FOLLOWUP_REVIEW", "APPROVED_NEW_COMMITS"]);
@@ -47,9 +47,18 @@ export default function QueuePage({ me }: { me: Me }) {
   const rows = allRows.filter((p) => !scope || p.repo === scope);
   const myRows = rows.filter((p) => holds(p.assignees, me.login, "owner"));
   const reviewingRows = rows.filter((p) => holds(p.assignees, me.login, "reviewer"));
+  const activeTopics = (tax.data?.topics ?? []).filter(
+    (tp) => tp.pr_count >= 2 || !!tp.overlap_warning || tp.source === "human",
+  );
+  const activeTopicIds = new Set(activeTopics.map((tp) => tp.id));
+  const activeTopicPrNums = new Set(activeTopics.flatMap((tp) => tp.pr_numbers));
+  const topicRows = rows.filter(
+    (p) => (p.classification?.topic_id && activeTopicIds.has(p.classification.topic_id)) || activeTopicPrNums.has(p.number),
+  );
   const views = [
     { id: "all", label: t("All open"), count: rows.length },
     { id: "review", label: t("Needs review"), count: rows.filter((p) => NEEDS_REVIEW.has(p.review_state)).length },
+    ...(activeTopics.length > 0 ? [{ id: "topics", label: t("Task topics"), count: activeTopics.length }] : []),
     { id: "mine", label: t("Owned by me"), count: myRows.length },
     { id: "reviewing", label: t("I review"), count: reviewingRows.length },
     { id: "unrated", label: t("Not evaluated"), count: rows.filter((p) => !p.tier).length },
@@ -61,13 +70,15 @@ export default function QueuePage({ me }: { me: Me }) {
       ? myRows
       : view === "reviewing"
         ? reviewingRows
-        : view === "review"
-        ? rows.filter((p) => NEEDS_REVIEW.has(p.review_state))
-        : view === "unrated"
-          ? rows.filter((p) => !p.tier)
-          : view === "reviewed"
-            ? rows.filter((p) => p.review_state === "UP_TO_DATE")
-            : rows;
+        : view === "topics"
+          ? topicRows
+          : view === "review"
+            ? rows.filter((p) => NEEDS_REVIEW.has(p.review_state))
+            : view === "unrated"
+              ? rows.filter((p) => !p.tier)
+              : view === "reviewed"
+                ? rows.filter((p) => p.review_state === "UP_TO_DATE")
+                : rows;
 
   const bandOf = (p: PrRow) => {
     const shown = shownQuality(p.quality, p.quick_quality, p.head);
@@ -488,10 +499,18 @@ export default function QueuePage({ me }: { me: Me }) {
       <CategoryStrip
         repo={scope}
         selectedCategories={list.selectedFacets.category ?? []}
-        selectedTopics={list.selectedFacets.topic ?? []}
         onToggleCategory={(label) => list.toggleFacet("category", label)}
-        onToggleTopic={(title) => list.toggleFacet("topic", title)}
       />
+      {scope && (
+        <TaskTopicsQueue
+          repo={scope}
+          prs={rows}
+          selectedTopicTitles={list.selectedFacets.topic ?? []}
+          onToggleTopicTitle={(title) => list.toggleFacet("topic", title)}
+          onStartReview={startReview}
+          defaultExpandedAll={view === "topics"}
+        />
+      )}
       <Tabs tabs={views} active={view} onChange={setView} />
       <ListToolbar list={list} placeholder={t("Search by title, number, author, category, task, label…")} />
       <ErrorBox error={all.error || review.error || again.error || quality.error || sync.error || runClassify.error || batchAssign.error} />
