@@ -1240,3 +1240,142 @@ async def test_feishu_client_download_message_resource_and_image_fallback() -> N
         assert await client.download_image("img_missing") is None
     finally:
         await http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_mainline_auto_scan_skips_unchanged_docs_and_identical_roadmap(
+    tmp_path: Path,
+) -> None:
+    """Hourly auto-scan must NOT keep recreating pending mainline drafts when Feishu
+    docs have not changed, or when minor doc edits produce no structural roadmap diff."""
+    h = await Harness.create(tmp_path)
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+        doc_url = "https://org.feishu.cn/docx/DocDedup123"
+        h.feishu.docs["DocDedup123"] = FeishuFetchedDoc(
+            source_id="src_q2",
+            title="Q2 Plan",
+            kind="docx",
+            revision="1",
+            markdown="# Real Hardware\n- Arm driver v2",
+        )
+
+        llm_calls = 0
+        extra_deliverable = False
+
+        def responder(task: Any) -> AgentResult:
+            nonlocal llm_calls
+            if "BatchAlign" in str(task.output_schema):
+                return AgentResult(runtime="fake", ok=True, structured={"items": []})
+            llm_calls += 1
+            deliverables = [
+                {
+                    "id": "arm_driver_v2",
+                    "title": "Arm driver v2",
+                    "critical_path": True,
+                }
+            ]
+            if extra_deliverable:
+                deliverables.append(
+                    {
+                        "id": "hand_driver_v3",
+                        "title": "Hand driver v3",
+                        "critical_path": False,
+                    }
+                )
+            return AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "change_summary": ["Synced plan"],
+                    "mainlines": [
+                        {
+                            "id": "real_hardware",
+                            "title": "Real Hardware",
+                            "objective": "Ship real robot support",
+                            "priority": "P0",
+                            "status": "active",
+                            "color": "blue",
+                            "deliverables": deliverables,
+                        }
+                    ],
+                },
+            )
+
+        h.runner.on(TaskKind.MAINLINE_PLAN, responder)
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        async with _client(app, "maria") as c:
+            add = await c.post(
+                f"/api/repos/{REPO}/mainlines/sources",
+                json={
+                    "title": "Q2 Plan",
+                    "url": doc_url,
+                    "role": "roadmap",
+                    "sync_now": True,
+                },
+            )
+            assert add.status_code == 200
+            await h.settle()
+            assert llm_calls == 1
+
+            # Confirm and apply the initial draft
+            apply_res = await c.post(f"/api/repos/{REPO}/mainlines/draft/apply")
+            assert apply_res.status_code == 200
+            assert apply_res.json()["applied"] is True
+            assert (await c.get(f"/api/repos/{REPO}/mainlines")).json()["draft"] is None
+
+            # 1. Auto-scan runs again with UNCHANGED Feishu doc -> 0 LLM calls, NO draft!
+            await h.emit(
+                Event(
+                    kind=EventKind.MAINLINE_SYNC,
+                    repo=REPO,
+                    payload={"mode": "sync"},
+                    source="scan",
+                )
+            )
+            assert llm_calls == 1
+            assert (await c.get(f"/api/repos/{REPO}/mainlines")).json()["draft"] is None
+
+            # 2. Minor doc edit (e.g. comment/typo) with identical roadmap -> NO draft!
+            h.feishu.docs["DocDedup123"] = FeishuFetchedDoc(
+                source_id="src_q2",
+                title="Q2 Plan",
+                kind="docx",
+                revision="2",
+                markdown="# Real Hardware\n- Arm driver v2\n\n(minor note)",
+            )
+            await h.emit(
+                Event(
+                    kind=EventKind.MAINLINE_SYNC,
+                    repo=REPO,
+                    payload={"mode": "sync"},
+                    source="scan",
+                )
+            )
+            assert llm_calls == 2
+            assert (await c.get(f"/api/repos/{REPO}/mainlines")).json()["draft"] is None
+
+            # 3. Substantive doc edit adding a new deliverable -> DOES create a draft!
+            extra_deliverable = True
+            h.feishu.docs["DocDedup123"] = FeishuFetchedDoc(
+                source_id="src_q2",
+                title="Q2 Plan",
+                kind="docx",
+                revision="3",
+                markdown="# Real Hardware\n- Arm driver v2\n- Hand driver v3",
+            )
+            await h.emit(
+                Event(
+                    kind=EventKind.MAINLINE_SYNC,
+                    repo=REPO,
+                    payload={"mode": "sync"},
+                    source="scan",
+                )
+            )
+            assert llm_calls == 3
+            draft = (await c.get(f"/api/repos/{REPO}/mainlines")).json()["draft"]
+            assert draft is not None
+            assert len(draft["roadmap"]["mainlines"][0]["deliverables"]) == 2
+    finally:
+        await h.close()

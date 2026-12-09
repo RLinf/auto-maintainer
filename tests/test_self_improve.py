@@ -206,24 +206,29 @@ async def test_a_conversation_runs_one_code_change_at_a_time(
         first = (await maria.get(f"{base}/messages")).json()[-1]
         sent2 = (await maria.post(f"{base}/messages", json={"text": "Again."})).json()
         await app.state.live_turns.wait(sent2["run"], timeout=5)
-        waiting = (await maria.get(f"{base}/messages")).json()[-1]
-        assert waiting["requests"] == [] and "waiting for approval" in waiting["text"]
-        approved = (
+        second = (await maria.get(f"{base}/messages")).json()[-1]
+        assert len(second["requests"]) == 1
+        assert second["requests"][0]["id"] != first["requests"][0]["id"]
+        approved1 = (
             await maria.post(f"{base}/requests/{first['requests'][0]['id']}/approve")
         ).json()
-        job_id = approved["requests"][0]["job"]
+        approved2 = (
+            await maria.post(f"{base}/requests/{second['requests'][0]['id']}/approve")
+        ).json()
+        job_id_1 = approved1["requests"][0]["job"]
+        job_id_2 = approved2["requests"][0]["job"]
+        assert job_id_1 != job_id_2
         await h.service.bus.drain()
-        sent3 = (await maria.post(f"{base}/messages", json={"text": "And?"})).json()
-        await app.state.live_turns.wait(sent3["run"], timeout=5)
-        again = (await maria.get(f"{base}/messages")).json()[-1]
-        job = await maria.get(f"/api/jobs/{job_id}")
-        assert job.status_code == 200, job.text
-    assert again["jobs"] == [job_id] and "did not ask for another" in again["text"]
-    assert job.json()["playbook"] == "self_improve"
+        job1 = await maria.get(f"/api/jobs/{job_id_1}")
+        job2 = await maria.get(f"/api/jobs/{job_id_2}")
+        assert job1.status_code == 200, job1.text
+        assert job2.status_code == 200, job2.text
+    assert job1.json()["playbook"] == "self_improve"
+    assert job2.json()["playbook"] == "self_improve"
     improves = [
         j for j in await h.store.list_jobs(limit=1000) if j.playbook == "self_improve"
     ]
-    assert len(improves) == 1
+    assert len(improves) == 2
 
 
 async def test_no_change_means_no_pr(h: Harness, tmp_path: Path) -> None:

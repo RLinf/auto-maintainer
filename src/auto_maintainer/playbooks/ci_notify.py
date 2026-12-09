@@ -46,6 +46,11 @@ from ..domain.ci_notify import (
     summarize_failed_check,
 )
 from ..domain.events import Event, EventKind
+from ..domain.feishu_prefs import (
+    allows_notification,
+    feishu_user_prefs_key,
+    parse_feishu_user_prefs,
+)
 from ..domain.permissions import Permission
 from ..domain.ports import Store
 from ..domain.profile import RepoProfile
@@ -118,6 +123,11 @@ async def _maintainer_feishu_targets(
             effective = await ctx.access_for(prof.login, profile.repo, perm)
             if effective.role == Role.BLOCKED or not effective.can(Grant.SEE_PRS):
                 continue
+        prefs = parse_feishu_user_prefs(
+            await ctx.store.get_state(feishu_user_prefs_key(prof.login))
+        )
+        if not allows_notification(prefs, "ci_alerts", is_ooo=False):
+            continue
         seen_ids.add(target)
         targets.append((prof.login, target))
     return targets

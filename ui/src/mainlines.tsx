@@ -858,7 +858,7 @@ function FeishuSecretRows({
         <div className="row small muted" style={{ gap: 8, flexWrap: "wrap" }}>
           <span>{data.reason || t("Only the service owner can configure host-level Feishu credentials.")}</span>
           {!showManageLink && (
-            <Link to="/settings?tab=system">{t("View in Settings")} →</Link>
+            <Link to="/settings?tab=feishu">{t("View in Settings")} →</Link>
           )}
         </div>
       )}
@@ -1388,6 +1388,264 @@ export function FeishuSettingsCard() {
         <ErrorBox error={q.error} />
       ) : data ? (
         <FeishuSecretRows data={data} showTestCard={true} showManageLink={true} />
+      ) : null}
+    </Section>
+  );
+}
+
+// ---- Settings -> Feishu: Personal Feishu Association & Proactive Notification Prefs ------------
+
+interface FeishuUserPrefsView {
+  enabled: boolean;
+  language: "auto" | "zh" | "en";
+  reply_mode: "auto" | "quick" | "deep";
+  notify_review_done: boolean;
+  notify_self_improve: boolean;
+  notify_agent_question: boolean;
+  notify_ci_alerts: boolean;
+  notify_assign: boolean;
+  notify_daily_reminder: boolean;
+  notify_system_alerts: boolean;
+  quiet_when_ooo: boolean;
+}
+
+interface MyFeishuSettingsView {
+  login: string;
+  feishu_open_id: string;
+  app_configured: boolean;
+  webhook_configured: boolean;
+  prefs: FeishuUserPrefsView;
+}
+
+const DEFAULT_FEISHU_PREFS: FeishuUserPrefsView = {
+  enabled: true,
+  language: "auto",
+  reply_mode: "auto",
+  notify_review_done: true,
+  notify_self_improve: true,
+  notify_agent_question: true,
+  notify_ci_alerts: true,
+  notify_assign: true,
+  notify_daily_reminder: true,
+  notify_system_alerts: true,
+  quiet_when_ooo: true,
+};
+
+export function MyFeishuSettingsCard() {
+  const t = useT();
+  const toast = useToast();
+  const q = useQuery({
+    queryKey: ["settings", "feishu", "me"],
+    queryFn: () => api.get<MyFeishuSettingsView>("/api/settings/feishu/me"),
+  });
+
+  const [feishuId, setFeishuId] = useState("");
+  const [prefs, setPrefs] = useState<FeishuUserPrefsView>(DEFAULT_FEISHU_PREFS);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    if (q.data && !loaded) {
+      setFeishuId(q.data.feishu_open_id ?? "");
+      setPrefs({ ...DEFAULT_FEISHU_PREFS, ...(q.data.prefs ?? {}) });
+      setLoaded(true);
+    }
+  }, [q.data, loaded]);
+
+  const saveAct = useAct(
+    (payload: { feishu_open_id: string; prefs: FeishuUserPrefsView }) =>
+      api.put<MyFeishuSettingsView>("/api/settings/feishu/me", payload),
+    [["settings", "feishu", "me"], ["access"], ["dispatch"]],
+  );
+
+  const testDmAct = useAct(
+    () => api.post<{ ok: boolean; target?: string; error?: string }>("/api/settings/feishu/me/test", {}),
+    [],
+  );
+
+  const toggle = (key: keyof FeishuUserPrefsView) => (val: boolean) =>
+    setPrefs((cur) => ({ ...cur, [key]: val }));
+
+  const bound = Boolean((q.data?.feishu_open_id || feishuId).trim());
+
+  return (
+    <Section
+      title={t("My Feishu identity & notifications")}
+      aside={
+        q.data && (
+          <span className={`pill ${bound ? "status-ok" : "status-idle"}`} title={q.data.feishu_open_id || undefined}>
+            {bound ? t("Feishu linked") : t("Feishu not linked")}
+          </span>
+        )
+      }
+    >
+      <p className="small muted" style={{ marginTop: 0 }}>
+        {t("Link your Feishu account (company email or open_id) and customize every proactive Feishu DM notification and bot chat behavior for yourself.")}
+      </p>
+
+      {q.isLoading ? (
+        <Skeleton rows={4} />
+      ) : q.error ? (
+        <ErrorBox error={q.error} />
+      ) : q.data ? (
+        <div className="stack" style={{ gap: 14 }}>
+          {/* 1. Personal Feishu identity link */}
+          <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+            <label className="stack small" style={{ gap: 4, flex: "1 1 260px" }}>
+              <span className="muted">{t("My Feishu ID (company email or open_id)")}</span>
+              <input
+                value={feishuId}
+                placeholder="name@company.com / ou_..."
+                onChange={(e) => setFeishuId(e.target.value)}
+              />
+            </label>
+            <label className="stack small" style={{ gap: 4, flex: "1 1 160px", minWidth: 0 }}>
+              <span className="muted">{t("Notification & reply language")}</span>
+              <select
+                value={prefs.language}
+                onChange={(e) => setPrefs({ ...prefs, language: e.target.value as "auto" | "zh" | "en" })}
+              >
+                <option value="auto">{t("Auto (follow repo / message)")}</option>
+                <option value="zh">中文 (Chinese)</option>
+                <option value="en">English</option>
+              </select>
+            </label>
+            <label className="stack small" style={{ gap: 4, flex: "1 1 200px", minWidth: 0 }}>
+              <span className="muted">{t("Feishu bot reasoning mode")}</span>
+              <select
+                value={prefs.reply_mode}
+                onChange={(e) => setPrefs({ ...prefs, reply_mode: e.target.value as "auto" | "quick" | "deep" })}
+              >
+                <option value="auto">{t("Smart auto (quick first, escalate when complex)")}</option>
+                <option value="quick">{t("Always quick / lightweight")}</option>
+                <option value="deep">{t("Always deep reasoning")}</option>
+              </select>
+            </label>
+          </div>
+
+          <span className="small muted">
+            {t("Tip: You can also DM the Feishu app bot directly and click the 1-click verification link to bind your open_id automatically.")}
+          </span>
+
+          {/* 2. Proactive notification switches */}
+          <div className="stack" style={{ gap: 8 }}>
+            <label
+              className="row small"
+              style={{ gap: 8, fontWeight: 550, flexWrap: "nowrap", alignItems: "flex-start" }}
+            >
+              <input
+                type="checkbox"
+                style={{ marginTop: 2, flexShrink: 0 }}
+                checked={prefs.enabled}
+                onChange={(e) => toggle("enabled")(e.target.checked)}
+              />
+              <span>{t("Enable proactive Feishu DM notifications")}</span>
+            </label>
+
+            <div
+              className="stack"
+              style={{
+                gap: 6,
+                paddingLeft: 20,
+                opacity: prefs.enabled ? 1 : 0.55,
+              }}
+            >
+              {(
+                [
+                  [
+                    "notify_review_done",
+                    "PR review, follow-up, fix, conflict merge, or lab reproduction finished / failed",
+                  ],
+                  [
+                    "notify_self_improve",
+                    "Self-improvement completed (PR opened) or failed",
+                  ],
+                  [
+                    "notify_agent_question",
+                    "Running agent asked a question waiting for my answer",
+                  ],
+                  [
+                    "notify_ci_alerts",
+                    "Proactive CI actionable & CI failure DM alerts",
+                  ],
+                  [
+                    "notify_assign",
+                    "Assigned as PR / Issue owner or reviewer",
+                  ],
+                  [
+                    "notify_daily_reminder",
+                    "Daily personal review reminders & suggestions",
+                  ],
+                  [
+                    "notify_system_alerts",
+                    "System notices (scheduled PR merged, action failed, missing GitHub scopes)",
+                  ],
+                  [
+                    "quiet_when_ooo",
+                    "Pause proactive Feishu DMs while I am marked OOO",
+                  ],
+                ] as const
+              ).map(([key, label]) => (
+                <label
+                  key={key}
+                  className="row small"
+                  style={{ gap: 8, flexWrap: "nowrap", alignItems: "flex-start" }}
+                >
+                  <input
+                    type="checkbox"
+                    style={{ marginTop: 2, flexShrink: 0 }}
+                    checked={prefs[key]}
+                    disabled={!prefs.enabled}
+                    onChange={(e) => toggle(key)(e.target.checked)}
+                  />
+                  <span>{t(label)}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <button
+              type="button"
+              className="primary sm"
+              disabled={saveAct.isPending}
+              onClick={() =>
+                saveAct.mutate(
+                  { feishu_open_id: feishuId.trim(), prefs },
+                  {
+                    onSuccess: () =>
+                      toast({ title: t("My Feishu settings saved"), icon: "check" }),
+                  },
+                )
+              }
+            >
+              {saveAct.isPending ? t("Saving…") : t("Save my Feishu settings")}
+            </button>
+            {q.data.app_configured && (
+              <button
+                type="button"
+                className="ghost sm"
+                disabled={testDmAct.isPending || !feishuId.trim()}
+                onClick={() =>
+                  testDmAct.mutate(undefined, {
+                    onSuccess: (res) =>
+                      toast({
+                        title: res.ok ? t("Test DM sent to your Feishu") : t("Failed to send test DM"),
+                        body: res.error,
+                        icon: res.ok ? "check" : "alert",
+                      }),
+                  })
+                }
+              >
+                <Icon name="send" size={13} />
+                {testDmAct.isPending ? t("Sending…") : t("Send test DM to me")}
+              </button>
+            )}
+            <Link to="/access" className="btn ghost sm right">
+              {t("People & permissions")} →
+            </Link>
+          </div>
+          <ErrorBox error={saveAct.error || testDmAct.error} />
+        </div>
       ) : null}
     </Section>
   );

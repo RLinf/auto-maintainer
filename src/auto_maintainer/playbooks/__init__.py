@@ -28,6 +28,7 @@ from .commands import Commands
 from .comment_check import CommentCheckPlaybook, CommentScan
 from .dispatch_plan import DispatchDigestTick, DispatchPlanPlaybook
 from .evaluate import EvaluatePlaybook
+from .feishu_notify import FeishuProactiveNotify
 from .fix import FixPlaybook
 from .fix_ci import FixCiPlaybook
 from .flake_learn import FlakeLearn
@@ -105,6 +106,7 @@ def all_playbooks() -> list[Playbook]:
         MainlineScan(),
         DispatchPlanPlaybook(),
         DispatchDigestTick(),
+        FeishuProactiveNotify(),
     ]
 
 

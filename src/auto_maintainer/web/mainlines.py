@@ -30,6 +30,7 @@ from ..domain.actions import (
     make_action,
 )
 from ..domain.dispatch import (
+    MemberDispatchProfile,
     build_feishu_digest_card,
     build_feishu_personal_progress_card,
     category_reviewers_for,
@@ -41,6 +42,13 @@ from ..domain.dispatch import (
     recommend_assignees,
 )
 from ..domain.events import Event, EventKind
+from ..domain.feishu_prefs import (
+    FeishuUserPrefs,
+    build_feishu_test_dm_card,
+    feishu_user_prefs_key,
+    parse_feishu_user_prefs,
+    pref_is_zh,
+)
 from ..domain.ids import new_id
 from ..domain.issue_tasks import TaskUpdateOp, apply_task_updates
 from ..domain.issues import is_tracking_issue
@@ -104,6 +112,11 @@ WRITEBACK_STATE = "feishu_writeback:{repo}"
 class FeishuTestBody(BaseModel):
     send_test_card: bool = False
     chat_id: str | None = None
+
+
+class MyFeishuSettingsBody(BaseModel):
+    feishu_open_id: str | None = Field(default=None, max_length=120)
+    prefs: FeishuUserPrefs | None = None
 
 
 class MainlinesSaveBody(BaseModel):
@@ -737,6 +750,164 @@ def build_router() -> APIRouter:
             "can_configure": gate.allowed,
             "reason": gate.reason,
         }
+
+    @r.get("/settings/feishu/me")
+    async def my_feishu_settings(
+        request: Request, user: User = Depends(current_user)
+    ) -> dict[str, Any]:
+        """Signed-in user's own Feishu identity association and notification preferences."""
+        service = service_of(request)
+        st = (
+            await service.a.feishu.status()
+            if service.a.feishu is not None
+            else {"app_configured": False, "webhook_configured": False}
+        )
+        feishu_id = ""
+        for rec in await service.store.list_repos():
+            if not rec.active:
+                continue
+            for p in await service.store.list_member_dispatch(rec.repo):
+                if p.login.lower() == user.login.lower():
+                    val = (p.feishu_open_id or "").strip()
+                    if val.lower().startswith("ou_"):
+                        feishu_id = val
+                        break
+                    if val and not feishu_id:
+                        feishu_id = val
+            if feishu_id.lower().startswith("ou_"):
+                break
+        prefs = parse_feishu_user_prefs(
+            await service.store.get_state(feishu_user_prefs_key(user.login))
+        )
+        return {
+            "login": user.login,
+            "feishu_open_id": feishu_id,
+            "app_configured": bool(st.get("app_configured")),
+            "webhook_configured": bool(st.get("webhook_configured")),
+            "prefs": prefs.model_dump(mode="json"),
+        }
+
+    @r.put("/settings/feishu/me")
+    async def update_my_feishu_settings(
+        request: Request,
+        body: MyFeishuSettingsBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Update the signed-in user's own Feishu identity and personal Feishu preferences."""
+        service = service_of(request)
+        now = service.a.clock.now()
+        feishu_id = ""
+        if body.feishu_open_id is not None:
+            feishu_id = body.feishu_open_id.strip()
+            active_repos = [
+                rec.repo for rec in await service.store.list_repos() if rec.active
+            ]
+            for repo in active_repos:
+                existing = {
+                    p.login.lower(): p
+                    for p in await service.store.list_member_dispatch(repo)
+                }
+                cur = existing.get(user.login.lower())
+                updated = (
+                    cur.model_copy(
+                        update={
+                            "feishu_open_id": feishu_id,
+                            "updated_by": user.login,
+                            "updated_at": now,
+                        }
+                    )
+                    if cur is not None
+                    else MemberDispatchProfile(
+                        repo=repo,
+                        login=user.login,
+                        feishu_open_id=feishu_id,
+                        updated_by=user.login,
+                        updated_at=now,
+                    )
+                )
+                await service.store.save_member_dispatch(updated)
+        else:
+            for rec in await service.store.list_repos():
+                if not rec.active:
+                    continue
+                for p in await service.store.list_member_dispatch(rec.repo):
+                    if p.login.lower() == user.login.lower() and p.feishu_open_id:
+                        feishu_id = p.feishu_open_id.strip()
+                        break
+                if feishu_id:
+                    break
+
+        if body.prefs is not None:
+            prefs = body.prefs
+            await service.store.set_state(
+                feishu_user_prefs_key(user.login), prefs.model_dump(mode="json")
+            )
+        else:
+            prefs = parse_feishu_user_prefs(
+                await service.store.get_state(feishu_user_prefs_key(user.login))
+            )
+
+        await service.store.add_audit(
+            AuditEntry(
+                kind="feishu_prefs",
+                actor=user.login,
+                summary=f"updated personal Feishu settings for @{user.login}",
+                data={
+                    "feishu_bound": bool(feishu_id),
+                    "enabled": prefs.enabled,
+                    "reply_mode": prefs.reply_mode,
+                },
+            )
+        )
+        return {
+            "login": user.login,
+            "feishu_open_id": feishu_id,
+            "prefs": prefs.model_dump(mode="json"),
+        }
+
+    @r.post("/settings/feishu/me/test")
+    async def test_my_feishu_dm(
+        request: Request, user: User = Depends(current_user)
+    ) -> dict[str, Any]:
+        """Send a test Feishu DM card to the signed-in user's own bound Feishu ID."""
+        service = service_of(request)
+        if service.a.feishu is None:
+            raise HTTPException(409, "Feishu adapter is not enabled on this host")
+        st = await service.a.feishu.status()
+        if not st.get("app_configured"):
+            raise HTTPException(
+                409, "Feishu app credentials (FEISHU_APP_ID/SECRET) are not configured"
+            )
+        target = ""
+        for rec in await service.store.list_repos():
+            if not rec.active:
+                continue
+            for p in await service.store.list_member_dispatch(rec.repo):
+                if p.login.lower() == user.login.lower():
+                    val = (p.feishu_open_id or "").strip()
+                    if val.lower().startswith("ou_"):
+                        target = val
+                        break
+                    if val and not target:
+                        target = val
+            if target.lower().startswith("ou_"):
+                break
+        if not target:
+            raise HTTPException(400, "Set and save your Feishu email or open_id first.")
+        prefs = parse_feishu_user_prefs(
+            await service.store.get_state(feishu_user_prefs_key(user.login))
+        )
+        card = build_feishu_test_dm_card(
+            user.login,
+            dashboard_url=(service.settings.base_url or "").rstrip("/"),
+            zh=pref_is_zh(prefs),
+        )
+        try:
+            sent = await service.a.feishu.send_user_card(target, card)
+            return {"ok": bool(sent), "target": target}
+        except Exception as exc:
+            msg, _ = redact_secrets(str(exc))
+            return {"ok": False, "target": target, "error": msg}
 
     @r.post("/settings/feishu/test")
     async def feishu_test(

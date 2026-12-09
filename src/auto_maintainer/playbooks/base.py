@@ -197,6 +197,8 @@ class ServiceInfo:
     """PyPI simple index URL for Python dependencies, when configured."""
     self_improve_lab: str | None = None
     """Optional test machine name used for running self-improvement checks on CPU."""
+    owner: str | None = None
+    """The service owner's login (``local.yaml:owner``), for proactive system alerts."""
 
 
 class LabSessionControl(Protocol):

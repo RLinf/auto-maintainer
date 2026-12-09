@@ -34,6 +34,12 @@ from ..domain.dispatch import (
     recommend_assignees,
 )
 from ..domain.events import Event, EventKind
+from ..domain.feishu_prefs import (
+    allows_notification,
+    feishu_user_prefs_key,
+    parse_feishu_user_prefs,
+    pref_is_zh,
+)
 from ..domain.mainlines import FocusRatio, reconcile_roadmap
 from ..domain.ports import Store
 from ..domain.profile import RepoProfile
@@ -609,6 +615,7 @@ class DispatchDigestTick(Playbook):
         if cfg.get("dm_reminders", True):
             dms_sent = await send_personal_digest_dms(
                 ctx.feishu,
+                store=ctx.store,
                 repo=repo,
                 open_prs=open_prs,
                 open_issues=open_issues,
@@ -634,6 +641,7 @@ class DispatchDigestTick(Playbook):
 async def send_personal_digest_dms(
     feishu: Any,
     *,
+    store: Store | None = None,
     repo: str,
     open_prs: list[Any],
     open_issues: list[Any],
@@ -651,7 +659,6 @@ async def send_personal_digest_dms(
     """Proactively DM each bound, non-OOO member who has pending reviews, ready merges, or blockers."""
     if feishu is None:
         return 0
-    zh = language.lower().startswith("zh")
     wl_by_low = {w.login.lower(): w for w in workloads}
     sent = 0
     for prof in dispatch_profiles:
@@ -659,8 +666,18 @@ async def send_personal_digest_dms(
         if not target:
             continue
         w = wl_by_low.get(prof.login.lower())
-        if w is not None and w.is_ooo:
+        is_ooo = bool(w is not None and w.is_ooo)
+        prefs = (
+            parse_feishu_user_prefs(
+                await store.get_state(feishu_user_prefs_key(prof.login))
+            )
+            if store is not None
+            else parse_feishu_user_prefs(None)
+        )
+        if not allows_notification(prefs, "daily_reminder", is_ooo=is_ooo):
             continue
+        zh = pref_is_zh(prefs, fallback_lang=language)
+        eff_lang = "zh" if zh else "en"
         desk = compute_my_desk(
             login=prof.login,
             open_prs=open_prs,
@@ -699,7 +716,7 @@ async def send_personal_digest_dms(
             desk=desk,
             suggestions=tips,
             dashboard_url=dashboard_url,
-            language=language,
+            language=eff_lang,
         )
         try:
             if await feishu.send_user_card(target, card):

@@ -1,0 +1,490 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for:
+1. Multiple concurrent self-improvement proposals, sequential execution, and
+   in-Feishu approval (both instant chat commands and interactive card callbacks).
+2. Proactive Feishu DM notifications (review done, self-improve PR opened/failed,
+   agent questions, merge done, action failed, missing scopes).
+3. Per-user Feishu identity association & notification preferences API
+   (/api/settings/feishu/me + /test) and preference enforcement.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import AsyncIterator
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from auto_maintainer.domain.actions import (
+    ActionKind,
+    CodePrPayload,
+    Provenance,
+    make_action,
+)
+from auto_maintainer.domain.agents import AgentResult, TaskKind
+from auto_maintainer.domain.dispatch import MemberDispatchProfile
+from auto_maintainer.domain.events import Event, EventKind
+from auto_maintainer.domain.permissions import Permission
+from auto_maintainer.domain.records import (
+    ActionRecord,
+    ActionStatus,
+    Job,
+    JobStatus,
+    PrAssignee,
+)
+from auto_maintainer.domain.settings import ServiceConfig
+from auto_maintainer.playbooks.self_improve import SelfImprove
+from auto_maintainer.testing.fakes import make_pr
+from auto_maintainer.testing.harness import Harness
+from auto_maintainer.web.app import create_app
+from auto_maintainer.web.feishu_bot import handle_feishu_message
+
+REPO = "acme/widget"
+
+
+@contextlib.asynccontextmanager
+async def _client(app: Any, login: str) -> AsyncIterator[httpx.AsyncClient]:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        follow_redirects=False,
+    ) as client:
+        r = await client.get(f"/auth/dev?login={login}")
+        assert r.status_code == 303
+        csrf = client.cookies.get("am_csrf", "")
+        client.headers["X-AM-CSRF"] = csrf
+        yield client
+
+
+@pytest.mark.asyncio
+async def test_multi_improve_in_feishu_approval_and_sequential_queue(
+    tmp_path: Path,
+) -> None:
+    """Users can submit multiple improve requests without blocking/overwriting,
+    approve them directly in Feishu (via card button or reply command), and
+    SelfImprove executes them sequentially via Wait."""
+    h = await Harness.create(tmp_path)
+    try:
+        h.service.settings.code_repo = REPO
+        h.service.info.code_repo = REPO
+        h.service.settings.base_url = "https://am.example.com"
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+        h.feishu.webhook_configured = True
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+
+        # Turn 1: agent proposes TWO improve requests at once (neither dropped!)
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "reply": "已为你起草两项改进请求。",
+                    "proposals": [
+                        {"kind": "improve", "request": "改进 A：首页增加快捷筛选"},
+                        {"kind": "improve", "request": "改进 B：优化移动端卡片间距"},
+                    ],
+                },
+            ),
+        )
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        r1 = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_imp_1",
+            chat_id="oc_dm_maria",
+            sender_open_id="ou_maria",
+            text="帮我同时提两个改进：首页筛选和移动端间距",
+            chat_type="p2p",
+        )
+        assert r1["ok"] is True
+        assert len(r1["requests"]) == 2
+        req_id_1 = r1["requests"][0]["id"]
+        req_id_2 = r1["requests"][1]["id"]
+        assert req_id_1 != req_id_2
+
+        # Feishu reply card contains interactive approve/decline buttons
+        last_card = h.feishu.replied_messages[-1][1]
+        action_blocks = [
+            el for el in last_card["elements"] if el.get("tag") == "action"
+        ]
+        assert len(action_blocks) == 1
+        assert len(action_blocks[0]["actions"]) == 4  # 2 approve + 2 decline
+
+        # Turn 2: submit a THIRD improve while #1 and #2 are still pending (not blocked!)
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "reply": "已追加第三项改进请求。",
+                    "proposals": [
+                        {"kind": "improve", "request": "改进 C：增加快捷键提示"},
+                    ],
+                },
+            ),
+        )
+        r2 = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_imp_2",
+            chat_id="oc_dm_maria",
+            sender_open_id="ou_maria",
+            text="再加一个改进：快捷键提示",
+            chat_type="p2p",
+        )
+        assert r2["ok"] is True
+        assert len(r2["requests"]) == 1
+        req_id_3 = r2["requests"][0]["id"]
+
+        # Approve #1 directly via Feishu interactive card callback (card.action.trigger)
+        published_events: list[Event] = []
+        orig_publish = h.service.bus.publish
+
+        async def _spy_publish(ev: Event) -> None:
+            published_events.append(ev)
+            await orig_publish(ev)
+
+        h.service.bus.publish = _spy_publish  # type: ignore[method-assign]
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            cb = await client.post(
+                "/webhooks/feishu",
+                json={
+                    "header": {"event_type": "card.action.trigger"},
+                    "event": {
+                        "operator": {"open_id": "ou_maria"},
+                        "action": {
+                            "value": {
+                                "am_action": "decide_request",
+                                "thread_id": r1["thread_id"],
+                                "request_id": req_id_1,
+                                "decision": "approve",
+                            }
+                        },
+                    },
+                },
+            )
+            assert cb.status_code == 200
+            assert cb.json()["toast"]["type"] == "success"
+
+        # Approve remaining (#2 and #3) via instant Feishu chat command ("全部批准")
+        # without invoking the LLM!
+        llm_calls = 0
+
+        def _should_not_call(task: Any) -> AgentResult:
+            nonlocal llm_calls
+            llm_calls += 1
+            return AgentResult(runtime="fake", ok=True, structured={"reply": "x"})
+
+        h.runner.on(TaskKind.CHAT, _should_not_call)
+        r_approve_all = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_imp_approve",
+            chat_id="oc_dm_maria",
+            sender_open_id="ou_maria",
+            text="全部批准",
+            chat_type="p2p",
+        )
+        assert llm_calls == 0
+        assert r_approve_all["ok"] is True
+        assert set(r_approve_all["decided"]) == {req_id_2, req_id_3}
+        assert len(r_approve_all["jobs"]) == 2
+
+        improve_cmds = [
+            ev
+            for ev in published_events
+            if ev.kind == EventKind.DASHBOARD_COMMAND
+            and ev.payload.get("command") == "improve"
+        ]
+        assert len(improve_cmds) == 3
+        assert len({ev.payload["request_id"] for ev in improve_cmds}) == 3
+
+        # Sequential execution check: if job #1 is RUNNING, SelfImprove.run for #2 defers!
+        t0 = h.clock.now()
+        running_job = Job(
+            key="self_improve:job1",
+            playbook="self_improve",
+            status=JobStatus.RUNNING,
+            created_at=t0,
+            events=[],
+        )
+        await h.store.upsert_job(running_job)
+        ev2 = Event(
+            kind=EventKind.DASHBOARD_COMMAND,
+            payload={
+                "command": "improve",
+                "request": "改进 B",
+                "request_id": "job2",
+                "by": "maria",
+            },
+        )
+        job2 = Job(
+            key="self_improve:job2",
+            playbook="self_improve",
+            status=JobStatus.RUNNING,
+            created_at=t0 + timedelta(seconds=1),
+            events=[ev2.model_dump(mode="json")],
+        )
+        await h.store.upsert_job(job2)
+        ctx = await h.service.context_for(job2, ev2)
+        res_wait = await SelfImprove().run(ctx, ev2)
+        assert res_wait.retry_after is not None
+        assert res_wait.retry_after > 0
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_proactive_feishu_notifications_and_personal_settings_api(
+    tmp_path: Path,
+) -> None:
+    """Every signed-in user configures their Feishu link & notification switches in
+    Settings -> Feishu (/api/settings/feishu/me), and FeishuProactiveNotify sends
+    DMs for review done, self-improve PR opened/failed, agent questions, merges,
+    action failures, and missing scopes — strictly honoring personal opt-outs."""
+    h = await Harness.create(tmp_path)
+    try:
+        h.service.settings.owner = "maria"
+        h.service.info.owner = "maria"
+        h.service.settings.base_url = "https://am.example.com"
+        h.service.info.base_url = "https://am.example.com"
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.forge.set_permission(REPO, "alice", Permission.WRITE)
+        h.feishu.app_configured = True
+        h.feishu.webhook_configured = True
+
+        pr = make_pr(REPO, 55, title="feat: proactive notifications", author="contrib")
+        h.forge.prs[(REPO, 55)] = pr
+        await h.store.save_snapshot(pr)
+        await h.store.add_assignee(
+            PrAssignee(repo=REPO, number=55, login="alice", role="reviewer", by="maria")
+        )
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+
+        # 1. alice sets her own Feishu link & prefs via /api/settings/feishu/me and sends test DM
+        async with _client(app, "alice") as c_alice:
+            get0 = await c_alice.get("/api/settings/feishu/me")
+            assert get0.status_code == 200
+            assert get0.json()["feishu_open_id"] == ""
+            assert get0.json()["prefs"]["enabled"] is True
+
+            put1 = await c_alice.put(
+                "/api/settings/feishu/me",
+                json={
+                    "feishu_open_id": "ou_alice",
+                    "prefs": {
+                        "enabled": True,
+                        "language": "zh",
+                        "reply_mode": "deep",
+                        "notify_review_done": True,
+                        "notify_self_improve": True,
+                        "notify_agent_question": True,
+                        "notify_ci_alerts": True,
+                        "notify_assign": True,
+                        "notify_daily_reminder": True,
+                        "notify_system_alerts": True,
+                        "quiet_when_ooo": True,
+                    },
+                },
+            )
+            assert put1.status_code == 200, put1.text
+            assert put1.json()["feishu_open_id"] == "ou_alice"
+            assert put1.json()["prefs"]["reply_mode"] == "deep"
+
+            tdm = await c_alice.post("/api/settings/feishu/me/test", json={})
+            assert tdm.status_code == 200
+            assert tdm.json()["ok"] is True
+            assert h.feishu.sent_user_cards[-1][0] == "ou_alice"
+
+        # 2. reply_mode="deep" skips quick_model even when configured
+        primary = h.service.settings.routing["chat"].primary
+        h.service.service_config = ServiceConfig(
+            agents={primary: {"effort": "high", "quick_model": "gemini-4-hydrogen"}}
+        )
+        seen_budgets: list[str] = []
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: (
+                seen_budgets.append(task.budget),
+                AgentResult(runtime="fake", ok=True, structured={"reply": "ok"}),
+            )[1],
+        )
+        await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_deep",
+            chat_id="oc_dm_alice",
+            sender_open_id="ou_alice",
+            text="看下 PR #55",
+            chat_type="p2p",
+        )
+        assert seen_budgets == ["normal"]
+
+        # 3. Proactive DM on PR review finished
+        h.feishu.sent_user_cards.clear()
+        rev_job = Job(
+            key="review:acme/widget:55",
+            playbook="review",
+            repo=REPO,
+            number=55,
+            status=JobStatus.DONE,
+            events=[{"payload": {"by": "maria"}}],
+        )
+        await h.store.upsert_job(rev_job)
+        await h.emit(
+            Event(
+                kind=EventKind.JOB_FINISHED,
+                repo=REPO,
+                number=55,
+                payload={"job": rev_job.id, "playbook": "review", "status": "done"},
+            )
+        )
+        notified_review = {dest for dest, _ in h.feishu.sent_user_cards}
+        assert {"ou_maria", "ou_alice"} <= notified_review
+        assert any(
+            "PR 评审完成" in c["header"]["title"]["content"]
+            for _, c in h.feishu.sent_user_cards
+        )
+
+        # 4. Proactive DM when self-improvement opens a PR (ACTION_EXECUTED code.pr)
+        h.feishu.sent_user_cards.clear()
+        si_act = make_action(
+            ActionKind.CODE_PR,
+            REPO,
+            CodePrPayload(
+                branch="am/self/add-feishu-prefs",
+                title="feat(feishu): add personal prefs",
+                body="details",
+                patch="diff",
+            ),
+            discriminator="si-1",
+            provenance=Provenance(requested_by="alice"),
+        )
+        si_ref = {
+            "pr": 99,
+            "url": "https://github.com/acme/widget/pull/99",
+            "commit": "abc1234",
+        }
+        await h.store.add_action(
+            ActionRecord(
+                action=si_act,
+                status=ActionStatus.EXECUTED,
+                external_ref=si_ref,
+            )
+        )
+        await h.emit(
+            Event(
+                kind=EventKind.ACTION_EXECUTED,
+                repo=REPO,
+                payload={
+                    "action_id": si_act.id,
+                    "kind": str(ActionKind.CODE_PR),
+                    "status": str(ActionStatus.EXECUTED),
+                    "ref": si_ref,
+                },
+            )
+        )
+        si_dests = {dest for dest, _ in h.feishu.sent_user_cards}
+        assert {"ou_alice", "ou_maria"} <= si_dests
+        assert any(
+            "https://github.com/acme/widget/pull/99" in c["elements"][0]["content"]
+            for _, c in h.feishu.sent_user_cards
+        )
+
+        # 5. Proactive DM on agent question asked & SCOPE_NEEDED
+        h.feishu.sent_user_cards.clear()
+        await h.emit(
+            Event(
+                kind=EventKind.QUESTION_ASKED,
+                repo=REPO,
+                number=55,
+                payload={
+                    "asked_for": "alice",
+                    "id": "q_1",
+                    "kind": "question",
+                    "title": "Should we keep backward compatibility?",
+                },
+            )
+        )
+        assert any(
+            dest == "ou_alice"
+            and "智能体等待你的回复" in c["header"]["title"]["content"]
+            for dest, c in h.feishu.sent_user_cards
+        )
+
+        h.feishu.sent_user_cards.clear()
+        await h.emit(
+            Event(
+                kind=EventKind.SCOPE_NEEDED,
+                repo=REPO,
+                payload={"scopes": ["workflow"]},
+            )
+        )
+        assert any(
+            dest == "ou_maria" and "workflow" in c["elements"][0]["content"]
+            for dest, c in h.feishu.sent_user_cards
+        )
+
+        # 6. Opt-out honored: alice disables notify_review_done -> no DM sent to her!
+        async with _client(app, "alice") as c_alice:
+            await c_alice.put(
+                "/api/settings/feishu/me",
+                json={
+                    "prefs": {
+                        "enabled": True,
+                        "notify_review_done": False,
+                    }
+                },
+            )
+        h.feishu.sent_user_cards.clear()
+        rev_job2 = Job(
+            key="review:acme/widget:55:2",
+            playbook="review",
+            repo=REPO,
+            number=55,
+            status=JobStatus.DONE,
+            events=[{"payload": {"by": "maria"}}],
+        )
+        await h.store.upsert_job(rev_job2)
+        await h.emit(
+            Event(
+                kind=EventKind.JOB_FINISHED,
+                repo=REPO,
+                number=55,
+                payload={"job": rev_job2.id, "playbook": "review", "status": "done"},
+            )
+        )
+        dests2 = {dest for dest, _ in h.feishu.sent_user_cards}
+        assert "ou_maria" in dests2
+        assert "ou_alice" not in dests2
+    finally:
+        await h.close()

@@ -1636,7 +1636,7 @@ export function RadarDigestTab({
                       {t("Open Feishu setup guide")}
                     </button>
                   )}
-                  <Link to="/settings?tab=system" className="btn ghost sm">
+                  <Link to="/settings?tab=feishu" className="btn ghost sm">
                     {t("Configure Feishu")} →
                   </Link>
                 </div>

@@ -48,6 +48,10 @@ from fastapi.responses import HTMLResponse
 from ..domain.access import Grant
 from ..domain.agents import AgentTask, TaskKind
 from ..domain.dispatch import MemberDispatchProfile
+from ..domain.feishu_prefs import (
+    feishu_user_prefs_key,
+    parse_feishu_user_prefs,
+)
 from ..domain.ids import new_id
 from ..domain.records import AuditEntry, ChatMessage, ChatThread
 from ..domain.secrets import redact_secrets
@@ -69,6 +73,7 @@ from .chat import (
     _save_attachment,
     _settings_block,
     apply_chat_proposals,
+    decide_chat_request,
     keep_session,
     run_chat_with_escalation,
     turn_route,
@@ -701,19 +706,231 @@ def _reply_card(
     dashboard_url: str = "",
     dashboard_label: str = "",
     zh: bool = True,
+    actions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     body = markdown.strip()
     if dashboard_url:
         label = dashboard_label or ("打开控制台" if zh else "Open Dashboard")
         link = f"[{label}]({dashboard_url})"
         body = f"{body}\n\n{link}" if body else link
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": body or "(empty)"}]
+    if actions:
+        elements.append({"tag": "action", "actions": actions})
     return {
         "config": {"wide_screen_mode": True},
         "header": {
             "title": {"tag": "plain_text", "content": title},
             "template": template,
         },
-        "elements": [{"tag": "markdown", "content": body or "(empty)"}],
+        "elements": elements,
+    }
+
+
+_DECIDE_CMD_RE = re.compile(
+    r"^(?:/?(approve|decline|reject)|"
+    r"(全部批准|批准全部|全部同意|批准|同意|通过|确认启动|确认|全部拒绝|拒绝全部|拒绝|取消))"
+    r"(?:\s+(all|全部|[A-Za-z0-9_,\s#-]+))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_feishu_decision_cmd(
+    text: str,
+) -> tuple[str, list[str], bool] | None:
+    """Parse an instant in-Feishu approve/decline command for pending request cards."""
+    s = (text or "").strip()
+    if not s or len(s) > 120:
+        return None
+    m = _DECIDE_CMD_RE.match(s)
+    if not m:
+        return None
+    verb = (m.group(1) or m.group(2) or "").lower()
+    arg = (m.group(3) or "").strip()
+    is_decline = verb in ("decline", "reject", "全部拒绝", "拒绝全部", "拒绝", "取消")
+    decision = "decline" if is_decline else "approve"
+    decide_all = verb in (
+        "全部批准",
+        "批准全部",
+        "全部同意",
+        "全部拒绝",
+        "拒绝全部",
+    ) or (arg.lower() in ("all", "全部"))
+    targets: list[str] = []
+    if arg and not decide_all:
+        for tok in re.split(r"[\s,，]+", arg):
+            t = tok.strip().lstrip("#")
+            if t:
+                targets.append(t)
+    return decision, targets, decide_all
+
+
+async def _pending_requests_for_thread(
+    service: Service, thread_id: str
+) -> list[tuple[ChatMessage, Any]]:
+    """All pending ChatRequest items in ``thread_id``, oldest first."""
+    out: list[tuple[ChatMessage, Any]] = []
+    for m in await service.store.list_messages(thread_id):
+        for r in m.requests:
+            if r.state == "pending":
+                out.append((m, r))
+    return out
+
+
+async def _handle_feishu_decision_command(
+    service: Service,
+    *,
+    user: User,
+    thread: ChatThread,
+    cleaned: str,
+    message_id: str,
+    chat_id: str,
+    base_url: str,
+    zh: bool,
+) -> dict[str, Any] | None:
+    """Intercept instant approve/decline commands in Feishu when pending requests exist."""
+    parsed = _parse_feishu_decision_cmd(cleaned)
+    if parsed is None:
+        return None
+    pending = await _pending_requests_for_thread(service, thread.id)
+    if not pending:
+        return None
+
+    decision, targets, decide_all = parsed
+    selected: list[Any] = []
+    if decide_all:
+        selected = [req for _, req in pending]
+    elif targets:
+        by_id = {req.id.lower(): req for _, req in pending}
+        for tok in targets:
+            low = tok.lower()
+            if low in by_id:
+                selected.append(by_id[low])
+                continue
+            prefix_hits = [r for _, r in pending if r.id.lower().startswith(low)]
+            if len(prefix_hits) == 1:
+                selected.append(prefix_hits[0])
+                continue
+            if tok.isdigit():
+                idx = int(tok) - 1
+                if 0 <= idx < len(pending):
+                    selected.append(pending[idx][1])
+        seen_ids: set[str] = set()
+        selected = [r for r in selected if not (r.id in seen_ids or seen_ids.add(r.id))]
+    else:
+        selected = [pending[-1][1]] if len(pending) == 1 else [r for _, r in pending]
+
+    if not selected:
+        listing = "\n".join(
+            f"{i + 1}. `{r.id}` ({r.kind}): {r.text[:60]}"
+            for i, (_, r) in enumerate(pending)
+        )
+        msg = (
+            f"未匹配到对应的待审批请求。当前待审批列表：\n{listing}\n\n"
+            "可回复 `全部批准`、`批准 1` 或 `批准 req_xxx`。"
+            if zh
+            else f"No matching pending request found. Pending requests:\n{listing}\n\n"
+            "Reply `approve all`, `approve 1`, or `approve req_xxx`."
+        )
+        card = _reply_card(
+            "auto-maintainer · 待审批请求"
+            if zh
+            else "auto-maintainer · Pending Requests",
+            msg,
+            template="orange",
+            zh=zh,
+        )
+        await _send_reply(service, message_id, chat_id, card)
+        return {"ok": True, "bound": True, "decided": [], "reply": msg}
+
+    decided_rows: list[str] = []
+    errors: list[str] = []
+    decided_ids: list[str] = []
+    started_jobs: list[str] = []
+    for req in selected:
+        try:
+            _, updated = await decide_chat_request(
+                service,
+                user,
+                thread.id,
+                req.id,
+                "approve" if decision == "approve" else "decline",
+            )
+            decided_ids.append(updated.id)
+            if updated.job:
+                started_jobs.append(updated.job)
+            short_txt = updated.text.splitlines()[0][:70]
+            if decision == "approve":
+                decided_rows.append(
+                    f"- ✅ **{updated.kind}** `{updated.id}`：{short_txt}"
+                    + (
+                        f"（已入队顺序执行 `{updated.job}`）"
+                        if updated.job and zh
+                        else f" (queued `{updated.job}`)"
+                        if updated.job
+                        else ""
+                    )
+                )
+            else:
+                decided_rows.append(
+                    f"- ❌ 已拒绝 **{updated.kind}** `{updated.id}`：{short_txt}"
+                    if zh
+                    else f"- ❌ Declined **{updated.kind}** `{updated.id}`: {short_txt}"
+                )
+        except HTTPException as exc:
+            errors.append(f"- `{req.id}`: {exc.detail}")
+
+    parts: list[str] = []
+    if decided_rows:
+        header_line = (
+            f"已{'批准并加入后台顺序执行队列' if decision == 'approve' else '拒绝'} **{len(decided_rows)}** 项请求："
+            if zh
+            else f"{'Approved & queued sequentially' if decision == 'approve' else 'Declined'} **{len(decided_rows)}** request(s):"
+        )
+        parts.append(header_line + "\n" + "\n".join(decided_rows))
+        if decision == "approve" and started_jobs:
+            parts.append(
+                "完成后我会主动在飞书私聊把 PR 链接和结果发给你。"
+                if zh
+                else "I will proactively DM you in Feishu once each PR is opened or if anything fails."
+            )
+    if errors:
+        parts.append(
+            (
+                "**部分请求未能处理：**\n"
+                if zh
+                else "**Some requests could not be decided:**\n"
+            )
+            + "\n".join(errors)
+        )
+    full_md = "\n\n".join(parts)
+    thread_url = f"{base_url}/chat?thread={thread.id}" if base_url else ""
+    card = _reply_card(
+        "auto-maintainer · 审批已生效"
+        if (decision == "approve" and decided_rows and zh)
+        else "auto-maintainer · 请求已更新"
+        if zh
+        else "auto-maintainer · Request Decision",
+        full_md,
+        template="green"
+        if (decision == "approve" and decided_rows and not errors)
+        else "orange"
+        if errors
+        else "grey",
+        dashboard_url=thread_url,
+        dashboard_label="查看对话与任务进度" if zh else "View thread & jobs",
+        zh=zh,
+    )
+    await _send_reply(service, message_id, chat_id, card)
+    return {
+        "ok": bool(decided_rows),
+        "bound": True,
+        "login": user.login,
+        "thread_id": thread.id,
+        "decision": decision,
+        "decided": decided_ids,
+        "jobs": started_jobs,
+        "errors": errors,
+        "reply": full_md,
     }
 
 
@@ -1111,6 +1328,15 @@ async def handle_feishu_message(
         }
 
     user = User(login=github_login)
+    user_prefs = parse_feishu_user_prefs(
+        await service.store.get_state(feishu_user_prefs_key(user.login))
+    )
+    if user_prefs.language == "zh":
+        rl = "zh"
+        zh = True
+    elif user_prefs.language == "en":
+        rl = "en"
+        zh = False
     repos = await visible_repos(service, user)
     target_repo = await _infer_repo(service, repos, chat_id, plain_cleaned)
 
@@ -1171,6 +1397,21 @@ async def handle_feishu_message(
         repo=target_repo,
         zh=zh,
     )
+
+    # Instant in-Feishu approve/decline for pending improve / add_repo request cards
+    if message_type == "text" and not resources:
+        decided = await _handle_feishu_decision_command(
+            service,
+            user=user,
+            thread=thread,
+            cleaned=plain_cleaned,
+            message_id=message_id,
+            chat_id=chat_id,
+            base_url=base_url,
+            zh=zh,
+        )
+        if decided is not None:
+            return decided
     saved_attachments = []
     saved_by_key: dict[str, str] = {}
     failed_keys: set[str] = set()
@@ -1270,7 +1511,7 @@ async def handle_feishu_message(
             "configure (draft repository profile or service settings YAML diff for approval), "
             "lesson (repository rule) / preference (personal note), "
             "add_repo (onboard a repository — waits on a request card), "
-            "improve (change to auto-maintainer's own code — waits on a request card for approval on the dashboard), "
+            "improve (change to auto-maintainer's own code — waits on a request card that the user can approve directly in Feishu by replying '批准'/'approve' or clicking the card button; multiple improve requests can be proposed and approved at once and execute sequentially), "
             "or label / comment / rerun / request_reviewers / nudge / close. "
             "Never invent data: use `am-read /api/...` to inspect PRs, dispatch, merge schedule, mainlines, CI, or settings when needed. "
             "Internal priority scores are private when posting to GitHub.",
@@ -1335,6 +1576,7 @@ async def handle_feishu_message(
             route,
             latest_user_text=cleaned,
             agent_pinned=bool(thread.agent),
+            reply_mode=user_prefs.reply_mode,
         )
     finally:
         door.revoke(token)
@@ -1436,14 +1678,58 @@ async def handle_feishu_message(
             if zh
             else f"⚙️ Drafted **{len(changes)}** settings/lesson change(s){link}"
         )
+    card_actions: list[dict[str, Any]] = []
     if requests_list:
-        kinds = ", ".join(r.kind for r in requests_list)
-        link = f"：[前往点击批准启动]({thread_url})" if thread_url else ""
-        reply_parts.append(
-            f"🚀 已创建请求卡片（`{kinds}`）{link}"
+        req_lines = [
+            f"- `{r.id}` (**{r.kind}**): {r.text.splitlines()[0][:80]}"
+            for r in requests_list
+        ]
+        hint = (
+            "直接回复 **`批准`** / **`全部批准`**（或 `批准 req_xxx` / `拒绝 req_xxx`）即可在飞书原地启动，多项改进会自动顺序执行！"
             if zh
-            else f"🚀 Created request card(s) (`{kinds}`){link}"
+            else "Reply **`approve`** / **`approve all`** (or `approve req_xxx` / `decline req_xxx`) right here in Feishu — multiple improvements queue sequentially!"
         )
+        reply_parts.append(
+            ("🚀 **待审批请求卡片：**\n" if zh else "🚀 **Pending request card(s):**\n")
+            + "\n".join(req_lines)
+            + f"\n{hint}"
+        )
+        for idx, r in enumerate(requests_list[:3], start=1):
+            suffix = f" #{idx}" if len(requests_list) > 1 else ""
+            card_actions.append(
+                {
+                    "tag": "button",
+                    "text": {
+                        "tag": "plain_text",
+                        "content": f"✅ 批准启动{suffix}"
+                        if zh
+                        else f"✅ Approve{suffix}",
+                    },
+                    "type": "primary",
+                    "value": {
+                        "am_action": "decide_request",
+                        "thread_id": thread.id,
+                        "request_id": r.id,
+                        "decision": "approve",
+                    },
+                }
+            )
+            card_actions.append(
+                {
+                    "tag": "button",
+                    "text": {
+                        "tag": "plain_text",
+                        "content": f"拒绝{suffix}" if zh else f"Decline{suffix}",
+                    },
+                    "type": "default",
+                    "value": {
+                        "am_action": "decide_request",
+                        "thread_id": thread.id,
+                        "request_id": r.id,
+                        "decision": "decline",
+                    },
+                }
+            )
     if jobs:
         link = f"：[查看执行进度]({thread_url})" if thread_url else ""
         reply_parts.append(
@@ -1472,6 +1758,7 @@ async def handle_feishu_message(
         dashboard_url=dash,
         dashboard_label=dash_label,
         zh=zh,
+        actions=card_actions or None,
     )
     await _send_reply(service, message_id, chat_id, card)
     return {
@@ -1714,8 +2001,68 @@ def build_router() -> APIRouter:
         if payload.get("type") == "url_verification" or "challenge" in payload:
             return {"challenge": str(payload.get("challenge") or "")}
 
-        # 2. Event callback v2.0
+        # 2. Interactive card action callback (card.action.trigger v2 or legacy action payload)
         event_type = str(header.get("event_type") or "")
+        if event_type == "card.action.trigger" or (
+            isinstance(payload.get("action"), dict)
+            and isinstance(payload["action"].get("value"), dict)
+        ):
+            ev_obj = (
+                payload.get("event") if isinstance(payload.get("event"), dict) else {}
+            )
+            act_obj = (
+                ev_obj.get("action")
+                if isinstance(ev_obj.get("action"), dict)
+                else payload.get("action")
+                if isinstance(payload.get("action"), dict)
+                else {}
+            )
+            val = act_obj.get("value") if isinstance(act_obj.get("value"), dict) else {}
+            op_obj = (
+                ev_obj.get("operator")
+                if isinstance(ev_obj.get("operator"), dict)
+                else {}
+            )
+            clicker_oid = str(
+                op_obj.get("open_id") or payload.get("open_id") or ""
+            ).strip()
+            if val.get("am_action") == "decide_request":
+                tid = str(val.get("thread_id") or "").strip()
+                rid = str(val.get("request_id") or "").strip()
+                dec = str(val.get("decision") or "").strip()
+                gh_login, _, _ = await resolve_feishu_sender(service, clicker_oid)
+                if not gh_login:
+                    return {
+                        "toast": {
+                            "type": "error",
+                            "content": "未关联 GitHub 身份，请先私聊机器人完成绑定",
+                        }
+                    }
+                if dec not in ("approve", "decline") or not tid or not rid:
+                    return {"toast": {"type": "error", "content": "无效的审批请求参数"}}
+                try:
+                    _, updated = await decide_chat_request(
+                        service,
+                        User(login=gh_login),
+                        tid,
+                        rid,
+                        "approve" if dec == "approve" else "decline",
+                    )
+                except HTTPException as exc:
+                    return {
+                        "toast": {"type": "error", "content": str(exc.detail)[:120]}
+                    }
+                ok_toast = (
+                    f"已批准并加入顺序队列 ({updated.job or updated.id})"
+                    if dec == "approve"
+                    else f"已拒绝请求 {updated.id}"
+                )
+                return {
+                    "toast": {"type": "success", "content": ok_toast},
+                }
+            return {"code": 0, "ignored": "unknown card action"}
+
+        # 3. Event callback v2.0 (im.message.receive_v1)
         if event_type != "im.message.receive_v1":
             return {"code": 0, "ignored": event_type or "unknown"}
 

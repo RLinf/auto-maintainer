@@ -1231,7 +1231,8 @@ async def test_feishu_bot_full_parity_merge_schedule_binding_group_sync_and_dms(
         assert res_maria["requests"][0]["kind"] == "improve"
         msgs = await h.store.list_messages(res_maria["thread_id"])
         assert len(msgs) == 2 and msgs[1].requests[0].kind == "improve"
-        assert "/chat?thread=feishu_p2p_oc_dm_maria" in res_maria["reply"]
+        card_md = h.feishu.replied_messages[-1][1]["elements"][0]["content"]
+        assert "/chat?thread=feishu_p2p_oc_dm_maria" in card_md
 
         # 5. Concise person-assigned Daily Digest + proactive personal DM reminders
         h.feishu.sent_cards.clear()

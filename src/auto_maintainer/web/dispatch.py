@@ -46,6 +46,11 @@ from ..domain.dispatch import (
     render_digest_markdown,
 )
 from ..domain.events import Event, EventKind
+from ..domain.feishu_prefs import (
+    allows_notification,
+    feishu_user_prefs_key,
+    parse_feishu_user_prefs,
+)
 from ..domain.mainlines import FocusRatio, reconcile_roadmap
 from ..domain.records import AuditEntry, JobStatus, PrAssignee
 from ..domain.review import ReviewState, classify_review_state
@@ -648,13 +653,17 @@ def build_router() -> APIRouter:
                 )
                 sent_one = False
                 if prof and prof.feishu_open_id:
-                    try:
-                        if await service.a.feishu.send_user_card(
-                            prof.feishu_open_id, card
-                        ):
-                            sent_one = True
-                    except Exception:
-                        pass
+                    u_prefs = parse_feishu_user_prefs(
+                        await service.store.get_state(feishu_user_prefs_key(login))
+                    )
+                    if allows_notification(u_prefs, "assign"):
+                        try:
+                            if await service.a.feishu.send_user_card(
+                                prof.feishu_open_id, card
+                            ):
+                                sent_one = True
+                        except Exception:
+                            pass
                 try:
                     if await service.a.feishu.send_card(card, chat_id=chat_id):
                         sent_one = True
@@ -844,6 +853,7 @@ def build_router() -> APIRouter:
         if body.kind == "digest" and cfg.get("dm_reminders", True):
             dms_sent = await send_personal_digest_dms(
                 service.a.feishu,
+                store=service.store,
                 repo=repo,
                 open_prs=st["open_prs"],
                 open_issues=st["open_issues"],

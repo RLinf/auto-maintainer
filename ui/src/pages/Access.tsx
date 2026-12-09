@@ -366,13 +366,18 @@ function MyProfileSection({ mine }: { mine: Mine }) {
       defaultCollapsed={Boolean(profile.feishu_open_id)}
       storageKey="am.access.my_profile"
       aside={
-        profile.feishu_open_id ? (
-          <span className="pill status-ok" title={profile.feishu_open_id}>
-            Feishu ✓
-          </span>
-        ) : (
-          <span className="pill">{t("Feishu not linked")}</span>
-        )
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          {profile.feishu_open_id ? (
+            <span className="pill status-ok" title={profile.feishu_open_id}>
+              Feishu ✓
+            </span>
+          ) : (
+            <span className="pill">{t("Feishu not linked")}</span>
+          )}
+          <Link to="/settings?tab=feishu" className="btn ghost sm">
+            {t("Feishu notification preferences")} →
+          </Link>
+        </div>
       }
     >
       <PersonProfileForm login={mine.login} profile={profile} />

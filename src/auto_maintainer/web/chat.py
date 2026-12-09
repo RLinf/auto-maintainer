@@ -64,6 +64,11 @@ from ..domain.dispatch import (
     build_feishu_assignment_card,
 )
 from ..domain.events import Event, EventKind
+from ..domain.feishu_prefs import (
+    allows_notification,
+    feishu_user_prefs_key,
+    parse_feishu_user_prefs,
+)
 from ..domain.ids import check_repo, new_id
 from ..domain.labs import owns
 from ..domain.memory import (
@@ -682,16 +687,22 @@ async def run_chat_with_escalation(
     *,
     latest_user_text: str = "",
     agent_pinned: bool = False,
+    reply_mode: Literal["auto", "quick", "deep"] = "auto",
 ) -> tuple[AgentResult, dict[str, Any]]:
     """Run chat on the lightweight quick tier first (e.g. ``quick_model``) when
     available, and automatically escalate once to the full deep-thinking model if
     the lightweight agent judges deeper reasoning is needed (or hits a timeout)."""
     can_quick, quick_label = _supports_quick_chat(service, route)
-    use_quick = (
-        can_quick
-        and not agent_pinned
-        and not _DEEP_HINT_RE.search(latest_user_text or "")
-    )
+    if reply_mode == "deep":
+        use_quick = False
+    elif reply_mode == "quick":
+        use_quick = can_quick and not agent_pinned
+    else:
+        use_quick = (
+            can_quick
+            and not agent_pinned
+            and not _DEEP_HINT_RE.search(latest_user_text or "")
+        )
     if not use_quick:
         res = await service.a.agents.run(task, route, ChatAnswer)
         return res, {
@@ -706,10 +717,14 @@ async def run_chat_with_escalation(
         f"You are answering first on the fast lightweight tier ({quick_label}). "
         "Answer directly and concisely whenever you can (PR/queue/CI/mainline lookup, "
         "assignments, merge/CI scheduling, lessons/preferences, dashboard Q&A, routine proposals). "
-        "ONLY set `escalate: true` (with a concise `escalate_reason` and empty `proposals`) "
-        "when this question genuinely requires deep multi-step reasoning, complex codebase/architecture "
-        "analysis, hard CI root-cause debugging, or intricate design — the service will immediately "
-        "hand off this turn to the stronger deep-thinking model."
+        + (
+            "Keep `escalate: false` and answer directly."
+            if reply_mode == "quick"
+            else "ONLY set `escalate: true` (with a concise `escalate_reason` and empty `proposals`) "
+            "when this question genuinely requires deep multi-step reasoning, complex codebase/architecture "
+            "analysis, hard CI root-cause debugging, or intricate design — the service will immediately "
+            "hand off this turn to the stronger deep-thinking model."
+        )
     )
     quick_task = task.model_copy(
         update={
@@ -728,7 +743,7 @@ async def run_chat_with_escalation(
                 "quick_used": True,
                 "quick_model": quick_label,
             }
-        if not ans.escalate:
+        if not ans.escalate or reply_mode == "quick":
             return quick_res, {
                 "escalated": False,
                 "reason": "",
@@ -902,39 +917,9 @@ def build_router() -> APIRouter:
         asks for (``_may_decide``); whoever asked may also decline their own.
         Nothing starts before approval."""
         service = service_of(request)
-        thread = await service.store.get_thread(thread_id)
-        if thread is None:
-            raise HTTPException(404, "unknown thread")
-        history = await service.store.list_messages(thread_id)
-        found = next(
-            ((m, r) for m in history for r in m.requests if r.id == request_id),
-            None,
+        message, _ = await decide_chat_request(
+            service, user, thread_id, request_id, decision
         )
-        if found is None:
-            raise HTTPException(404, "no such request in this conversation")
-        message, req = found
-        allowed, why = await _may_decide(service, user, req, thread.owner)
-        own = thread.owner == user.login
-        if not own and not allowed:
-            raise HTTPException(404, "no such request in this conversation")
-        if req.state != "pending":
-            raise HTTPException(409, f"this request was already {req.state}")
-        if decision == "approve":
-            if not allowed:
-                raise HTTPException(403, why)
-            if req.kind == "improve":
-                running = await _running_improvement(service, thread_id)
-                req.job = running or await _start_improve(
-                    service, thread.owner, user.login, req.text, thread_id, history
-                )
-            else:
-                try:
-                    await service.add_repo(check_repo(req.text), user.login)
-                except ValueError as e:
-                    raise HTTPException(409, str(e)) from e
-        req.state = "approved" if decision == "approve" else "declined"
-        req.decided_by = user.login
-        await service.store.save_message(message)
         return message.model_dump(mode="json")
 
     @r.get("/threads/{thread_id}/steps")
@@ -1325,8 +1310,10 @@ async def _run_turn(
                 "setting or a lesson, propose kind=improve with a request that says what they asked for, at the "
                 "size they asked for it, and leaves the design to the agent that implements it: once the card is "
                 "approved, the service changes its own code in the background and opens a "
-                "PR on its own repository, which only the owner merges and deploys. A conversation "
-                "runs one such change at a time: if the history shows one pending or running, do not propose it again.",
+                "PR on its own repository, which only the owner merges and deploys. Multiple "
+                "improve requests can be proposed and approved at the same time — the service "
+                "queues them and executes each self-improvement sequentially without overwriting "
+                "earlier ones.",
                 await _guide(service),
                 f"Your working directory is {where}.",
                 "Files attached by the user are mounted read-only at the paths listed under "
@@ -1952,12 +1939,69 @@ async def _running_improvement(service: Any, thread_id: str) -> str | None:
     return None
 
 
+async def decide_chat_request(
+    service: Any,
+    user: User,
+    thread_id: str,
+    request_id: str,
+    decision: Literal["approve", "decline"],
+) -> tuple[ChatMessage, ChatRequest]:
+    """Approve or decline a ChatRequest card (shared by Web API and Feishu bot).
+
+    Each approved ``improve`` request gets its own queued ``self_improve`` job;
+    multiple approved improvements execute sequentially without overwriting or
+    dropping each other.
+    """
+    thread = await service.store.get_thread(thread_id)
+    if thread is None:
+        raise HTTPException(404, "unknown thread")
+    history = await service.store.list_messages(thread_id)
+    found = next(
+        ((m, r) for m in history for r in m.requests if r.id == request_id),
+        None,
+    )
+    if found is None:
+        raise HTTPException(404, "no such request in this conversation")
+    message, req = found
+    allowed, why = await _may_decide(service, user, req, thread.owner)
+    own = thread.owner == user.login
+    if not own and not allowed:
+        raise HTTPException(404, "no such request in this conversation")
+    if req.state != "pending":
+        raise HTTPException(409, f"this request was already {req.state}")
+    if decision == "approve":
+        if not allowed:
+            raise HTTPException(403, why)
+        if req.kind == "improve":
+            req.job = await _start_improve(
+                service,
+                thread.owner,
+                user.login,
+                req.text,
+                thread_id,
+                history,
+                request_id=req.id,
+            )
+        else:
+            try:
+                await service.add_repo(check_repo(req.text), user.login)
+            except ValueError as e:
+                raise HTTPException(409, str(e)) from e
+    req.state = "approved" if decision == "approve" else "declined"
+    req.decided_by = user.login
+    await service.store.save_message(message)
+    return message, req
+
+
 async def _improve_request(
     service: Any, p: ProposedAction, thread_id: str
 ) -> tuple[str | None, str | None]:
-    """Check an improve proposal before it becomes a request card: returns a running
-    job to link instead (a conversation runs one change at a time), or a note when it
-    cannot be done here."""
+    """Check an improve proposal before it becomes a request card.
+
+    Multiple improve requests may coexist as pending cards or queued/running jobs;
+    they execute sequentially once approved.
+    """
+    del thread_id
     if not p.request.strip():
         return None, "The request was empty."
     if not service.settings.code_repo:
@@ -1965,18 +2009,6 @@ async def _improve_request(
             "This service has no code repository configured, so it cannot change "
             "its own code."
         )
-    running = await _running_improvement(service, thread_id)
-    if running:
-        return running, (
-            "A change to the service's code from this conversation is still "
-            "running, so I did not ask for another one; it is linked below."
-        )
-    for message in await service.store.list_messages(thread_id):
-        if any(r.kind == "improve" and r.state == "pending" for r in message.requests):
-            return None, (
-                "A change to the service's code from this conversation is still "
-                "waiting for approval above; approve or decline that one first."
-            )
     return None, None
 
 
@@ -1987,6 +2019,8 @@ async def _start_improve(
     request: str,
     thread_id: str,
     history: list[Any],
+    *,
+    request_id: str | None = None,
 ) -> str:
     """Start the ``self_improve`` playbook for an approved request; returns the id
     the jobs API opens it by. Its context is what people wrote in the conversation,
@@ -2000,6 +2034,7 @@ async def _start_improve(
         suffix = f" [attached: {', '.join(names)}]" if names else ""
         lines.append(f"{m.author or asked_by}: {(m.text + suffix).strip()}")
     context = "\n".join(lines)
+    rid = request_id or new_id("req")
     event = Event(
         kind=EventKind.DASHBOARD_COMMAND,
         payload={
@@ -2009,7 +2044,7 @@ async def _start_improve(
             "approved_by": approved_by,
             "thread_id": thread_id,
             "context": context[-8000:],
-            "request_id": f"{thread_id}:{service.clock.now().timestamp()}",
+            "request_id": f"{thread_id}:{rid}",
         },
         source="chat",
     )
@@ -2349,10 +2384,16 @@ async def _chat_assign(
                     language=lang,
                 )
                 if prof and prof.feishu_open_id:
-                    try:
-                        await service.a.feishu.send_user_card(prof.feishu_open_id, card)
-                    except Exception:
-                        pass
+                    u_prefs = parse_feishu_user_prefs(
+                        await service.store.get_state(feishu_user_prefs_key(lg))
+                    )
+                    if allows_notification(u_prefs, "assign"):
+                        try:
+                            await service.a.feishu.send_user_card(
+                                prof.feishu_open_id, card
+                            )
+                        except Exception:
+                            pass
                 try:
                     await service.a.feishu.send_card(card, chat_id=chat_id)
                 except Exception:
@@ -2425,11 +2466,17 @@ async def _chat_assign(
             )
             sent_one = False
             if prof and prof.feishu_open_id:
-                try:
-                    if await service.a.feishu.send_user_card(prof.feishu_open_id, card):
-                        sent_one = True
-                except Exception:
-                    pass
+                u_prefs = parse_feishu_user_prefs(
+                    await service.store.get_state(feishu_user_prefs_key(lg))
+                )
+                if allows_notification(u_prefs, "assign"):
+                    try:
+                        if await service.a.feishu.send_user_card(
+                            prof.feishu_open_id, card
+                        ):
+                            sent_one = True
+                    except Exception:
+                        pass
             try:
                 if await service.a.feishu.send_card(card, chat_id=chat_id):
                     sent_one = True
@@ -2811,12 +2858,6 @@ async def apply_chat_proposals(
         )
     for p in answer.proposals:
         if p.kind == "improve":
-            if any(r.kind == "improve" for r in requests):
-                notes.append(
-                    "I asked for one change to the service's code at a time; "
-                    "the first request is below."
-                )
-                continue
             job, note = await _improve_request(service, p, thread_id)
             if job:
                 jobs.append(job)

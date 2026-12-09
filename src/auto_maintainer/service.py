@@ -510,6 +510,7 @@ class Service:
             standby=settings.standby,
             sandbox_repo=settings.sandbox_repo,
             base_url=settings.base_url,
+            owner=settings.owner,
             pack_skill_dirs=[],
             scratch_dir=settings.scratch_dir,
             code_repo=settings.code_repo,

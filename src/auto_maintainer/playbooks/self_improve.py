@@ -38,7 +38,7 @@ from ..domain.agents import AgentTask, TaskKind
 from ..domain.events import Event, EventKind
 from ..domain.ports import CommandResult
 from ..domain.profile import RepoProfile
-from ..domain.records import ChatMessage
+from ..domain.records import ChatMessage, JobStatus
 from ..domain.settings import (
     UV_OFFLINE_SYNC,
     effective_pypi_mirror,
@@ -127,8 +127,15 @@ class SelfImprove(Playbook):
         return f"self_improve:{event.payload.get('request_id') or event.id}"
 
     async def run(self, ctx: PlaybookContext, event: Event) -> PlaybookResult:
+        cmd_payload: dict[str, Any] = dict(event.payload)
+        if cmd_payload.get("command") != "improve":
+            for raw_ev in reversed(ctx.job.events or []):
+                p = raw_ev.get("payload") if isinstance(raw_ev, dict) else None
+                if isinstance(p, dict) and p.get("command") == "improve":
+                    cmd_payload = p
+                    break
         code_repo = ctx.service.code_repo
-        thread_id = event.payload.get("thread_id")
+        thread_id = cmd_payload.get("thread_id")
         if not code_repo:
             await _tell(
                 ctx,
@@ -136,9 +143,27 @@ class SelfImprove(Playbook):
                 "This service has no code repository configured (`code_repo` in local.yaml), so it cannot change its own code.",
             )
             return PlaybookResult(failed="no code repository is configured")
-        request = str(event.payload["request"]).strip()
-        by = event.payload.get("by")
-        approved_by = event.payload.get("approved_by")
+        # Run approved self-improvements sequentially without blocking worker slots.
+        # Break ties deterministically so two jobs claimed in the same tick never livelock:
+        # whichever was claimed first (or created first on equal lease) runs, later ones retry.
+        me = (
+            ctx.job.lease_until or ctx.job.created_at,
+            ctx.job.created_at,
+            ctx.job.id,
+        )
+        other_running = [
+            j
+            for j in await ctx.store.list_jobs([JobStatus.RUNNING], limit=100)
+            if j.playbook == "self_improve"
+            and j.id != ctx.job.id
+            and j.key != ctx.job.key
+            and (j.lease_until or j.created_at, j.created_at, j.id) < me
+        ]
+        if other_running:
+            return PlaybookResult(retry_after=15)
+        request = str(cmd_payload["request"]).strip()
+        by = cmd_payload.get("by")
+        approved_by = cmd_payload.get("approved_by")
         # The request a maintainer of the code repository approved, the asker's own
         # messages, and the service's own code: nothing from outside the team, so a
         # bypass the agent's settings allow applies.
@@ -157,7 +182,7 @@ class SelfImprove(Playbook):
             work = await ctx.ask(
                 AgentTask(
                     kind=TaskKind.SELF_IMPROVE,
-                    prompt=_prompt(request, by, event.payload.get("context") or ""),
+                    prompt=_prompt(request, by, cmd_payload.get("context") or ""),
                     workdir=path,
                     mode="workspace_write",
                     repo=code_repo,

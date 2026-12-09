@@ -25,7 +25,7 @@ import { MyMachinesSection } from "../myMachines";
 import { MyNotesSection } from "../personNotes";
 import { ApiForm, ApiSummary, modelsFor, PROTOCOLS } from "../providerForm";
 import { ForgesCard } from "../forgeSetup";
-import { FeishuSettingsCard } from "../mainlines";
+import { FeishuSettingsCard, MyFeishuSettingsCard } from "../mainlines";
 import { OwnerCard } from "../ownerCard";
 import { NamesCard } from "../aliases";
 import { PeopleUsageTab } from "../tokenLimits";
@@ -69,6 +69,7 @@ export default function SettingsPage() {
     { id: "routing", label: t("Task routing") },
     { id: "usage", label: t("Usage") },
     { id: "labs", label: t("Test machines"), count: view.data?.labs.length },
+    { id: "feishu", label: t("Feishu") },
     { id: "system", label: t("System") },
     { id: "file", label: t("Settings file") },
   ];
@@ -171,10 +172,15 @@ export default function SettingsPage() {
           <MyMachinesSection />
         </div>
       )}
+      {tab === "feishu" && (
+        <div className="stack" style={{ gap: 16 }}>
+          <MyFeishuSettingsCard />
+          <FeishuSettingsCard />
+        </div>
+      )}
       {tab === "system" && (
         <div className="stack" style={{ gap: 16 }}>
           <SystemTab v={v} ask={ask} />
-          <FeishuSettingsCard />
           <NamesCard />
           <OwnerCard />
           <ForgesCard canChange={v.access.allowed} />
