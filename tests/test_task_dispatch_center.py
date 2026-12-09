@@ -1386,3 +1386,288 @@ async def test_chat_lightweight_quick_model_and_smart_escalation(
         assert seen_budgets == ["normal"]
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_access_centralized_person_profile_and_feishu_sync(
+    tmp_path: Path,
+) -> None:
+    """People & permissions (/api/access) is the single place to edit Feishu ID,
+    review capacity, OOO, review exclusion, and sync Feishu group members."""
+    h = await Harness.create(tmp_path)
+    try:
+        h.service.settings.code_repo = REPO
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.forge.set_permission(REPO, "alice", Permission.WRITE)
+        h.feishu.app_configured = True
+        h.feishu.chat_members["oc_all"] = [
+            {"open_id": "ou_alice", "name": "Alice"},
+        ]
+        h.feishu.user_info["ou_alice"] = {
+            "open_id": "ou_alice",
+            "email": "alice@company.com",
+            "name": "Alice",
+        }
+        pr = _pr(99, "feat: test", author="alice")
+        await h.store.save_snapshot(pr)
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+
+        # 1. alice can edit her own profile on /api/access/people/alice/profile,
+        #    cannot edit maria's profile (403)
+        async with _client(app, "alice") as c_alice:
+            ok_self = await c_alice.put(
+                "/api/access/people/alice/profile",
+                json={
+                    "feishu_open_id": "alice@company.com",
+                    "weekly_review_cap": 8,
+                    "weekly_owner_cap": 3,
+                    "exclude_from_review": True,
+                    "exclude_reason": "On sprint duty",
+                },
+            )
+            assert ok_self.status_code == 200, ok_self.text
+            assert ok_self.json()["profile"]["feishu_open_id"] == "alice@company.com"
+            assert ok_self.json()["profile"]["exclude_from_review"] is True
+
+            me = await c_alice.get("/api/access/me")
+            assert me.status_code == 200
+            assert me.json()["profile"]["feishu_open_id"] == "alice@company.com"
+
+            deny_other = await c_alice.put(
+                "/api/access/people/maria/profile",
+                json={"feishu_open_id": "spoof@company.com"},
+            )
+            assert deny_other.status_code == 403
+
+        # 2. Owner maria sees everyone's profile in /api/access/people and can sync Feishu group IDs
+        async with _client(app, "maria") as c_maria:
+            sync_r = await c_maria.post(
+                "/api/access/feishu-sync-members",
+                json={"chat_id": "oc_all"},
+            )
+            assert sync_r.status_code == 200, sync_r.text
+            assert any(m["login"] == "alice" for m in sync_r.json()["matched"])
+
+            ppl = await c_maria.get("/api/access/people")
+            assert ppl.status_code == 200
+            by_login = {p["login"]: p for p in ppl.json()}
+            assert by_login["alice"]["profile"]["feishu_open_id"] == "ou_alice"
+            assert by_login["alice"]["profile"]["exclude_from_review"] is True
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_feishu_bot_all_message_types_forward_post_card_quote_and_attachments(
+    tmp_path: Path,
+) -> None:
+    """Feishu bot handles merge_forward chat logs, rich post (with links & images),
+    interactive cards, quoted parent messages, share_chat, and image/file attachments."""
+    import json
+
+    from auto_maintainer.web.feishu_bot import extract_feishu_message_content
+
+    # Pure extraction unit checks for post, interactive card, share_chat
+    post_txt, post_res = extract_feishu_message_content(
+        "post",
+        json.dumps(
+            {
+                "title": "版本讨论",
+                "content": [
+                    [
+                        {"tag": "text", "text": "请优先看 "},
+                        {
+                            "tag": "a",
+                            "text": "PR #1966",
+                            "href": "https://github.com/acme/widget/pull/1966",
+                        },
+                        {"tag": "img", "image_key": "img_post_1"},
+                    ]
+                ],
+            }
+        ),
+        message_id="om_post",
+    )
+    assert "版本讨论" in post_txt and "PR #1966" in post_txt
+    assert len(post_res) == 1 and post_res[0]["file_key"] == "img_post_1"
+
+    card_txt, _ = extract_feishu_message_content(
+        "interactive",
+        json.dumps(
+            {
+                "title": "每日进展简报",
+                "elements": [
+                    [{"tag": "text", "text": "PR #1952 就绪待合入"}],
+                ],
+            }
+        ),
+    )
+    assert "每日进展简报" in card_txt and "PR #1952" in card_txt
+
+    share_txt, _ = extract_feishu_message_content(
+        "share_chat", json.dumps({"chat_id": "oc_shared_99"})
+    )
+    assert "oc_shared_99" in share_txt
+
+    h = await Harness.create(tmp_path)
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+        h.feishu.webhook_configured = True
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+        h.feishu.user_info["ou_alice"] = {
+            "open_id": "ou_alice",
+            "name": "Alice",
+            "email": "alice@company.com",
+        }
+        h.feishu.user_info["ou_bob"] = {
+            "open_id": "ou_bob",
+            "name": "Bob",
+            "email": "bob@company.com",
+        }
+
+        # 1. Seed a merge_forward message containing text + image child messages
+        h.feishu.messages["om_fwd_1"] = [
+            {
+                "message_id": "om_fwd_1",
+                "msg_type": "merge_forward",
+                "body": {"content": '{"text":"Merged and Forwarded Message"}'},
+            },
+            {
+                "message_id": "om_child_1",
+                "msg_type": "text",
+                "create_time": "1733731200000",
+                "sender": {"id": "ou_alice", "sender_type": "user"},
+                "body": {
+                    "content": json.dumps({"text": "PR #1966 急需合入，谁能帮看？"})
+                },
+            },
+            {
+                "message_id": "om_child_2",
+                "msg_type": "image",
+                "create_time": "1733731260000",
+                "sender": {"id": "ou_bob", "sender_type": "user"},
+                "body": {"content": json.dumps({"image_key": "img_ci_err"})},
+            },
+        ]
+        h.feishu.resources[("om_child_2", "img_ci_err")] = (
+            b"\x89PNG\r\n\x1a\nfake_png_bytes",
+            "image/png",
+        )
+
+        # 2. Seed a quoted parent message
+        h.feishu.messages["om_parent_card"] = [
+            {
+                "message_id": "om_parent_card",
+                "msg_type": "interactive",
+                "sender": {"id": "cli_bot", "sender_type": "app"},
+                "body": {
+                    "content": json.dumps(
+                        {
+                            "title": "待办提醒",
+                            "elements": [
+                                [{"tag": "text", "text": "PR #1952 已通过 CI"}]
+                            ],
+                        }
+                    )
+                },
+            }
+        ]
+
+        seen_prompts: list[str] = []
+        seen_ref_dirs: list[list[Any]] = []
+
+        def _capture(task: Any) -> AgentResult:
+            seen_prompts.append(task.prompt)
+            seen_ref_dirs.append(list(task.reference_dirs))
+            return AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={"reply": "已看到转发的群聊记录和截图。", "proposals": []},
+            )
+
+        h.runner.on(TaskKind.CHAT, _capture)
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+
+        # Forwarded group chat history (merge_forward) is expanded & image saved to reference_dirs
+        res_fwd = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_fwd_1",
+            chat_id="oc_dm_maria",
+            sender_open_id="ou_maria",
+            chat_type="p2p",
+            message_type="merge_forward",
+            raw_content='{"text":"Merged and Forwarded Message"}',
+        )
+        assert res_fwd["ok"] is True
+        assert "PR #1966 急需合入" in seen_prompts[-1]
+        assert "Alice" in seen_prompts[-1]
+        assert len(seen_ref_dirs[-1]) == 1
+        assert "attached file:" in seen_prompts[-1]
+
+        # Reply quoting a previous interactive card carries the quoted card's content
+        res_quote = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_reply_1",
+            chat_id="oc_dm_maria",
+            sender_open_id="ou_maria",
+            chat_type="p2p",
+            message_type="text",
+            raw_content=json.dumps({"text": "把这个加入合并队列"}),
+            parent_id="om_parent_card",
+        )
+        assert res_quote["ok"] is True
+        assert "PR #1952 已通过 CI" in seen_prompts[-1]
+        assert "把这个加入合并队列" in seen_prompts[-1]
+
+        # Unreadable merge_forward (e.g. missing im:message:readonly) gives actionable scope guidance
+        res_unreadable = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_fwd_empty",
+            chat_id="oc_dm_maria",
+            sender_open_id="ou_maria",
+            chat_type="p2p",
+            message_type="merge_forward",
+            raw_content='{"text":"Merged and Forwarded Message"}',
+        )
+        assert res_unreadable["ok"] is False
+        assert res_unreadable["reason"] == "merge_forward unreadable"
+        last_card_md = h.feishu.replied_messages[-1][1]["elements"][0]["content"]
+        assert "im:message:readonly" in last_card_md
+
+        # Webhook endpoint accepts non-text (merge_forward) in p2p DM instead of ignoring it
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            wh = await client.post(
+                "/webhooks/feishu",
+                json={
+                    "header": {
+                        "event_id": "evt_fwd_wh_1",
+                        "event_type": "im.message.receive_v1",
+                    },
+                    "event": {
+                        "sender": {
+                            "sender_type": "user",
+                            "sender_id": {"open_id": "ou_maria"},
+                        },
+                        "message": {
+                            "message_id": "om_fwd_1",
+                            "chat_id": "oc_dm_maria",
+                            "chat_type": "p2p",
+                            "message_type": "merge_forward",
+                            "content": '{"text":"Merged and Forwarded Message"}',
+                        },
+                    },
+                },
+            )
+            assert wh.status_code == 200
+            assert wh.json()["accepted"] is True
+    finally:
+        await h.close()

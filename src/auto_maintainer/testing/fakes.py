@@ -1429,6 +1429,8 @@ class FakeFeishu:
         self.replied_messages: list[tuple[str, dict[str, Any]]] = []
         self.user_info: dict[str, dict[str, str]] = {}
         self.chat_members: dict[str, list[dict[str, str]]] = {}
+        self.messages: dict[str, list[dict[str, Any]]] = {}
+        self.resources: dict[tuple[str, str], tuple[bytes, str]] = {}
         self.doc_writebacks: dict[str, dict[str, Any]] = {}
 
     async def status(self) -> dict[str, Any]:
@@ -1481,6 +1483,23 @@ class FakeFeishu:
 
     async def list_chat_members(self, chat_id: str) -> list[dict[str, str]]:
         return [dict(m) for m in self.chat_members.get(chat_id, [])]
+
+    async def get_message(self, message_id: str) -> list[dict[str, Any]]:
+        return [dict(m) for m in self.messages.get(message_id, [])]
+
+    async def download_message_resource(
+        self,
+        message_id: str,
+        file_key: str,
+        *,
+        resource_type: str = "image",
+        max_bytes: int = 10 * 1024 * 1024,
+    ) -> tuple[bytes, str] | None:
+        del resource_type
+        got = self.resources.get((message_id, file_key))
+        if got is None or len(got[0]) > max_bytes:
+            return None
+        return got
 
     async def write_doc_feedback(
         self,

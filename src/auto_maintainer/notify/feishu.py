@@ -931,3 +931,56 @@ class FeishuClient:
                 break
             page_token = str(data["page_token"])
         return members
+
+    async def get_message(self, message_id: str) -> list[dict[str, Any]]:
+        """Fetch a Feishu message by id. For ``merge_forward`` messages, Feishu
+        returns the container plus all forwarded child messages in ``items``."""
+        mid = (message_id or "").strip()
+        if not mid:
+            return []
+        try:
+            data = await self._get(
+                f"/im/v1/messages/{mid}",
+                params={"user_id_type": "open_id"},
+            )
+            items = data.get("items") if isinstance(data, dict) else None
+            if isinstance(items, list):
+                return [it for it in items if isinstance(it, dict)]
+            return []
+        except Exception:
+            return []
+
+    async def download_message_resource(
+        self,
+        message_id: str,
+        file_key: str,
+        *,
+        resource_type: str = "image",
+        max_bytes: int = 10 * 1024 * 1024,
+    ) -> tuple[bytes, str] | None:
+        """Download an image or file attachment from a Feishu message (capped at ``max_bytes``)."""
+        mid = (message_id or "").strip()
+        fkey = (file_key or "").strip()
+        if not mid or not fkey:
+            return None
+        rtype = "file" if resource_type == "file" else "image"
+        try:
+            token = await self._tenant_token()
+            resp = await self._client.get(
+                f"{self._base_url}/im/v1/messages/{mid}/resources/{fkey}",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"type": rtype},
+            )
+            if resp.status_code != 200:
+                return None
+            raw = resp.content
+            if not raw or len(raw) > max_bytes:
+                return None
+            ctype = resp.headers.get("content-type", "").split(";", 1)[
+                0
+            ].strip().lower() or (
+                "image/png" if rtype == "image" else "application/octet-stream"
+            )
+            return raw, ctype
+        except Exception:
+            return None

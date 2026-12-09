@@ -626,6 +626,7 @@ export const FEISHU_SCOPES_JSON = JSON.stringify(
         "bitable:app",
         "sheets:spreadsheet",
         "im:message:send_as_bot",
+        "im:message:readonly",
         "im:message.p2p_msg:readonly",
         "im:message.group_at_msg:readonly",
         "im:chat.members:read",
@@ -1191,7 +1192,7 @@ export function FeishuOnboardingGuide({
                 <div className="stack tax-grow" style={{ gap: 8 }}>
                   <strong>{t("Optional: enable two-way Feishu bot chat (1-on-1 DM or @bot in group)")}</strong>
                   <span className="small muted">
-                    {t("In Feishu Open Platform → Events & Callbacks → Request URL, set the callback below (disable Encrypt Key), subscribe to im.message.receive_v1. First-time users get a 1-click GitHub binding link right in Feishu, and maintainers can sync group members in PR Assignment:")}
+                    {t("In Feishu Open Platform → Events & Callbacks → Request URL, set the callback below (disable Encrypt Key), subscribe to im.message.receive_v1. First-time users get a 1-click GitHub binding link right in Feishu, and admins can manage or sync Feishu identities in People & permissions:")}
                   </span>
                   <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                     <code className="feishu-code" style={{ padding: "4px 8px" }}>

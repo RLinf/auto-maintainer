@@ -40,8 +40,12 @@ from ..domain.access import (
     dump_access,
     parse_access,
 )
+from ..domain.dispatch import MemberDispatchProfile
+from ..domain.records import AuditEntry
+from ..playbooks.dispatch_plan import load_digest_config
 from .api import access_of, permissions_of, service_of, shows_owner
 from .auth import User, current_user
+from .feishu_bot import sync_feishu_chat_members
 
 
 class AccessBody(BaseModel):
@@ -51,6 +55,82 @@ class AccessBody(BaseModel):
     text: str | None = Field(default=None, max_length=200_000)
     config: dict[str, Any] | None = None
     title: str = Field(default="access: update", max_length=200)
+
+
+class PersonProfileBody(BaseModel):
+    """Unified person-level Feishu identity, review capacity, OOO, and exclusion settings."""
+
+    feishu_open_id: str = Field(default="", max_length=120)
+    weekly_review_cap: int = Field(default=6, ge=0, le=50)
+    weekly_owner_cap: int = Field(default=4, ge=0, le=50)
+    ooo_until: str | None = Field(default=None, max_length=20)
+    ooo_note: str = Field(default="", max_length=200)
+    focus_areas: list[str] = Field(default_factory=list, max_length=20)
+    exclude_from_review: bool = False
+    exclude_reason: str = Field(default="", max_length=120)
+    repo: str | None = None
+
+
+class AccessSyncFeishuBody(BaseModel):
+    chat_id: str = Field(default="", max_length=120)
+
+
+def _merge_profiles(profiles: list[MemberDispatchProfile]) -> dict[str, Any]:
+    """Merge per-repo dispatch profiles for one login into a single person view."""
+    if not profiles:
+        return {
+            "feishu_open_id": "",
+            "weekly_review_cap": 6,
+            "weekly_owner_cap": 4,
+            "ooo_until": None,
+            "ooo_note": "",
+            "focus_areas": [],
+            "exclude_from_review": False,
+            "exclude_reason": "",
+        }
+    feishu_id = ""
+    for p in profiles:
+        val = (p.feishu_open_id or "").strip()
+        if val.lower().startswith("ou_"):
+            feishu_id = val
+            break
+        if val and not feishu_id:
+            feishu_id = val
+    ooo_until = next((p.ooo_until for p in profiles if p.ooo_until), None)
+    ooo_note = next((p.ooo_note for p in profiles if p.ooo_note), "")
+    excluded = any(p.exclude_from_review for p in profiles)
+    exclude_reason = next((p.exclude_reason for p in profiles if p.exclude_reason), "")
+    areas: list[str] = []
+    seen_a: set[str] = set()
+    for p in profiles:
+        for a in p.focus_areas:
+            low = a.strip().lower()
+            if low and low not in seen_a:
+                seen_a.add(low)
+                areas.append(a.strip())
+    newest = max(
+        profiles, key=lambda p: p.updated_at.timestamp() if p.updated_at else 0
+    )
+    return {
+        "feishu_open_id": feishu_id,
+        "weekly_review_cap": newest.weekly_review_cap,
+        "weekly_owner_cap": newest.weekly_owner_cap,
+        "ooo_until": ooo_until,
+        "ooo_note": ooo_note,
+        "focus_areas": areas,
+        "exclude_from_review": excluded,
+        "exclude_reason": exclude_reason,
+    }
+
+
+async def _feishu_ready(service: Any) -> bool:
+    if service.a.feishu is None:
+        return False
+    try:
+        st = await service.a.feishu.status()
+        return bool(st.get("app_configured") or st.get("webhook_configured"))
+    except Exception:
+        return False
 
 
 def dump_yaml(data: dict[str, Any]) -> str:
@@ -132,12 +212,21 @@ def build_router() -> APIRouter:
                 )
                 repos.append(_effective(effective, arming_who=arming_who))
         owner = (await shows_owner(service, user.login)).allowed
+        my_profiles: list[MemberDispatchProfile] = []
+        for record in await service.store.list_repos():
+            if not record.active:
+                continue
+            for p in await service.store.list_member_dispatch(record.repo):
+                if p.login.lower() == user.login.lower():
+                    my_profiles.append(p)
         return {
             "login": user.login,
             "owner": owner,
             "admin": service.access.is_admin(user.login),
             "manages": owner or service.access.is_admin(user.login),
             "repos": repos,
+            "profile": _merge_profiles(my_profiles),
+            "feishu_configured": await _feishu_ready(service),
             **_catalog(),
         }
 
@@ -180,6 +269,15 @@ def build_router() -> APIRouter:
                     "merge_enabled": bool(profile and profile.merge.enabled),
                 }
             )
+        default_chat_id = ""
+        for record in await service.store.list_repos():
+            if not record.active:
+                continue
+            dcfg = await load_digest_config(service.store, record.repo)
+            cid = str(dcfg.get("chat_id") or "").strip()
+            if cid:
+                default_chat_id = cid
+                break
         return {
             "path": ACCESS_PATH,
             "text": await service.a.memory.read_text(ACCESS_PATH) or "",
@@ -190,6 +288,8 @@ def build_router() -> APIRouter:
             "repos": repos,
             "agents": sorted(getattr(service.a.agents, "runtimes", {}) or {}),
             "machines": sorted(n for n, m in service.machines.items() if not m.owner),
+            "feishu_configured": await _feishu_ready(service),
+            "default_feishu_chat_id": default_chat_id,
             **_catalog(),
         }
 
@@ -204,9 +304,13 @@ def build_router() -> APIRouter:
         served = [r.repo for r in await service.store.list_repos()]
         signed = {lg.lower(): lg for lg in await service.a.user_tokens.logins()}
         known: dict[str, str] = dict(signed)
+        profiles_by_login: dict[str, list[MemberDispatchProfile]] = {}
         for repo in served:
             for login in await service.governance.members_of(repo):
                 known.setdefault(login.lower(), login)
+            for prof in await service.store.list_member_dispatch(repo):
+                known.setdefault(prof.login.lower(), prof.login)
+                profiles_by_login.setdefault(prof.login.lower(), []).append(prof)
         for login in [*service.access.people, *service.access.admins]:
             known.setdefault(login.lower(), login)
         logins = sorted(known.values(), key=str.lower)
@@ -232,6 +336,9 @@ def build_router() -> APIRouter:
                     "signed_in": login.lower() in signed,
                     "admin": service.access.is_admin(login),
                     "set": person.model_dump(mode="json") if person else None,
+                    "profile": _merge_profiles(
+                        profiles_by_login.get(login.lower(), [])
+                    ),
                     "repos": {
                         e.repo: {
                             "role": e.role,
@@ -277,6 +384,119 @@ def build_router() -> APIRouter:
             "state": change.state,
             "applied": service.access_problem is None and change.state == "merged",
             "reason": decision.reason,
+        }
+
+    @r.put("/people/{login}/profile")
+    async def save_person_profile(
+        request: Request,
+        login: str,
+        body: PersonProfileBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Save a person's unified Feishu identity, review capacity, OOO, and exclusion."""
+        service = service_of(request)
+        target = login.strip().lstrip("@")
+        if not target:
+            raise HTTPException(400, "login is required")
+        is_self = user.login.lower() == target.lower()
+        if not is_self:
+            owner = (await shows_owner(service, user.login)).allowed
+            if not (owner or service.access.is_admin(user.login)):
+                raise HTTPException(
+                    403,
+                    "only the person themselves, the owner, or a service admin may edit this profile",
+                )
+
+        if body.repo:
+            target_repos = [body.repo.strip()]
+        else:
+            target_repos = [
+                r.repo for r in await service.store.list_repos() if r.active
+            ]
+        now = service.a.clock.now()
+        saved: list[MemberDispatchProfile] = []
+        for repo in target_repos:
+            prof = MemberDispatchProfile(
+                repo=repo,
+                login=target,
+                weekly_review_cap=body.weekly_review_cap,
+                weekly_owner_cap=body.weekly_owner_cap,
+                ooo_until=(body.ooo_until or "").strip() or None,
+                ooo_note=body.ooo_note.strip(),
+                focus_areas=[a.strip() for a in body.focus_areas if a.strip()],
+                feishu_open_id=body.feishu_open_id.strip(),
+                exclude_from_review=body.exclude_from_review,
+                exclude_reason=body.exclude_reason.strip(),
+                updated_by=user.login,
+                updated_at=now,
+            )
+            await service.store.save_member_dispatch(prof)
+            saved.append(prof)
+
+        await service.store.add_audit(
+            AuditEntry(
+                kind="people_profile",
+                repo=target_repos[0] if len(target_repos) == 1 else None,
+                actor=user.login,
+                summary=f"updated person profile for @{target} across {len(target_repos)} repo(s)",
+                data={
+                    "login": target,
+                    "repos": target_repos,
+                    "exclude_from_review": body.exclude_from_review,
+                    "feishu_bound": bool(body.feishu_open_id.strip()),
+                },
+            )
+        )
+        return {
+            "login": target,
+            "repos_updated": len(target_repos),
+            "profile": _merge_profiles(saved),
+        }
+
+    @r.post("/feishu-sync-members")
+    async def sync_feishu_members_global(
+        request: Request,
+        body: AccessSyncFeishuBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Auto-match recognizable Feishu group members across all active repositories."""
+        service = await _manager(request, user)
+        if service.a.feishu is None:
+            raise HTTPException(409, "Feishu adapter is not enabled on this host")
+        active_repos = [r.repo for r in await service.store.list_repos() if r.active]
+        chat_id = body.chat_id.strip()
+        if not chat_id:
+            for repo in active_repos:
+                dcfg = await load_digest_config(service.store, repo)
+                cid = str(dcfg.get("chat_id") or "").strip()
+                if cid:
+                    chat_id = cid
+                    break
+        if not chat_id:
+            raise HTTPException(
+                400,
+                "Provide a Feishu group chat_id (oc_...) where the app bot is a member.",
+            )
+        matched_by_login: dict[str, dict[str, str]] = {}
+        unmatched_by_oid: dict[str, dict[str, str]] = {}
+        already_bound = 0
+        total_members = 0
+        for repo in active_repos:
+            res = await sync_feishu_chat_members(
+                service, repo, chat_id, actor=user.login
+            )
+            total_members = max(total_members, int(res.get("total_members", 0)))
+            already_bound = max(already_bound, int(res.get("already_bound", 0)))
+            for m in res.get("matched") or []:
+                matched_by_login[m["login"].lower()] = m
+            for u in res.get("unmatched") or []:
+                unmatched_by_oid[u["open_id"]] = u
+        return {
+            "matched": list(matched_by_login.values()),
+            "already_bound": already_bound,
+            "unmatched": list(unmatched_by_oid.values()),
+            "total_members": total_members,
+            "repos_synced": len(active_repos),
         }
 
     return r

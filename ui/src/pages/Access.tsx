@@ -7,7 +7,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { Person } from "../avatar";
 import { Empty, ErrorBox, PageHead, Section, useAct } from "../components";
@@ -59,12 +59,25 @@ interface Effective {
   limits: Limits;
 }
 
+interface PersonProfile {
+  feishu_open_id: string;
+  weekly_review_cap: number;
+  weekly_owner_cap: number;
+  ooo_until: string | null;
+  ooo_note: string;
+  focus_areas: string[];
+  exclude_from_review: boolean;
+  exclude_reason: string;
+}
+
 interface Mine extends Catalog {
   login: string;
   owner: boolean;
   admin: boolean;
   manages: boolean;
   repos: Effective[];
+  profile?: PersonProfile;
+  feishu_configured?: boolean;
 }
 
 interface PeopleRoleRow {
@@ -86,6 +99,8 @@ interface AccessView extends Catalog {
   repos: { repo: string; people_roles: PeopleRoleRow[]; arming_who?: string; merge_enabled?: boolean }[];
   agents: string[];
   machines: string[];
+  feishu_configured?: boolean;
+  default_feishu_chat_id?: string;
 }
 
 interface PersonRepoAccess {
@@ -102,6 +117,7 @@ interface PersonRow {
   signed_in: boolean;
   admin: boolean;
   set: PersonAccess | null;
+  profile?: PersonProfile;
   repos: Record<string, PersonRepoAccess>;
 }
 
@@ -225,6 +241,7 @@ export default function AccessPage() {
       ) : (
         <div className="stack" style={{ gap: 18 }}>
           <YourPermissions mine={mine.data} />
+          <MyProfileSection mine={mine.data} />
           {mine.data.manages && <Manage />}
         </div>
       )}
@@ -330,6 +347,181 @@ function LimitLine({ limits }: { limits: Limits }) {
   );
 }
 
+function MyProfileSection({ mine }: { mine: Mine }) {
+  const t = useT();
+  const profile: PersonProfile = mine.profile ?? {
+    feishu_open_id: "",
+    weekly_review_cap: 6,
+    weekly_owner_cap: 4,
+    ooo_until: null,
+    ooo_note: "",
+    focus_areas: [],
+    exclude_from_review: false,
+    exclude_reason: "",
+  };
+  return (
+    <Section
+      title={t("My Feishu identity & review settings")}
+      collapsible
+      defaultCollapsed={Boolean(profile.feishu_open_id)}
+      storageKey="am.access.my_profile"
+      aside={
+        profile.feishu_open_id ? (
+          <span className="pill status-ok" title={profile.feishu_open_id}>
+            Feishu ✓
+          </span>
+        ) : (
+          <span className="pill">{t("Feishu not linked")}</span>
+        )
+      }
+    >
+      <PersonProfileForm login={mine.login} profile={profile} />
+    </Section>
+  );
+}
+
+function PersonProfileForm({ login, profile }: { login: string; profile: PersonProfile }) {
+  const t = useT();
+  const toast = useToast();
+  const [feishuId, setFeishuId] = useState(profile.feishu_open_id ?? "");
+  const [revCap, setRevCap] = useState(profile.weekly_review_cap ?? 6);
+  const [ownCap, setOwnCap] = useState(profile.weekly_owner_cap ?? 4);
+  const [oooUntil, setOooUntil] = useState(profile.ooo_until ?? "");
+  const [oooNote, setOooNote] = useState(profile.ooo_note ?? "");
+  const [focus, setFocus] = useState((profile.focus_areas ?? []).join(", "));
+  const [excludeReview, setExcludeReview] = useState(Boolean(profile.exclude_from_review));
+  const [excludeReason, setExcludeReason] = useState(profile.exclude_reason ?? "");
+
+  useEffect(() => {
+    setFeishuId(profile.feishu_open_id ?? "");
+    setRevCap(profile.weekly_review_cap ?? 6);
+    setOwnCap(profile.weekly_owner_cap ?? 4);
+    setOooUntil(profile.ooo_until ?? "");
+    setOooNote(profile.ooo_note ?? "");
+    setFocus((profile.focus_areas ?? []).join(", "));
+    setExcludeReview(Boolean(profile.exclude_from_review));
+    setExcludeReason(profile.exclude_reason ?? "");
+  }, [login, profile.feishu_open_id, profile.weekly_review_cap, profile.weekly_owner_cap, profile.ooo_until, profile.ooo_note, profile.exclude_from_review, profile.exclude_reason, (profile.focus_areas ?? []).join(",")]);
+
+  const saveProfile = useAct(
+    (payload: PersonProfile) => api.put(`/api/access/people/${encodeURIComponent(login)}/profile`, payload),
+    [["access"], ["dispatch"]],
+  );
+
+  return (
+    <div className="stack" style={{ gap: 10 }}>
+      <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
+        <label className="stack small" style={{ gap: 4, flex: "1 1 220px" }}>
+          <span className="muted">{t("Feishu ID (email or open_id)")}</span>
+          <input
+            value={feishuId}
+            placeholder="name@company.com / ou_..."
+            onChange={(e) => setFeishuId(e.target.value)}
+          />
+        </label>
+        <label className="stack small" style={{ gap: 4 }}>
+          <span className="muted">{t("Weekly review cap")}</span>
+          <input
+            type="number"
+            min={0}
+            max={50}
+            style={{ width: 92 }}
+            value={revCap}
+            onChange={(e) => setRevCap(Number(e.target.value) || 0)}
+          />
+        </label>
+        <label className="stack small" style={{ gap: 4 }}>
+          <span className="muted">{t("Weekly owner cap")}</span>
+          <input
+            type="number"
+            min={0}
+            max={50}
+            style={{ width: 92 }}
+            value={ownCap}
+            onChange={(e) => setOwnCap(Number(e.target.value) || 0)}
+          />
+        </label>
+        <label className="stack small" style={{ gap: 4 }}>
+          <span className="muted">{t("OOO until")}</span>
+          <input
+            type="date"
+            value={oooUntil}
+            onChange={(e) => setOooUntil(e.target.value)}
+          />
+        </label>
+      </div>
+      <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+        <label className="stack small" style={{ gap: 4, flex: "1 1 200px" }}>
+          <span className="muted">{t("Focus areas (comma-separated)")}</span>
+          <input
+            value={focus}
+            placeholder="envs, docs, models"
+            onChange={(e) => setFocus(e.target.value)}
+          />
+        </label>
+        <label className="stack small" style={{ gap: 4, flex: "1 1 180px" }}>
+          <span className="muted">{t("OOO note")}</span>
+          <input
+            value={oooNote}
+            placeholder={t("e.g. Conference / Vacation")}
+            onChange={(e) => setOooNote(e.target.value)}
+          />
+        </label>
+      </div>
+      <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+        <label className="row small" style={{ gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={excludeReview}
+            onChange={(e) => setExcludeReview(e.target.checked)}
+          />
+          {t("Exclude from PR review recommendations")}
+        </label>
+        {excludeReview && (
+          <input
+            style={{ flex: "1 1 180px" }}
+            value={excludeReason}
+            placeholder={t("e.g. Bot / PM / Non-reviewer")}
+            onChange={(e) => setExcludeReason(e.target.value)}
+          />
+        )}
+        <button
+          type="button"
+          className="primary sm right"
+          disabled={saveProfile.isPending}
+          onClick={() =>
+            saveProfile.mutate(
+              {
+                feishu_open_id: feishuId.trim(),
+                weekly_review_cap: revCap,
+                weekly_owner_cap: ownCap,
+                ooo_until: oooUntil.trim() || null,
+                ooo_note: oooNote.trim(),
+                focus_areas: focus
+                  .split(",")
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+                exclude_from_review: excludeReview,
+                exclude_reason: excludeReason.trim(),
+              },
+              {
+                onSuccess: () =>
+                  toast({
+                    title: `${t("Saved profile for")} @${login}`,
+                    icon: "check",
+                  }),
+              },
+            )
+          }
+        >
+          {saveProfile.isPending ? t("Saving…") : t("Save profile")}
+        </button>
+      </div>
+      <ErrorBox error={saveProfile.error} />
+    </div>
+  );
+}
+
 function Manage() {
   const t = useT();
   const toast = useToast();
@@ -391,21 +583,62 @@ interface DraftProps {
 
 function PeopleSection({ v, rows, loading, error, draft, setDraft }: DraftProps & { rows: PersonRow[]; loading: boolean; error: unknown }) {
   const t = useT();
+  const toast = useToast();
   const why = useWhy();
-  const [open, setOpen] = useState<string | null>(null);
+  const [params, setParams] = useSearchParams();
+  const [open, setOpen] = useState<string | null>(() => params.get("person"));
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncChatId, setSyncChatId] = useState(v.default_feishu_chat_id ?? "");
   const editor = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const p = params.get("person");
+    if (p && p !== open) setOpen(p);
+  }, [params]);
+
+  useEffect(() => {
+    if (v.default_feishu_chat_id && !syncChatId) {
+      setSyncChatId(v.default_feishu_chat_id);
+    }
+  }, [v.default_feishu_chat_id]);
+
   useEffect(() => {
     // Opened from anywhere in a long list: bring it into view.
     if (open) editor.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }, [open]);
+
+  const syncFeishu = useAct(
+    (chat_id: string) =>
+      api.post<{
+        matched: { login: string; open_id: string; name: string; via: string }[];
+        already_bound: number;
+        unmatched: { open_id: string; name: string }[];
+        total_members: number;
+        repos_synced: number;
+      }>("/api/access/feishu-sync-members", { chat_id }),
+    [["access"], ["dispatch"]],
+  );
+
+  const selectPerson = (login: string | null) => {
+    setOpen(login);
+    const next = new URLSearchParams(params);
+    if (login) next.set("person", login);
+    else next.delete("person");
+    setParams(next, { replace: true });
+  };
+
   const repos = v.repos;
   const list = useList<PersonRow>({
     rows,
     key: (p) => p.login,
-    search: (p) => `${p.login} ${Object.values(p.repos).map((r) => `${r.role ?? ""} ${r.github_permission ?? ""}`).join(" ")}`,
+    search: (p) =>
+      `${p.login} ${p.profile?.feishu_open_id ?? ""} ${Object.values(p.repos)
+        .map((r) => `${r.role ?? ""} ${r.github_permission ?? ""}`)
+        .join(" ")}`,
     facets: [
       { id: "role", label: t("Role"), values: (p) => Object.values(p.repos).map((r) => roleName(v, r.role) || t("no role")) },
       { id: "signed", label: t("Signed in"), values: (p) => (p.signed_in ? t("signed in") : t("not signed in")) },
+      { id: "feishu", label: t("Feishu"), values: (p) => (p.profile?.feishu_open_id ? t("Feishu linked") : t("Feishu not linked")) },
     ],
     sorts: [{ id: "login", label: t("Name"), value: (p) => p.login.toLowerCase() }],
     defaultSort: "login",
@@ -419,7 +652,7 @@ function PeopleSection({ v, rows, loading, error, draft, setDraft }: DraftProps 
       primary: true,
       sort: "login",
       cell: (p) => (
-        <span className="row" style={{ gap: 6 }}>
+        <span className="row" style={{ gap: 6, flexWrap: "wrap" }}>
           <Person login={p.login} />
           {p.admin && <span className="pill">{t("service admin")}</span>}
           {draft.people[p.login] && <span className="small muted">{t("set here")}</span>}
@@ -454,23 +687,106 @@ function PeopleSection({ v, rows, loading, error, draft, setDraft }: DraftProps 
         );
       },
     })),
-    { id: "signed", header: t("Signed in"), cell: (p) => (p.signed_in ? <Icon name="check" size={13} /> : <span className="muted">—</span>), width: 90 },
+    {
+      id: "feishu",
+      header: t("Feishu"),
+      width: 96,
+      cell: (p) =>
+        p.profile?.feishu_open_id ? (
+          <span className="pill status-ok" title={p.profile.feishu_open_id}>
+            ✓
+          </span>
+        ) : (
+          <span className="muted">—</span>
+        ),
+    },
+    {
+      id: "review_pref",
+      header: t("Review"),
+      width: 112,
+      cell: (p) => {
+        if (p.profile?.exclude_from_review) {
+          return (
+            <span className="pill" title={p.profile.exclude_reason || t("Excluded from PR review recommendations")}>
+              {t("Excluded")}
+            </span>
+          );
+        }
+        if (p.profile?.ooo_until) {
+          return (
+            <span className="pill status-warn" title={`${t("OOO until")} ${p.profile.ooo_until}`}>
+              {t("OOO")}
+            </span>
+          );
+        }
+        return <span className="small muted">{p.profile?.weekly_review_cap ?? 6}/wk</span>;
+      },
+    },
+    { id: "signed", header: t("Signed in"), cell: (p) => (p.signed_in ? <Icon name="check" size={13} /> : <span className="muted">—</span>), width: 84 },
   ];
   return (
     <Section
       title={t("People")}
-      hint={t("Everyone signed in, in a People record, or set here. Open a person to change their role or permissions.")}
-      aside={<AddPerson draft={draft} setDraft={setDraft} onAdd={setOpen} />}
+      hint={t("Everyone signed in, in a People record, or set here. Open a person to manage their roles, permissions, Feishu identity, capacity, and review eligibility.")}
+      aside={
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          {v.feishu_configured && (
+            <button type="button" className="sm ghost" onClick={() => setSyncOpen((x) => !x)}>
+              <Icon name="refresh" size={13} />
+              {t("Sync Feishu group IDs")}
+            </button>
+          )}
+          <AddPerson draft={draft} setDraft={setDraft} onAdd={selectPerson} />
+        </div>
+      }
     >
       <div className="stack" style={{ gap: 12 }}>
+        {syncOpen && v.feishu_configured && (
+          <div className="card row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center", padding: "10px 12px" }}>
+            <span className="small muted">{t("Feishu group chat_id")}:</span>
+            <input
+              className="mono"
+              style={{ flex: "1 1 200px" }}
+              value={syncChatId}
+              placeholder="oc_..."
+              onChange={(e) => setSyncChatId(e.target.value)}
+            />
+            <button
+              type="button"
+              className="primary sm"
+              disabled={syncFeishu.isPending || !syncChatId.trim()}
+              onClick={() =>
+                syncFeishu.mutate(syncChatId.trim(), {
+                  onSuccess: (res) => {
+                    toast({
+                      title:
+                        res.matched.length > 0
+                          ? `${t("Synced Feishu IDs")}: ${res.matched.map((m) => `@${m.login}`).join(", ")}`
+                          : t("No new Feishu members matched"),
+                      body: `${t("Already linked")}: ${res.already_bound} · ${t("Unmatched")}: ${res.unmatched.length}`,
+                      icon: res.matched.length > 0 ? "check" : "alert",
+                    });
+                    setSyncOpen(false);
+                  },
+                })
+              }
+            >
+              {syncFeishu.isPending ? t("Syncing…") : t("Sync now")}
+            </button>
+            <button type="button" className="ghost sm" onClick={() => setSyncOpen(false)}>
+              {t("Close")}
+            </button>
+            <ErrorBox error={syncFeishu.error} />
+          </div>
+        )}
         <ListToolbar list={list} placeholder={t("Search people")} />
         <ErrorBox error={error} />
         {open && (
           <div ref={editor} className="access-editor-wrap">
-            <PersonEditor v={v} login={open} row={rows.find((r) => r.login === open)} draft={draft} setDraft={setDraft} onClose={() => setOpen(null)} />
+            <PersonEditor v={v} login={open} row={rows.find((r) => r.login === open)} draft={draft} setDraft={setDraft} onClose={() => selectPerson(null)} />
           </div>
         )}
-        {loading ? <Skeleton rows={6} /> : <DataTable list={list} columns={columns} onOpen={(p) => setOpen(open === p.login ? null : p.login)} empty={<Empty>{t("Nobody yet.")}</Empty>} />}
+        {loading ? <Skeleton rows={6} /> : <DataTable list={list} columns={columns} onOpen={(p) => selectPerson(open === p.login ? null : p.login)} empty={<Empty>{t("Nobody yet.")}</Empty>} />}
       </div>
     </Section>
   );
@@ -634,6 +950,23 @@ function PersonEditor({ v, login, row, draft, setDraft, onClose }: DraftProps & 
         {t("Note")}
         <input value={person.note ?? ""} placeholder={t("Why, for the other admins")} onChange={(e) => set({ note: e.target.value })} />
       </label>
+      <hr style={{ border: 0, borderTop: "1px solid var(--border)", margin: "4px 0" }} />
+      <strong className="small">{t("Feishu identity, review capacity & OOO")}</strong>
+      <PersonProfileForm
+        login={login}
+        profile={
+          row?.profile ?? {
+            feishu_open_id: "",
+            weekly_review_cap: 6,
+            weekly_owner_cap: 4,
+            ooo_until: null,
+            ooo_note: "",
+            focus_areas: [],
+            exclude_from_review: false,
+            exclude_reason: "",
+          }
+        }
+      />
     </div>
   );
 }

@@ -235,17 +235,6 @@ export function DispatchTab({
     [["dispatch", repo], ["work"]],
   );
 
-  const syncMembersAct = useAct(
-    (chat_id: string) =>
-      api.post<{
-        matched: { login: string; open_id: string; name: string; via: string }[];
-        already_bound: number;
-        unmatched: { open_id: string; name: string }[];
-        total_members: number;
-      }>(`/api/repos/${repo}/dispatch/feishu-sync-members`, { chat_id }),
-    [["dispatch", repo]],
-  );
-
   const saveMember = useAct(
     (payload: {
       login: string;
@@ -1046,29 +1035,6 @@ export function DispatchTab({
                 {showExcluded ? t("Hide excluded") : `${t("Show excluded")} (${excludedCount})`}
               </button>
             )}
-            {data.can_configure && data.feishu_configured && data.digest_config.chat_id && (
-              <button
-                type="button"
-                className="ghost sm"
-                disabled={syncMembersAct.isPending}
-                onClick={() =>
-                  syncMembersAct.mutate(data.digest_config.chat_id, {
-                    onSuccess: (res) =>
-                      toast({
-                        title:
-                          res.matched.length > 0
-                            ? `${t("Synced Feishu IDs")}: ${res.matched.map((m) => `@${m.login}`).join(", ")}`
-                            : t("No new Feishu members matched"),
-                        body: `${t("Already linked")}: ${res.already_bound} · ${t("Unmatched")}: ${res.unmatched.length}`,
-                        icon: res.matched.length > 0 ? "check" : "alert",
-                      }),
-                  })
-                }
-              >
-                <Icon name="refresh" size={13} />
-                {syncMembersAct.isPending ? t("Syncing…") : t("Sync Feishu group IDs")}
-              </button>
-            )}
             {data.feishu_configured && hasFeishuContacts && (
               <button
                 type="button"
@@ -1080,6 +1046,10 @@ export function DispatchTab({
                 {feedbackAct.isPending ? t("Sending…") : t("Notify members on Feishu")}
               </button>
             )}
+            <Link to="/access" className="btn ghost sm">
+              <Icon name="users" size={13} />
+              {t("Manage people & Feishu IDs")} →
+            </Link>
           </div>
         }
       >
@@ -1183,21 +1153,20 @@ export function DispatchTab({
                         {isExcluded ? t("Allow review") : t("Exclude review")}
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className="ghost sm right"
-                      onClick={() => setEditingMember(w)}
+                    <Link
+                      to={`/access?person=${encodeURIComponent(w.login)}`}
+                      className="btn ghost sm right"
                     >
                       <Icon name="pencil" size={12} />
-                      {t("Capacity / OOO")}
-                    </button>
+                      {t("Manage in People")}
+                    </Link>
                   </div>
                 </div>
               );
             })}
           </div>
         )}
-        <ErrorBox error={saveMember.error || feedbackAct.error || syncMembersAct.error} />
+        <ErrorBox error={saveMember.error || feedbackAct.error} />
       </Section>
 
       {/* Unowned P0/P1 Issues Queue */}
