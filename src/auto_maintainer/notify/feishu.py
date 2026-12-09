@@ -251,6 +251,8 @@ class FeishuClient:
         self._token: str | None = None
         self._token_expires: float = 0.0
         self._token_key: tuple[str, str] | None = None
+        self._bot_info: dict[str, str] | None = None
+        self._bot_info_app_id: str | None = None
 
     async def _secret(self, name: str) -> str | None:
         if self._secrets is None:
@@ -338,6 +340,33 @@ class FeishuClient:
         self, path: str, *, params: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         return await self._request_json("GET", path, params=params)
+
+    async def bot_info(self) -> dict[str, str]:
+        """Return the Feishu app bot's own ``open_id`` and ``app_name`` (cached)."""
+        app_id = await self._secret(FEISHU_APP_ID)
+        if not app_id:
+            return {}
+        if self._bot_info is not None and self._bot_info_app_id == app_id:
+            return dict(self._bot_info)
+        try:
+            token = await self._tenant_token()
+            resp = await self._client.get(
+                f"{self._base_url}/bot/v3/info",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            data = resp.json()
+            if data.get("code") == 0 and isinstance(data.get("bot"), dict):
+                bot = data["bot"]
+                info = {
+                    "open_id": str(bot.get("open_id") or "").strip(),
+                    "app_name": str(bot.get("app_name") or "").strip(),
+                }
+                self._bot_info = info
+                self._bot_info_app_id = app_id
+                return dict(info)
+        except Exception:
+            log.debug("Feishu /bot/v3/info lookup failed", exc_info=True)
+        return {}
 
     async def check_connection(self) -> dict[str, Any]:
         st = await self.status()

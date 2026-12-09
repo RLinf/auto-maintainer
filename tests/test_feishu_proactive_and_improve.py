@@ -567,3 +567,131 @@ async def test_feishu_group_chat_id_context_and_instant_sync_command(
         assert profs["bob"].feishu_open_id == "ou_bob"
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_feishu_group_strict_bot_mention_and_private_bind_dm(
+    tmp_path: Path,
+) -> None:
+    """In group chats:
+    1. Bot stays silent unless THIS bot's own open_id is @mentioned (ignores
+       @other_human, @all, plain messages, and 'am ...').
+    2. Unbound user's one-time bind link is NEVER posted into the group chat;
+       it is sent privately via 1-on-1 DM to prevent bind hijacking."""
+    import json
+
+    h = await Harness.create(tmp_path)
+    try:
+        h.service.settings.base_url = "https://am.example.com"
+        h.feishu.app_configured = True
+        h.feishu.bot_open_id = "ou_am_bot_123"
+        h.feishu.bot_name = "auto-maintainer"
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+
+        async def _post_group(
+            evt_id: str, text: str, mentions: list[dict[str, Any]]
+        ) -> dict[str, Any]:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                r = await client.post(
+                    "/webhooks/feishu",
+                    json={
+                        "header": {
+                            "event_id": evt_id,
+                            "event_type": "im.message.receive_v1",
+                        },
+                        "event": {
+                            "sender": {
+                                "sender_type": "user",
+                                "sender_id": {"open_id": "ou_newbie"},
+                            },
+                            "message": {
+                                "message_id": f"om_{evt_id}",
+                                "chat_id": "oc_team_grp",
+                                "chat_type": "group",
+                                "message_type": "text",
+                                "content": json.dumps({"text": text}),
+                                "mentions": mentions,
+                            },
+                        },
+                    },
+                )
+                assert r.status_code == 200
+                return r.json()
+
+        # 1a. Plain group message -> ignored
+        r_plain = await _post_group("e1", "大家好", [])
+        assert r_plain.get("ignored") == "group message without bot mention"
+
+        # 1b. Group message starting with "am " -> ignored
+        r_am = await _post_group("e2", "am I free tomorrow?", [])
+        assert r_am.get("ignored") == "group message without bot mention"
+
+        # 1c. Group message @mentioning another human -> ignored!
+        r_other = await _post_group(
+            "e3",
+            "@_user_1 帮我看下这个PR",
+            [
+                {
+                    "key": "@_user_1",
+                    "id": {"open_id": "ou_teammate_999"},
+                    "name": "Alice",
+                }
+            ],
+        )
+        assert r_other.get("ignored") == "group message without bot mention"
+
+        # 1d. Group message @all -> ignored!
+        r_all = await _post_group(
+            "e4",
+            "@_all 今晚发版",
+            [{"key": "@_all", "id": {"open_id": "all"}, "name": "所有人"}],
+        )
+        assert r_all.get("ignored") == "group message without bot mention"
+
+        # 1e. Group message explicitly @mentioning THIS bot -> accepted!
+        r_bot = await _post_group(
+            "e5",
+            "@_user_1 你好",
+            [
+                {
+                    "key": "@_user_1",
+                    "id": {"open_id": "ou_am_bot_123"},
+                    "name": "auto-maintainer",
+                }
+            ],
+        )
+        assert r_bot.get("ignored") is None
+
+        # 2. Unbound user in group chat -> bind URL goes ONLY via private DM, NEVER in group!
+        import asyncio
+
+        await asyncio.sleep(0.05)
+        h.feishu.replied_messages.clear()
+        h.feishu.sent_user_cards.clear()
+        res = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_bind_grp",
+            chat_id="oc_team_grp",
+            sender_open_id="ou_newbie",
+            text="你好",
+            chat_type="group",
+        )
+        assert res["bound"] is False
+        tok = res["bind_token"]
+        # Private DM to ou_newbie carries the bind link
+        assert len(h.feishu.sent_user_cards) == 1
+        dm_dest, dm_card = h.feishu.sent_user_cards[0]
+        assert dm_dest == "ou_newbie"
+        assert f"/feishu/bind/{tok}" in json.dumps(dm_card, ensure_ascii=False)
+        # Group reply contains ZERO bind token or URL!
+        assert len(h.feishu.replied_messages) == 1
+        _, grp_card = h.feishu.replied_messages[0]
+        grp_json = json.dumps(grp_card, ensure_ascii=False)
+        assert tok not in grp_json
+        assert "/feishu/bind/" not in grp_json
+        assert "私聊" in grp_json
+    finally:
+        await h.close()

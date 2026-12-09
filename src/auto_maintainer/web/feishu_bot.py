@@ -904,6 +904,34 @@ async def _handle_feishu_sync_members_command(
     }
 
 
+def _mentions_bot(mentions: list[Any], bot_open_id: str, bot_name: str = "") -> bool:
+    """Return True only when ``mentions`` explicitly @mentions THIS bot (never
+    another human, never @all, never empty)."""
+    if not mentions:
+        return False
+    oid_target = (bot_open_id or "").strip().lower()
+    name_target = (bot_name or "").strip().lower()
+    for item in mentions:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip().lower()
+        name = str(item.get("name") or "").strip().lower()
+        if key == "@_all" or name in ("all", "所有人"):
+            continue
+        mid = item.get("id")
+        mentioned_oid = (
+            str(mid.get("open_id") or "").strip().lower()
+            if isinstance(mid, dict)
+            else str(mid or "").strip().lower()
+        )
+        if oid_target:
+            if mentioned_oid and mentioned_oid == oid_target:
+                return True
+        elif name_target and name == name_target:
+            return True
+    return False
+
+
 def _safe_thread_id(chat_type: str, chat_id: str, login: str) -> str:
     raw = (
         f"feishu_p2p_{chat_id or login}"
@@ -1535,7 +1563,45 @@ async def handle_feishu_message(
             dashboard_label=btn_label,
             zh=zh,
         )
-        await _send_reply(service, message_id, chat_id, card)
+        # Security: NEVER post a personal bind token URL into a group chat where
+        # another member could click it and hijack the binding. Send privately via DM!
+        if chat_type == "p2p":
+            await _send_reply(service, message_id, chat_id, card)
+        else:
+            dm_sent = False
+            if service.a.feishu is not None and sender_open_id:
+                try:
+                    dm_sent = await service.a.feishu.send_user_card(
+                        sender_open_id, card
+                    )
+                except Exception:
+                    log.warning(
+                        "failed sending private Feishu bind DM to %s",
+                        sender_open_id,
+                        exc_info=True,
+                    )
+            grp_notice = (
+                (
+                    "🔒 你尚未关联 GitHub 身份。为防止绑定链接被他人误点，我已通过 **飞书私聊** 将专属绑定链接发送给你，请前往私聊完成绑定后再在群里 `@我`。"
+                    if dm_sent
+                    else "🔒 你尚未关联 GitHub 身份。为防止绑定链接被他人误点，群内不发放绑定链接，请直接 **私聊我** 发送任意消息获取你的专属绑定链接。"
+                )
+                if zh
+                else (
+                    "🔒 Your Feishu account is not linked to GitHub yet. To prevent anyone else from clicking your one-time bind link, I sent it to you via **private DM**."
+                    if dm_sent
+                    else "🔒 Your Feishu account is not linked to GitHub yet. For security, bind links are never posted in group chats — please **DM me directly** to link your account."
+                )
+            )
+            grp_card = _reply_card(
+                "auto-maintainer · 请在私聊完成绑定"
+                if zh
+                else "auto-maintainer · Complete Binding in DM",
+                grp_notice,
+                template="orange",
+                zh=zh,
+            )
+            await _send_reply(service, message_id, chat_id, grp_card)
         return {
             "ok": True,
             "bound": False,
@@ -2179,12 +2245,7 @@ def build_router() -> APIRouter:
             try:
                 await service.a.feishu.send_user_card(open_id, card)
             except Exception:
-                await _send_reply(
-                    service,
-                    str(rec.get("message_id") or ""),
-                    str(rec.get("chat_id") or ""),
-                    card,
-                )
+                log.debug("bind confirmation DM failed for %s", open_id, exc_info=True)
 
         return _bind_page(
             "绑定成功",
@@ -2323,13 +2384,20 @@ def build_router() -> APIRouter:
             msg_type, raw_content, message_id=message_id
         )
 
-        # In group chats, only respond when the bot is @mentioned or prefixed with /am
-        if (
-            chat_type == "group"
-            and not mentions
-            and not preview_text.lstrip().lower().startswith(("/am", "am "))
-        ):
-            return {"code": 0, "ignored": "group message without mention"}
+        # In group chats, ONLY respond when THIS bot is explicitly @mentioned
+        # (never when mentioning another human, never @all, never unmentioned chatter).
+        if chat_type != "p2p":
+            bot_meta = (
+                await service.a.feishu.bot_info()
+                if service.a.feishu is not None
+                else {}
+            )
+            if not _mentions_bot(
+                mentions,
+                str(bot_meta.get("open_id") or ""),
+                str(bot_meta.get("app_name") or ""),
+            ):
+                return {"code": 0, "ignored": "group message without bot mention"}
 
         door = request.app.state.records
 

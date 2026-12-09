@@ -1428,6 +1428,8 @@ class FakeFeishu:
         self.sent_user_cards: list[tuple[str, dict[str, Any]]] = []
         self.replied_messages: list[tuple[str, dict[str, Any]]] = []
         self.user_info: dict[str, dict[str, str]] = {}
+        self.bot_open_id: str = "ou_bot_self"
+        self.bot_name: str = "auto-maintainer"
         self.chat_members: dict[str, list[dict[str, str]]] = {}
         self.messages: dict[str, list[dict[str, Any]]] = {}
         self.resources: dict[tuple[str, str], tuple[bytes, str]] = {}
@@ -1439,6 +1441,11 @@ class FakeFeishu:
             "app_configured": self.app_configured,
             "webhook_configured": self.webhook_configured,
         }
+
+    async def bot_info(self) -> dict[str, str]:
+        if not self.app_configured:
+            return {}
+        return {"open_id": self.bot_open_id, "app_name": self.bot_name}
 
     async def check_connection(self) -> dict[str, Any]:
         ok = self.app_configured or self.webhook_configured
