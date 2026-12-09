@@ -1431,6 +1431,7 @@ class FakeFeishu:
         self.chat_members: dict[str, list[dict[str, str]]] = {}
         self.messages: dict[str, list[dict[str, Any]]] = {}
         self.resources: dict[tuple[str, str], tuple[bytes, str]] = {}
+        self.images: dict[str, tuple[bytes, str]] = {}
         self.doc_writebacks: dict[str, dict[str, Any]] = {}
 
     async def status(self) -> dict[str, Any]:
@@ -1497,6 +1498,17 @@ class FakeFeishu:
     ) -> tuple[bytes, str] | None:
         del resource_type
         got = self.resources.get((message_id, file_key))
+        if got is None or len(got[0]) > max_bytes:
+            return None
+        return got
+
+    async def download_image(
+        self,
+        image_key: str,
+        *,
+        max_bytes: int = 10 * 1024 * 1024,
+    ) -> tuple[bytes, str] | None:
+        got = self.images.get(image_key)
         if got is None or len(got[0]) > max_bytes:
             return None
         return got

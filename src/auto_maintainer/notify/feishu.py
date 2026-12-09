@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -34,6 +35,8 @@ from ..domain.clock import utc_now
 from ..domain.mainlines import FeishuDocRef, FeishuFetchedDoc
 from ..domain.ports import SecretStore
 from ..domain.secrets import redact_secrets
+
+log = logging.getLogger(__name__)
 
 FEISHU_APP_ID = "FEISHU_APP_ID"
 FEISHU_APP_SECRET = "FEISHU_APP_SECRET"
@@ -950,6 +953,82 @@ class FeishuClient:
         except Exception:
             return []
 
+    @staticmethod
+    def _sniff_image_mime(raw: bytes) -> str | None:
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if raw.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if raw.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            return "image/webp"
+        if raw.startswith(b"BM"):
+            return "image/bmp"
+        return None
+
+    @staticmethod
+    def _json_error_detail(raw: bytes) -> str | None:
+        if not raw or not raw.lstrip().startswith(b"{"):
+            return None
+        try:
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            return None
+        if not isinstance(payload, dict) or "code" not in payload:
+            return None
+        code = payload.get("code")
+        if not isinstance(code, int) or code == 0:
+            return None
+        msg, _ = redact_secrets(str(payload.get("msg") or "request failed"))
+        return f"code={code} msg={msg[:200]}"
+
+    def _read_media_response(
+        self,
+        resp: httpx.Response,
+        *,
+        rtype: str,
+        max_bytes: int,
+        label: str,
+    ) -> tuple[bytes, str] | None:
+        raw = resp.content
+        if resp.status_code != 200:
+            detail = self._json_error_detail(raw)
+            log.debug(
+                "Feishu media download %s failed (HTTP %s%s)",
+                label,
+                resp.status_code,
+                f", {detail}" if detail else "",
+            )
+            return None
+        if not raw or len(raw) > max_bytes:
+            log.debug(
+                "Feishu media download %s skipped (bytes=%s, max=%s)",
+                label,
+                len(raw),
+                max_bytes,
+            )
+            return None
+        ctype = resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if ctype == "application/json" or rtype == "image":
+            err_detail = self._json_error_detail(raw)
+            if err_detail is not None:
+                log.debug(
+                    "Feishu media download %s returned JSON error (%s)",
+                    label,
+                    err_detail,
+                )
+                return None
+        if rtype == "image":
+            sniffed = self._sniff_image_mime(raw)
+            if sniffed and (not ctype or ctype == "application/octet-stream"):
+                ctype = sniffed
+            elif not ctype:
+                ctype = sniffed or "image/png"
+        elif not ctype:
+            ctype = "application/octet-stream"
+        return raw, ctype
+
     async def download_message_resource(
         self,
         message_id: str,
@@ -971,16 +1050,43 @@ class FeishuClient:
                 headers={"Authorization": f"Bearer {token}"},
                 params={"type": rtype},
             )
-            if resp.status_code != 200:
-                return None
-            raw = resp.content
-            if not raw or len(raw) > max_bytes:
-                return None
-            ctype = resp.headers.get("content-type", "").split(";", 1)[
-                0
-            ].strip().lower() or (
-                "image/png" if rtype == "image" else "application/octet-stream"
+            return self._read_media_response(
+                resp,
+                rtype=rtype,
+                max_bytes=max_bytes,
+                label=f"message={mid} resource={fkey} type={rtype}",
             )
-            return raw, ctype
         except Exception:
+            log.debug(
+                "Feishu download_message_resource failed for %s/%s",
+                mid,
+                fkey,
+                exc_info=True,
+            )
+            return None
+
+    async def download_image(
+        self,
+        image_key: str,
+        *,
+        max_bytes: int = 10 * 1024 * 1024,
+    ) -> tuple[bytes, str] | None:
+        """Download an app-uploaded Feishu image by ``image_key`` (fallback for message resources)."""
+        ikey = (image_key or "").strip()
+        if not ikey:
+            return None
+        try:
+            token = await self._tenant_token()
+            resp = await self._client.get(
+                f"{self._base_url}/im/v1/images/{ikey}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            return self._read_media_response(
+                resp,
+                rtype="image",
+                max_bytes=max_bytes,
+                label=f"image={ikey}",
+            )
+        except Exception:
+            log.debug("Feishu download_image failed for %s", ikey, exc_info=True)
             return None

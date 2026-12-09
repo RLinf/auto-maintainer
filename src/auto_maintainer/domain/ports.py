@@ -737,6 +737,12 @@ class FeishuPort(Protocol):
         resource_type: str = "image",
         max_bytes: int = 10 * 1024 * 1024,
     ) -> tuple[bytes, str] | None: ...
+    async def download_image(
+        self,
+        image_key: str,
+        *,
+        max_bytes: int = 10 * 1024 * 1024,
+    ) -> tuple[bytes, str] | None: ...
     async def write_doc_feedback(
         self,
         ref: FeishuDocRef,
