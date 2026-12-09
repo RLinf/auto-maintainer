@@ -175,6 +175,9 @@ class ServiceInfo:
     routing: dict[str, Route]
     skills_dir: Path
     dev_mode: bool = False
+    standby: bool = False
+    sandbox_repo: str | None = None
+    base_url: str | None = None
     pack_skill_dirs: list[Path] = field(default_factory=list)
     scratch_dir: Path = Path("/tmp/auto-maintainer-scratch")
     code_repo: str | None = None

@@ -135,6 +135,7 @@ from .playbooks.base import (
     ServiceInfo,
     author_is_team,
 )
+from .playbooks.dispatch_plan import load_digest_config
 from .playbooks.review_session import REVIEW_REPRODUCTION
 from .profiles.gate import OWNER_APPROVAL, ConfigGate, GateDecision
 from .profiles.governance import GovernanceRecords
@@ -506,6 +507,9 @@ class Service:
             routing=settings.routing,
             skills_dir=settings.skills_dir,
             dev_mode=settings.dev_mode,
+            standby=settings.standby,
+            sandbox_repo=settings.sandbox_repo,
+            base_url=settings.base_url,
             pack_skill_dirs=[],
             scratch_dir=settings.scratch_dir,
             code_repo=settings.code_repo,
@@ -526,6 +530,7 @@ class Service:
             settings.pools,
             serves=self.serves,
             on_job_ended=self._on_job_ended,
+            can_start=self._can_start_playbook,
         )
         self.engine.on_change = lambda job: self.progress.changed(
             job.id, job.repo, job.number
@@ -574,6 +579,27 @@ class Service:
             and self.settings.sandbox_repo
             and repo != self.settings.sandbox_repo
         )
+
+    async def _can_start_playbook(self, playbook: Playbook, event: Event) -> bool:
+        """Skip creating bookkeeping jobs whose host-level prerequisite is absent."""
+        if playbook.name != "ci_notify":
+            return True
+        if self.a.feishu is None or self.settings.standby:
+            return False
+        if (
+            self.settings.dev_mode
+            and event.repo
+            and self.settings.sandbox_repo != event.repo
+        ):
+            return False
+        status = await self.a.feishu.status()
+        if not status.get("app_configured"):
+            return False
+        if event.repo:
+            cfg = await load_digest_config(self.store, event.repo)
+            if not cfg.get("ci_dm_alerts", True):
+                return False
+        return True
 
     def set_dev_mode(self, on: bool) -> None:
         """Force every repository action into shadow (or stop forcing it)."""

@@ -3822,6 +3822,7 @@ const zh: Record<string, string> = {
   "Optional: enable two-way Feishu bot chat (1-on-1 DM or @bot in group)": "可选：开启飞书机器人双向对话（支持单独私聊与群内 @机器人，拥有与控制台一致的智能体能力）",
   "In Feishu Open Platform → Events & Callbacks → Request URL, set the callback below (disable Encrypt Key), subscribe to im.message.receive_v1. First-time users get a 1-click GitHub binding link right in Feishu, and admins can manage or sync Feishu identities in People & permissions:": "在飞书开放平台 → 事件与回调 → 请求地址填入下方回调（关闭 Encrypt Key）并订阅 im.message.receive_v1。首次对话的用户会收到一键绑定 GitHub 身份链接，管理员也可在「人员与权限」统一管理或同步群成员飞书身份：",
   "Also DM personal review reminders & suggestions": "同时私聊提醒个人待办（Review 与行动建议）",
+  "DM maintainers on actionable or failing CI": "有可调度 CI 或 CI 失败时主动私聊提醒维护者",
   "Sync Feishu group IDs": "同步飞书群成员身份",
   "Synced Feishu IDs": "已同步飞书身份",
   "No new Feishu members matched": "未发现可自动匹配的新群成员",

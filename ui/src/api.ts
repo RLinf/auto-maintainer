@@ -724,6 +724,7 @@ export interface DigestConfig {
   cadence: "daily" | "weekly";
   alert_on_sla: boolean;
   dm_reminders?: boolean;
+  ci_dm_alerts?: boolean;
   language?: "zh" | "en";
   reply_language?: "auto" | "zh" | "en";
   last_sent_at: string | null;

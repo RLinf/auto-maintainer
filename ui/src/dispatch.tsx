@@ -1428,6 +1428,7 @@ export function RadarDigestTab({
     cadence: "daily",
     alert_on_sla: false,
     dm_reminders: true,
+    ci_dm_alerts: true,
     language: "zh",
     reply_language: "auto",
     last_sent_at: null,
@@ -1439,6 +1440,7 @@ export function RadarDigestTab({
       setCfg({
         ...q.data.digest_config,
         dm_reminders: q.data.digest_config.dm_reminders ?? true,
+        ci_dm_alerts: q.data.digest_config.ci_dm_alerts ?? true,
         language: q.data.digest_config.language ?? "zh",
         reply_language: q.data.digest_config.reply_language ?? "auto",
       });
@@ -1453,6 +1455,7 @@ export function RadarDigestTab({
       cadence: "daily" | "weekly";
       alert_on_sla: boolean;
       dm_reminders: boolean;
+      ci_dm_alerts: boolean;
       language: "zh" | "en";
       reply_language: "auto" | "zh" | "en";
     }) => api.put(`/api/repos/${repo}/dispatch/digest-config`, payload),
@@ -1660,6 +1663,15 @@ export function RadarDigestTab({
               />
               {t("Also DM personal review reminders & suggestions")}
             </label>
+            <label className="row small" style={{ gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={cfg.ci_dm_alerts ?? true}
+                disabled={!data.can_configure}
+                onChange={(e) => setCfg({ ...cfg, ci_dm_alerts: e.target.checked })}
+              />
+              {t("DM maintainers on actionable or failing CI")}
+            </label>
           </div>
 
           <div className="dispatch-digest-grid">
@@ -1722,6 +1734,7 @@ export function RadarDigestTab({
                       cadence: cfg.cadence,
                       alert_on_sla: cfg.alert_on_sla,
                       dm_reminders: cfg.dm_reminders ?? true,
+                      ci_dm_alerts: cfg.ci_dm_alerts ?? true,
                       language: cfg.language ?? "zh",
                       reply_language: cfg.reply_language ?? "auto",
                     },
