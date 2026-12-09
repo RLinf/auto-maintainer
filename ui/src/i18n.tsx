@@ -3852,6 +3852,9 @@ const zh: Record<string, string> = {
   "Which PRs are ready to run CI?": "哪些 PR 已经可以调度运行 CI？",
   "Who has pr.assign and merge.schedule permissions?": "哪些人拥有 PR 分配和合入/CI 调度权限？",
   "e.g. Bot / PM / Non-reviewer": "例如：机器人 / 管理岗 / 暂不评审",
+  "Show source": "显示源码",
+  "Show diagram": "显示图表",
+  "Could not render Mermaid diagram.": "无法渲染 Mermaid 图表。",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

@@ -10,12 +10,18 @@
 // ``math`` code block. KaTeX turns it into MathML, which the browser lays out itself
 // (no styles or fonts), and that MathML goes through an allowlist of its own
 // (``MATH_TAGS``) the same way; a formula KaTeX cannot read shows as its source.
+//
+// Fenced ``mermaid`` code blocks render lazily via ``MermaidDiagram`` (``mermaid.tsx``)
+// under ``securityLevel: "strict"`` and an SVG/CSS allowlist sanitizer, falling back to
+// their source code block on parse error.
 
 import katex from "katex";
 import { Marked, type TokenizerExtension, type RendererExtension } from "marked";
 import { createElement, Fragment, type ReactNode, useMemo } from "react";
 import { codeBlockCopyText } from "./chatSelection";
 import { CopyButton } from "./copy";
+import { MermaidDiagram } from "./mermaid";
+import { isMermaidLang } from "./mermaidSanitize";
 
 const marked = new Marked({ gfm: true, breaks: true, async: false });
 
@@ -288,7 +294,9 @@ function convert(node: Node, key: string): ReactNode {
     case "pre": {
       const code = el.querySelector(":scope > code");
       const lang = /language-([\w+-]+)/.exec(code?.className ?? "")?.[1];
-      return <CodeBlock key={key} code={(code ?? el).textContent ?? ""} lang={lang} />;
+      const text = (code ?? el).textContent ?? "";
+      if (isMermaidLang(lang)) return <MermaidDiagram key={key} code={text} />;
+      return <CodeBlock key={key} code={text} lang={lang} />;
     }
     case "table":
       return (
