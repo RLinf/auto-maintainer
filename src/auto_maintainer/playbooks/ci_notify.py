@@ -51,6 +51,7 @@ from ..domain.feishu_prefs import (
     feishu_user_prefs_key,
     parse_feishu_user_prefs,
 )
+from ..domain.merge_schedule import holding_back, ready_conditions
 from ..domain.permissions import Permission
 from ..domain.ports import Store
 from ..domain.profile import RepoProfile
@@ -60,6 +61,7 @@ from ..domain.snapshot import CheckRun, PrSnapshot, PrState
 from .base import Playbook, PlaybookContext, PlaybookResult, in_scope
 from .ci_automation import _approved_runs_at_head, auto_approve_action
 from .dispatch_plan import load_digest_config
+from .merge import gate_for
 
 log = logging.getLogger(__name__)
 
@@ -374,39 +376,48 @@ class CiNotify(Playbook):
                                         )
                                     )
 
-            # 2b. Ready for ci_gate label alert
-            elif is_ready_for_ci_gate(pr, profile, view) and not state.gated_notified:
+            # 2b. Ready for ci_gate label alert — strictly aligned with the
+            # Merge Schedule's "Ready to schedule" queue (holding_back == []).
+            elif is_ready_for_ci_gate(pr, profile, view):
                 arm = await ctx.store.get_arm(pr.repo, pr.number)
                 if arm is None:
-                    card = build_feishu_ci_actionable_card(
-                        pr,
-                        kind="gated",
-                        gate_label=gate_label,
-                        dashboard_url=dash_url,
-                        language=lang,
-                    )
-                    sent_to = await _send_dms(ctx, targets, card)
-                    if sent_to:
-                        state.gated_notified = True
-                        dms_sent += len(sent_to)
-                        sent_kinds.append("gated")
-                        await ctx.store.add_audit(
-                            AuditEntry(
-                                kind="ci_notify",
-                                repo=pr.repo,
-                                number=pr.number,
-                                actor="service",
-                                summary=(
-                                    f"sent Feishu actionable-CI DM for #{pr.number} "
-                                    f"(ready for {gate_label}) to {len(sent_to)} maintainer(s)"
-                                ),
-                                data={
-                                    "kind": "gated",
-                                    "gate_label": gate_label,
-                                    "recipients": sent_to,
-                                },
-                            )
+                    info = await ctx.forge.get_repo(pr.repo)
+                    gate = await gate_for(ctx, profile, info, pr, None)
+                    schedulable = not holding_back(gate, ready_conditions(profile))
+                    if not schedulable:
+                        state.gated_notified = False
+                    elif not state.gated_notified:
+                        card = build_feishu_ci_actionable_card(
+                            pr,
+                            kind="gated",
+                            gate_label=gate_label,
+                            dashboard_url=dash_url,
+                            language=lang,
                         )
+                        sent_to = await _send_dms(ctx, targets, card)
+                        if sent_to:
+                            state.gated_notified = True
+                            dms_sent += len(sent_to)
+                            sent_kinds.append("gated")
+                            await ctx.store.add_audit(
+                                AuditEntry(
+                                    kind="ci_notify",
+                                    repo=pr.repo,
+                                    number=pr.number,
+                                    actor="service",
+                                    summary=(
+                                        f"sent Feishu actionable-CI DM for #{pr.number} "
+                                        f"(ready for {gate_label}) to {len(sent_to)} maintainer(s)"
+                                    ),
+                                    data={
+                                        "kind": "gated",
+                                        "gate_label": gate_label,
+                                        "recipients": sent_to,
+                                    },
+                                )
+                            )
+            else:
+                state.gated_notified = False
 
             if state != before:
                 await save_ci_notify_state(ctx.store, pr.repo, pr.number, state)

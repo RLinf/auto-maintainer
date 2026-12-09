@@ -478,11 +478,41 @@ async def test_proactive_dm_for_gated_ci_dedupes_and_filters_recipients(
     )
     try:
         await _bind_members(h)
-        pr = make_pr(number=101, title="Add env support", labels=[])
-        h.forge.put_pr(pr)
-
+        # Unapproved PR is NOT in the Merge Schedule's "Ready to schedule" queue -> NO DM!
+        unapproved = make_pr(number=101, title="Add env support", labels=[])
+        h.forge.put_pr(unapproved)
         await h.service.bus.publish(
-            Event(kind=EventKind.PR_OPENED, repo=REPO, number=101, sha=pr.head_sha)
+            Event(
+                kind=EventKind.PR_OPENED,
+                repo=REPO,
+                number=101,
+                sha=unapproved.head_sha,
+            )
+        )
+        await h.settle()
+        assert h.feishu.sent_user_cards == []
+
+        # Once approved by a writer/maintainer, it enters the schedulable queue -> DM fires!
+        pr = unapproved.model_copy(
+            update={
+                "reviews": [
+                    Review(
+                        id=1,
+                        author="maria",
+                        state=ReviewEventState.APPROVED,
+                        submitted_at=T0,
+                    )
+                ]
+            }
+        )
+        h.forge.put_pr(pr)
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.PR_REVIEW_SUBMITTED,
+                repo=REPO,
+                number=101,
+                sha=pr.head_sha,
+            )
         )
         await h.settle()
 
@@ -560,7 +590,19 @@ async def test_proactive_dm_respects_governance_maintainers(tmp_path: Path) -> N
             MemberDispatchProfile(repo=REPO, login="rev", feishu_open_id="ou_rev")
         )
 
-        pr = make_pr(number=102, title="Feature X", labels=[])
+        pr = make_pr(
+            number=102,
+            title="Feature X",
+            labels=[],
+            reviews=[
+                Review(
+                    id=1,
+                    author="lead",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=T0,
+                )
+            ],
+        )
         h.forge.put_pr(pr)
         await h.service.bus.publish(
             Event(kind=EventKind.PR_OPENED, repo=REPO, number=102, sha=pr.head_sha)
@@ -874,10 +916,19 @@ async def test_proactive_dm_for_ci_failure_with_summary_dedupe_and_rerun(
             h.feishu.sent_user_cards[1][1]
         )
 
-        # Once lint passes while run-ci is still absent, NOW it sends the gated DM!
+        # Once lint passes while run-ci is still absent (and PR is approved/schedulable),
+        # NOW it sends the gated DM!
         pr_fixed = pr.model_copy(
             update={
                 "head_sha": "c" * 40,
+                "reviews": [
+                    Review(
+                        id=1,
+                        author="maria",
+                        state=ReviewEventState.APPROVED,
+                        submitted_at=T0,
+                    )
+                ],
                 "checks": [
                     _check(
                         304,
