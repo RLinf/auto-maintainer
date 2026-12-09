@@ -671,12 +671,18 @@ def build_router() -> APIRouter:
             raise HTTPException(
                 422, "secret names are capitals, such as DEEPSEEK_API_KEY"
             )
-        await service.a.secrets.set(name, body.value, user.login)
+        try:
+            await service.a.secrets.set(name, body.value, user.login)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
         await service.store.add_audit(
             AuditEntry(kind="config", actor=user.login, summary=f"set secret {name}")
         )
         await service.reload_settings()
-        [info] = await service.a.secrets.describe([name])
+        infos = await service.a.secrets.describe([name])
+        info = next((s for s in infos if s.name == name), None)
+        if info is None:
+            raise HTTPException(500, f"secret {name} was not recorded")
         return info.model_dump(mode="json")
 
     @r.delete("/secrets/{name}")

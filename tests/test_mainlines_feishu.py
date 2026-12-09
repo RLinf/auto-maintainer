@@ -1051,3 +1051,36 @@ async def test_feishu_two_way_feedback_api_and_assign_dm(tmp_path: Path) -> None
             assert "maria" in fdata["users_notified"]
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_set_multiple_secrets_and_feishu_settings_filter(tmp_path: Path) -> None:
+    h = await Harness.create(tmp_path)
+    try:
+        h.service.settings.code_repo = REPO
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        async with _client(app, "maria") as c:
+            for name, val in (
+                ("OPENAI_API_KEY", "sk-dummy-12345"),
+                (FEISHU_APP_ID, "cli_dummy_app"),
+                (FEISHU_APP_SECRET, "sec_dummy_secret"),
+                (
+                    FEISHU_WEBHOOK_URL,
+                    "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+                ),
+            ):
+                r = await c.put(f"/api/settings/secrets/{name}", json={"value": val})
+                assert r.status_code == 200, r.text
+                body = r.json()
+                assert body["name"] == name
+                assert body["configured"] is True
+
+            # GET /api/settings/feishu must return only the 3 Feishu secrets in order
+            fs = await c.get("/api/settings/feishu")
+            assert fs.status_code == 200, fs.text
+            names = [s["name"] for s in fs.json()["secrets"]]
+            assert names == [FEISHU_APP_ID, FEISHU_APP_SECRET, FEISHU_WEBHOOK_URL]
+            assert all(s["configured"] is True for s in fs.json()["secrets"])
+    finally:
+        await h.close()

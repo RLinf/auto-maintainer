@@ -695,17 +695,22 @@ def build_router() -> APIRouter:
     ) -> dict[str, Any]:
         service = service_of(request)
         gate = await shows_owner(service, user.login)
-        secrets = (
-            [
-                s.model_dump(mode="json")
+        if service.a.secrets is not None:
+            by_name = {
+                s.name: s.model_dump(mode="json")
                 for s in await service.a.secrets.describe(list(FEISHU_SECRETS))
+            }
+            secrets = [
+                by_name.get(
+                    name, {"name": name, "configured": False, "source": "missing"}
+                )
+                for name in FEISHU_SECRETS
             ]
-            if service.a.secrets is not None
-            else [
+        else:
+            secrets = [
                 {"name": name, "configured": False, "source": "missing"}
                 for name in FEISHU_SECRETS
             ]
-        )
         st = (
             await service.a.feishu.status()
             if service.a.feishu is not None
@@ -753,8 +758,9 @@ def build_router() -> APIRouter:
                 sent = await service.a.feishu.send_card(card, chat_id=body.chat_id)
                 result["card_sent"] = sent
             except Exception as exc:
+                msg, _ = redact_secrets(str(exc))
                 result["card_sent"] = False
-                result["card_error"] = str(exc)
+                result["card_error"] = msg
         return result
 
     # -- Repository mainlines, Feishu sources, draft, reconciliation -------------
