@@ -331,6 +331,54 @@ export const TOURS: Tour[] = [
       },
     ],
   },
+  {
+    id: "feishu",
+    icon: "compass",
+    who: ["maintainer", "admin"],
+    title: { en: "Connect Feishu docs & group bot", zh: "接入飞书文档与群机器人" },
+    summary: {
+      en: "Set up a Feishu custom app or group webhook, grant document read access, and sync your roadmap.",
+      zh: "配置飞书企业自建应用或群机器人 Webhook，授权文档可读权限，并同步团队规划主线。",
+    },
+    steps: [
+      {
+        path: "/roadmap?tab=feishu",
+        target: "feishu-guide",
+        title: { en: "Set up credentials in 3 steps", zh: "三步完成飞书应用或群机器人配置" },
+        body: {
+          en: "Create a custom app on Feishu Open Platform, press [[Copy permissions JSON]] to batch-import read-only scopes and publish a version, then save your credentials here and press [[Test connection]].",
+          zh: "在飞书开放平台创建企业自建应用，点 [[复制权限 JSON]] 批量导入只读权限并发布版本，然后在此填写凭据并点 [[测试连接]]。",
+        },
+      },
+      {
+        path: "/roadmap?tab=feishu",
+        target: "feishu-add-source",
+        title: { en: "Authorize & link a Feishu document", zh: "给文档授权并关联链接" },
+        body: {
+          en: "In Feishu, open the document's top-right **··· → Add Document App** and grant **Can view**. Paste the link here, press [[Verify access & fetch title]] to check access and fill the title, then press [[Add source]].",
+          zh: "在飞书文档右上角点 **··· → 添加文档应用** 并授予 **可阅读** 权限。将链接粘贴到这里，点 [[测试读取并获取标题]] 校验可读性并自动填标题，再点 [[添加文档源]]。",
+        },
+      },
+      {
+        path: "/roadmap?tab=feishu",
+        target: "feishu-paste-notes",
+        title: { en: "Or start immediately without credentials", zh: "或免密钥粘贴纪要直接体验" },
+        body: {
+          en: "No app credentials yet? Copy any Feishu document or meeting notes here and press [[Generate mainlines with AI]] to draft your task mainlines.",
+          zh: "还没有应用凭据？直接把飞书文档或周会纪要粘贴到这里，点 [[用 AI 提取主线草稿]] 即可生成任务主线草稿。",
+        },
+      },
+      {
+        path: "/roadmap?tab=dispatch",
+        target: "feishu-digest",
+        title: { en: "Push digests & progress to Feishu", zh: "向飞书成员与飞书群反馈进展" },
+        body: {
+          en: "Set a member's Feishu email or open_id to DM personal progress cards, configure a Custom Bot Webhook for scheduled group digests, or press [[Send digest to Feishu now]].",
+          zh: "填写成员的飞书邮箱或 open_id 即可私信推送个人进展，配置群自定义机器人 Webhook 可开启定时简报，或点 [[立即发送飞书简报]] 立刻推送。",
+        },
+      },
+    ],
+  },
 ];
 
 export function tourById(id: string): Tour | undefined {

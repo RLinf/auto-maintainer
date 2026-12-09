@@ -18,8 +18,8 @@ import { MenuItem, Popover, Skeleton, Tabs, useRememberedView, useTab, useToast 
 import { holds, Person, PrPeopleLine } from "../avatar";
 import { useAliasOf } from "../aliases";
 import { ProgressInline } from "../progress";
-import { CategoryPill, CategoryStrip, ClassifyProgress, TaskTopicsQueue, TopicPill, useBatchAssign, useRepoTaxonomy, useTriggerClassify } from "../taxonomy";
-import { MainlineBadge } from "../mainlines";
+import { CategoryStrip, ClassifyProgress, TaskTopicsQueue, useBatchAssign, useRepoTaxonomy, useTriggerClassify } from "../taxonomy";
+import { ProjectBadge } from "../mainlines";
 
 const NEEDS_REVIEW = new Set(["NEW_REVIEW", "FOLLOWUP_REVIEW", "APPROVED_NEW_COMMITS"]);
 
@@ -40,7 +40,6 @@ export default function QueuePage({ me }: { me: Me }) {
   const batchAssign = useBatchAssign(scope);
   const [assignInput, setAssignInput] = useState("");
   const taxonomyOrder = (tax.data?.stats ?? []).map((s) => s.label);
-  const topicCountById = new Map((tax.data?.topics ?? []).map((tp) => [tp.id, tp]));
   const statByLabel = new Map((tax.data?.stats ?? []).map((s) => [s.label, s]));
   const topicByTitle = new Map((tax.data?.topics ?? []).map((tp) => [tp.title, tp]));
   const allRows = all.data ?? [];
@@ -207,28 +206,16 @@ export default function QueuePage({ me }: { me: Me }) {
             <Link to={prPath(p.repo, p.number)} state={{ from: "prs" }} style={{ color: "var(--text)", fontWeight: 550 }}>
               {p.title}
             </Link>
-            {p.mainline && (
-              <MainlineBadge
-                compact
-                m={p.mainline}
-                onClick={() => list.toggleFacet("mainline", `${p.mainline!.mainline_priority} ${p.mainline!.mainline_title}`)}
-              />
-            )}
-            {p.classification && (
-              <CategoryPill
-                compact
-                c={p.classification}
-                onClick={() => list.toggleFacet("category", p.classification!.category_label)}
-              />
-            )}
-            {p.classification?.topic_title && (
-              <TopicPill
-                title={p.classification.topic_title}
-                overlap={p.classification.topic_overlap}
-                count={p.classification.topic_id ? topicCountById.get(p.classification.topic_id)?.pr_count : undefined}
-                onClick={() => list.toggleFacet("topic", p.classification!.topic_title!)}
-              />
-            )}
+            <ProjectBadge
+              pr={p}
+              onClick={
+                p.mainline
+                  ? () => list.toggleFacet("mainline", `${p.mainline!.mainline_priority} ${p.mainline!.mainline_title}`)
+                  : p.classification
+                    ? () => list.toggleFacet("category", p.classification!.category_label)
+                    : undefined
+              }
+            />
             {p.labels.length > 0 && <Labels labels={p.labels} max={2} />}
           </span>
           <div className="small muted">
@@ -501,14 +488,16 @@ export default function QueuePage({ me }: { me: Me }) {
         selectedCategories={list.selectedFacets.category ?? []}
         onToggleCategory={(label) => list.toggleFacet("category", label)}
       />
-      {scope && (
+      {scope && view === "topics" && (
         <TaskTopicsQueue
           repo={scope}
           prs={rows}
+          storageKey="am.collapse.prs.topics"
           selectedTopicTitles={list.selectedFacets.topic ?? []}
           onToggleTopicTitle={(title) => list.toggleFacet("topic", title)}
           onStartReview={startReview}
-          defaultExpandedAll={view === "topics"}
+          defaultExpandedAll={true}
+          forceExpanded={true}
         />
       )}
       <Tabs tabs={views} active={view} onChange={setView} />

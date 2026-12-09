@@ -18,7 +18,7 @@ import {
 import { Empty, ErrorBox, issuePath, prPath, Section, Tier, useAct, When } from "./components";
 import { useT } from "./i18n";
 import { Icon } from "./icons";
-import { MainlineBadge } from "./mainlines";
+import { MainlineBadge, usePushFeishuFeedback } from "./mainlines";
 import { Markdown } from "./markdown";
 import { openJob } from "./openJob";
 import { Skeleton, useToast } from "./ui";
@@ -163,11 +163,18 @@ export function HomeMyDeskCard({ repo, login }: { repo: string; login: string })
 
 // ---- Roadmap Tab: Dispatch & Workload ----------------------------------------------------------
 
-export function DispatchTab({ repo }: { repo: string }) {
+export function DispatchTab({
+  repo,
+  onOpenFeishuGuide,
+}: {
+  repo: string;
+  onOpenFeishuGuide?: (mode: "app" | "webhook") => void;
+}) {
   const t = useT();
   const toast = useToast();
   const q = useRepoDispatch(repo);
-  const [notifyFeishu, setNotifyFeishu] = useState(false);
+  const feedbackAct = usePushFeishuFeedback(repo);
+  const [notifyFeishu, setNotifyFeishu] = useState(true);
   const [editingMember, setEditingMember] = useState<MemberWorkload | null>(null);
 
   const assignAct = useAct(
@@ -259,6 +266,47 @@ export function DispatchTab({ repo }: { repo: string }) {
       },
     );
   };
+
+  const assignAllUnstaffed = () => {
+    const items = data.unstaffed_prs
+      .filter((p) => p.suggestions.length > 0)
+      .map((p) => ({
+        kind: "pr" as const,
+        number: p.number,
+        login: p.suggestions[0].login,
+        role: "reviewer" as const,
+        reason: p.suggestions[0].reason,
+      }));
+    if (!items.length) return;
+    assignAct.mutate(
+      { items, notify_feishu: notifyFeishu },
+      {
+        onSuccess: (res) =>
+          toast({
+            title: `${t("Assigned")} ${res.assigned} PRs`,
+            body: res.feishu_sent > 0 ? t("Notification card sent to Feishu.") : undefined,
+            icon: "check",
+          }),
+      },
+    );
+  };
+
+  const notifyMembers = (logins?: string[]) =>
+    feedbackAct.mutate(
+      { write_docs: false, notify_users: true, notify_group: false, logins: logins ?? null },
+      {
+        onSuccess: (res) =>
+          toast({
+            title:
+              res.users_notified.length > 0
+                ? `${t("Sent Feishu progress cards to")} ${res.users_notified.map((l) => `@${l}`).join(", ")}`
+                : t("No Feishu members with pending alerts or configured contacts"),
+            icon: res.users_notified.length > 0 ? "check" : "alert",
+          }),
+      },
+    );
+
+  const hasFeishuContacts = data.workloads.some((w) => !!w.feishu_open_id);
 
   return (
     <div className="stack" style={{ gap: 16 }}>
@@ -427,8 +475,87 @@ export function DispatchTab({ repo }: { repo: string }) {
         <ErrorBox error={planAct.error || assignAct.error} />
       </Section>
 
+      {/* Unstaffed PRs Triage Queue (top priority for PR Assignment) */}
+      <Section
+        title={`${t("Unstaffed PRs needing triage")} (${data.unstaffed_prs.length})`}
+        aside={
+          data.unstaffed_prs.some((p) => p.suggestions.length > 0) && (
+            <button
+              type="button"
+              className="primary sm"
+              disabled={assignAct.isPending}
+              onClick={assignAllUnstaffed}
+            >
+              <Icon name="check" size={14} />
+              {t("Assign all by recommendation")}
+            </button>
+          )
+        }
+      >
+        {data.unstaffed_prs.length === 0 ? (
+          <div className="small muted">{t("Every non-draft open PR already has an owner or reviewer.")}</div>
+        ) : (
+          <div className="list">
+            {data.unstaffed_prs.map((p) => (
+              <div key={p.number} className="list-row dispatch-triage-row">
+                <Tier tier={p.tier} />
+                <div className="stack tax-grow" style={{ gap: 4 }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <Link to={prPath(repo, p.number)} style={{ fontWeight: 550 }}>
+                      #{p.number} {p.title}
+                    </Link>
+                    {p.mainline && <MainlineBadge compact m={p.mainline} />}
+                    {p.category_label && <span className="pill">{p.category_label}</span>}
+                    {p.overdue && <span className="ml-alert-chip bad">{Math.round(p.waiting_hours)}h</span>}
+                  </div>
+                  <div className="small muted">
+                    @{p.author} · {Math.round(p.waiting_hours)}h {t("waiting")}
+                  </div>
+                  {p.suggestions.length > 0 && (
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      <span className="small muted">{t("Recommended")}:</span>
+                      {p.suggestions.map((s) => (
+                        <button
+                          key={s.login}
+                          type="button"
+                          className="chip-btn"
+                          style={{ borderStyle: "solid", height: 26 }}
+                          disabled={assignAct.isPending}
+                          title={s.reason}
+                          onClick={() => dispatchOne("pr", p.number, s.login, "reviewer", s.reason)}
+                        >
+                          <Icon name="plus" size={11} />
+                          @{s.login}
+                          <span className="muted">({s.reason})</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Section>
+
       {/* Team Capacity & OOO Roster */}
-      <Section title={`${t("Team capacity & workload")} (${data.workloads.length})`}>
+      <Section
+        title={`${t("Team capacity & workload")} (${data.workloads.length})`}
+        aside={
+          data.feishu_configured &&
+          hasFeishuContacts && (
+            <button
+              type="button"
+              className="sm"
+              disabled={feedbackAct.isPending}
+              onClick={() => notifyMembers()}
+            >
+              <Icon name="send" size={13} />
+              {feedbackAct.isPending ? t("Sending…") : t("Notify members on Feishu")}
+            </button>
+          )
+        }
+      >
         {editingMember && (
           <MemberCapacityEditor
             member={editingMember}
@@ -492,11 +619,25 @@ export function DispatchTab({ repo }: { repo: string }) {
                       ))}
                     </div>
                   )}
-                  <div className="row" style={{ gap: 6 }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                     {w.feishu_open_id && (
-                      <span className="small muted" title={w.feishu_open_id}>
-                        Feishu ✓
-                      </span>
+                      <>
+                        <span className="small muted" title={w.feishu_open_id}>
+                          Feishu ✓
+                        </span>
+                        {data.feishu_configured && (
+                          <button
+                            type="button"
+                            className="ghost sm"
+                            disabled={feedbackAct.isPending}
+                            title={t("Send personal progress & review reminders to this member on Feishu")}
+                            onClick={() => notifyMembers([w.login])}
+                          >
+                            <Icon name="send" size={12} />
+                            {t("DM progress")}
+                          </button>
+                        )}
+                      </>
                     )}
                     <button
                       type="button"
@@ -512,55 +653,7 @@ export function DispatchTab({ repo }: { repo: string }) {
             })}
           </div>
         )}
-        <ErrorBox error={saveMember.error} />
-      </Section>
-
-      {/* Unstaffed PRs Triage Queue */}
-      <Section title={`${t("Unstaffed PRs needing triage")} (${data.unstaffed_prs.length})`}>
-        {data.unstaffed_prs.length === 0 ? (
-          <div className="small muted">{t("Every non-draft open PR already has an owner or reviewer.")}</div>
-        ) : (
-          <div className="list">
-            {data.unstaffed_prs.map((p) => (
-              <div key={p.number} className="list-row dispatch-triage-row">
-                <Tier tier={p.tier} />
-                <div className="stack tax-grow" style={{ gap: 4 }}>
-                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                    <Link to={prPath(repo, p.number)} style={{ fontWeight: 550 }}>
-                      #{p.number} {p.title}
-                    </Link>
-                    {p.mainline && <MainlineBadge compact m={p.mainline} />}
-                    {p.category_label && <span className="pill">{p.category_label}</span>}
-                    {p.overdue && <span className="ml-alert-chip bad">{Math.round(p.waiting_hours)}h</span>}
-                  </div>
-                  <div className="small muted">
-                    @{p.author} · {Math.round(p.waiting_hours)}h {t("waiting")}
-                  </div>
-                  {p.suggestions.length > 0 && (
-                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                      <span className="small muted">{t("Recommended")}:</span>
-                      {p.suggestions.map((s) => (
-                        <button
-                          key={s.login}
-                          type="button"
-                          className="chip-btn"
-                          style={{ borderStyle: "solid", height: 26 }}
-                          disabled={assignAct.isPending}
-                          title={s.reason}
-                          onClick={() => dispatchOne("pr", p.number, s.login, "reviewer", s.reason)}
-                        >
-                          <Icon name="plus" size={11} />
-                          @{s.login}
-                          <span className="muted">({s.reason})</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
+        <ErrorBox error={saveMember.error || feedbackAct.error} />
       </Section>
 
       {/* Unowned P0/P1 Issues Queue */}
@@ -600,6 +693,8 @@ export function DispatchTab({ repo }: { repo: string }) {
           </div>
         </Section>
       )}
+      {/* SLA Radar & Feishu Group Digest Push */}
+      <RadarDigestTab repo={repo} onOpenFeishuGuide={onOpenFeishuGuide} />
     </div>
   );
 }
@@ -650,8 +745,8 @@ function MemberCapacityEditor({
           <input value={oooUntil} onChange={(e) => setOooUntil(e.target.value)} placeholder="2026-05-01" />
         </label>
         <label className="stack" style={{ gap: 4 }}>
-          <span className="small muted">{t("Feishu open_id (optional)")}</span>
-          <input value={feishuId} onChange={(e) => setFeishuId(e.target.value)} placeholder="ou_..." />
+          <span className="small muted">{t("Feishu email or open_id (for DM reminders)")}</span>
+          <input value={feishuId} onChange={(e) => setFeishuId(e.target.value)} placeholder="alice@company.com / ou_..." />
         </label>
       </div>
       <div className="ml-editor-grid">
@@ -696,7 +791,13 @@ function MemberCapacityEditor({
 
 // ---- Roadmap Tab: SLA Radar & Feishu Digest ----------------------------------------------------
 
-export function RadarDigestTab({ repo }: { repo: string }) {
+export function RadarDigestTab({
+  repo,
+  onOpenFeishuGuide,
+}: {
+  repo: string;
+  onOpenFeishuGuide?: (mode: "app" | "webhook") => void;
+}) {
   const t = useT();
   const toast = useToast();
   const q = useRepoDispatch(repo);
@@ -841,6 +942,7 @@ export function RadarDigestTab({ repo }: { repo: string }) {
       {/* Feishu Digest & Push Center */}
       <Section
         title={t("Feishu digest & alert push")}
+        tour="feishu-digest"
         aside={
           data.feishu_configured && (
             <button
@@ -868,12 +970,28 @@ export function RadarDigestTab({ repo }: { repo: string }) {
       >
         <div className="stack" style={{ gap: 12 }}>
           {!data.feishu_configured && (
-            <div className="strip dev" role="status">
-              <Icon name="alert" />
-              <span>{t("Configure Feishu credentials or webhook in Settings to push digest cards.")}</span>
-              <Link to="/settings?tab=system" className="right">
-                {t("Configure Feishu")} →
-              </Link>
+            <div className="feishu-gotcha-box" role="status">
+              <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <Icon name="alert" size={15} />
+                <span className="small tax-grow">
+                  {t("Configure a Feishu group Custom Bot Webhook in 1 minute, or connect a Feishu app to push digest cards.")}
+                </span>
+                <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                  {onOpenFeishuGuide && (
+                    <button
+                      type="button"
+                      className="primary sm"
+                      onClick={() => onOpenFeishuGuide("webhook")}
+                    >
+                      <Icon name="compass" size={13} />
+                      {t("Open Feishu setup guide")}
+                    </button>
+                  )}
+                  <Link to="/settings?tab=system" className="btn ghost sm">
+                    {t("Configure Feishu")} →
+                  </Link>
+                </div>
+              </div>
             </div>
           )}
 

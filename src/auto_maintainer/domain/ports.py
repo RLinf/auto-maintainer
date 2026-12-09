@@ -714,7 +714,7 @@ class Notifier(Protocol):
 
 @runtime_checkable
 class FeishuPort(Protocol):
-    """Feishu/Lark document reader (Docx, Wiki, Bitable) and interactive card sender."""
+    """Feishu/Lark document reader/writer (Docx, Wiki, Bitable, Sheets) and card sender."""
 
     async def status(self) -> dict[str, Any]: ...
     async def check_connection(self) -> dict[str, Any]: ...
@@ -724,6 +724,16 @@ class FeishuPort(Protocol):
     async def send_card(
         self, card: dict[str, Any], *, chat_id: str | None = None
     ) -> bool: ...
+    async def send_user_card(self, target: str, card: dict[str, Any]) -> bool: ...
+    async def write_doc_feedback(
+        self,
+        ref: FeishuDocRef,
+        *,
+        title: str,
+        markdown: str,
+        rows: list[dict[str, str]],
+        sync_block_id: str | None = None,
+    ) -> dict[str, Any]: ...
 
 
 @runtime_checkable

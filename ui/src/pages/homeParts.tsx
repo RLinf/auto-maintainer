@@ -16,8 +16,7 @@ import { Skeleton, useToast } from "../ui";
 import { holds, Person, PrPeopleLine } from "../avatar";
 import { useAliasOf } from "../aliases";
 import { ProgressInline } from "../progress";
-import { CategoryPill, TopicPill } from "../taxonomy";
-import { MainlineBadge } from "../mainlines";
+import { ProjectBadge } from "../mainlines";
 import { isHomeOrder, resolveHomeOrder, writeHomeOrder, type HomeOrder } from "../viewState";
 
 // ---- getting started ---------------------------------------------------------------------------
@@ -589,6 +588,11 @@ function HomePrRow({
   const agent = useAgent();
   const cls = p.classification;
   const ml = p.mainline;
+  const pickProject = () => {
+    if (ml && onPickMainline) onPickMainline(ml.mainline_id);
+    else if (cls?.topic_id && onPickTopic) onPickTopic(cls.topic_id);
+    else if (cls && onPickCategory) onPickCategory(cls.category_id);
+  };
   return (
     <label className="list-row pr-row" style={{ cursor: "pointer" }}>
       <input type="checkbox" checked={checked} onChange={onToggle} />
@@ -598,15 +602,7 @@ function HomePrRow({
           <Link to={prPath(p.repo, p.number)} state={{ from: "home" }} className="t" style={{ color: "var(--text)" }} onClick={(e) => e.stopPropagation()}>
             {p.title}
           </Link>
-          {ml && <MainlineBadge compact m={ml} onClick={onPickMainline ? () => onPickMainline(ml.mainline_id) : undefined} />}
-          {cls && <CategoryPill compact c={cls} onClick={onPickCategory ? () => onPickCategory(cls.category_id) : undefined} />}
-          {cls?.topic_title && cls.topic_id && (
-            <TopicPill
-              title={cls.topic_title}
-              overlap={cls.topic_overlap}
-              onClick={onPickTopic ? () => onPickTopic(cls.topic_id) : undefined}
-            />
-          )}
+          <ProjectBadge pr={p} onClick={ml || cls ? pickProject : undefined} />
         </span>
         <span className="meta">
           #{p.number} · <Person login={p.author} /> · <When at={p.updated_at} />

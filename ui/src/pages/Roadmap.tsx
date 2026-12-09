@@ -1,12 +1,15 @@
 // Roadmap & Task Mainlines: repository mainline command center with Feishu Docx/Wiki/Bitable
 // sync, Markdown planning-note parser, live GitHub reconciliation, and Gap/Drift detection.
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   api,
   type CategoryColor,
   type DeliverableProgress,
+  type EmergentTaskItem,
+  type FeishuProbeResult,
+  type FeishuSignal,
   type FeishuSourceRole,
   type Mainline,
   type MainlineDeliverable,
@@ -20,12 +23,17 @@ import { useRepos } from "../data";
 import { useT } from "../i18n";
 import { Icon } from "../icons";
 import {
+  detectFeishuUrlKind,
+  FeishuOnboardingGuide,
+  feishuProbeDiagnosis,
+  type FeishuGuideMode,
   MainlineSyncProgress,
   StagePill,
+  usePushFeishuFeedback,
   useRepoMainlines,
   useTriggerMainlineSync,
 } from "../mainlines";
-import { DispatchTab, RadarDigestTab, useRepoDispatch } from "../dispatch";
+import { DispatchTab, useRepoDispatch } from "../dispatch";
 import { openJob } from "../openJob";
 import { RepoTabs, useRepoScope } from "../repoScope";
 import { CATEGORY_COLORS } from "../taxonomy";
@@ -87,23 +95,25 @@ export default function RoadmapPage() {
   const dq = useRepoDispatch(scope);
   const data = q.data;
 
-  const gapBadge = (data?.gaps.length ?? 0) + (data?.drifts.length ?? 0) + (data?.blockers.length ?? 0);
   const unstaffedBadge = (dq.data?.unstaffed_prs.length ?? 0) + (dq.data?.unowned_issues.length ?? 0);
-  const slaBadge = dq.data?.sla_alerts.length ?? 0;
+  const planCount = (data?.roadmap?.mainlines.length ?? 0) + (data?.emergent_tasks?.length ?? 0);
   const tabs = [
-    { id: "mainlines", label: t("Mainlines"), count: data?.roadmap?.mainlines.length ?? 0 },
-    { id: "dispatch", label: t("Dispatch & Workload"), count: unstaffedBadge },
-    { id: "radar", label: t("SLA Radar & Digest"), count: slaBadge },
-    { id: "gaps", label: t("Gaps & Drift"), count: gapBadge },
+    { id: "mainlines", label: t("Plan & Scrum"), count: planCount },
+    { id: "dispatch", label: t("PR Assignment"), count: unstaffedBadge },
     { id: "feishu", label: t("Feishu & Planning"), count: data?.roadmap?.sources.length ?? 0 },
   ];
   const [tab, setTab] = useTab(tabs, "tab");
+  const [guideMode, setGuideMode] = useState<FeishuGuideMode | null>(null);
+  const openFeishuGuide = (m: FeishuGuideMode) => {
+    setGuideMode(m);
+    setTab("feishu");
+  };
 
   return (
     <div className="stack" style={{ gap: 16 }}>
       <PageHead
         title={t("Task mainlines")}
-        sub={t("Connect Feishu planning docs or paste notes, track mainline deliverables against live GitHub PRs, and spot gaps or status drifts.")}
+        sub={t("Unified project hub: connect any Feishu Plan / Scrum / PR Assignment docs (or run automatically from GitHub), reconcile live progress, and feed updates back to Feishu docs and members.")}
       />
       <RepoTabs names={names} scope={scope} onPick={setScope} />
       {scope && <MainlineSyncProgress repo={scope} />}
@@ -119,11 +129,18 @@ export default function RoadmapPage() {
       ) : data ? (
         <>
           <Tabs tabs={tabs} active={tab} onChange={setTab} />
-          {tab === "mainlines" && <MainlinesTab repo={scope} data={data} onSwitchTab={setTab} />}
-          {tab === "dispatch" && <DispatchTab repo={scope} />}
-          {tab === "radar" && <RadarDigestTab repo={scope} />}
-          {tab === "gaps" && <GapsTab repo={scope} data={data} />}
-          {tab === "feishu" && <FeishuSourcesTab repo={scope} data={data} />}
+          {tab === "mainlines" && (
+            <MainlinesTab repo={scope} data={data} onSwitchTab={setTab} onOpenFeishuGuide={openFeishuGuide} />
+          )}
+          {tab === "dispatch" && <DispatchTab repo={scope} onOpenFeishuGuide={openFeishuGuide} />}
+          {tab === "feishu" && (
+            <FeishuSourcesTab
+              repo={scope}
+              data={data}
+              requestedMode={guideMode}
+              onModeHandled={() => setGuideMode(null)}
+            />
+          )}
         </>
       ) : null}
     </div>
@@ -136,16 +153,20 @@ function MainlinesTab({
   repo,
   data,
   onSwitchTab,
+  onOpenFeishuGuide,
 }: {
   repo: string;
   data: RepoMainlinesView;
   onSwitchTab: (id: string) => void;
+  onOpenFeishuGuide: (mode: FeishuGuideMode) => void;
 }) {
   const t = useT();
   const toast = useToast();
   const sync = useTriggerMainlineSync(repo);
+  const pushFeedback = usePushFeishuFeedback(repo);
   const [editing, setEditing] = useState<Mainline | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [viewFilter, setViewFilter] = useState<"all" | "attention">("all");
 
   const saveRoadmap = useAct(
     (payload: { sources: MainlineRoadmap["sources"]; mainlines: Mainline[]; notes: string }) =>
@@ -164,8 +185,61 @@ function MainlinesTab({
   const roadmap = data.roadmap;
   const mainlines = roadmap?.mainlines ?? [];
   const sources = roadmap?.sources ?? [];
+  const emergentTasks = data.emergent_tasks ?? [];
+  const signals = data.signal_coverage ?? { plan: [], scrum: [], assignment: [] };
+  const writebackCount = sources.filter((s) => s.enabled && s.write_back).length;
+  const attentionCount = data.blockers.length + data.drifts.length + data.gaps.length;
   const summaryById = new Map(data.summaries.map((s) => [s.id, s]));
   const busy = !!data.active_job || sync.isPending;
+
+  const promoteEmergent = (et: EmergentTaskItem) => {
+    const newDeliv: MainlineDeliverable = {
+      ...emptyDeliverable(),
+      id: slugLocal(et.title, "d"),
+      title: et.title,
+      description: et.summary,
+      linked_prs: et.pr_numbers,
+      linked_topics: [et.id],
+      pinned: true,
+    };
+    const matchingMl = mainlines.find(
+      (m) => m.linked_categories.includes(et.category_id) || m.title.toLowerCase() === et.category_label.toLowerCase(),
+    );
+    if (matchingMl) {
+      const next = mainlines.map((m) =>
+        m.id === matchingMl.id ? { ...m, deliverables: [...m.deliverables, newDeliv] } : m,
+      );
+      commitMainlines(next, `${t("Added to plan")}: ${et.title}`);
+    } else {
+      const newMl: Mainline = {
+        ...emptyMainline(),
+        id: slugLocal(et.category_label || et.title, "ml"),
+        title: et.category_label || et.title,
+        color: et.category_color || "blue",
+        linked_categories: et.category_id ? [et.category_id] : [],
+        deliverables: [newDeliv],
+      };
+      commitMainlines([...mainlines, newMl], `${t("Added to plan")}: ${et.title}`);
+    }
+  };
+
+  const runFeishuFeedback = () =>
+    pushFeedback.mutate(
+      { write_docs: writebackCount > 0, notify_users: true, notify_group: data.feishu_status.webhook_configured },
+      {
+        onSuccess: (res) => {
+          const parts: string[] = [];
+          if (res.docs_updated.length > 0) parts.push(`${res.docs_updated.length} ${t("Feishu docs updated")}`);
+          if (res.users_notified.length > 0) parts.push(`${res.users_notified.length} ${t("members notified")}`);
+          if (res.group_sent) parts.push(t("Group card sent"));
+          toast({
+            title: parts.length ? t("Progress pushed to Feishu") : t("No Feishu write-back docs or member contacts configured yet"),
+            body: res.doc_errors.length ? res.doc_errors.join(" · ") : parts.join(" · ") || undefined,
+            icon: res.doc_errors.length ? "alert" : "check",
+          });
+        },
+      },
+    );
 
   const trigger = (mode: "sync" | "align") =>
     sync.mutate(
@@ -298,8 +372,36 @@ function MainlinesTab({
         </section>
       )}
 
-      {/* Focus Ratio & Actions */}
+      {/* Signal Coverage, Focus Ratio & Actions */}
       <section className="card stack" style={{ gap: 12 }}>
+        <div className="signal-strip">
+          {(
+            [
+              ["plan", t("Version Plan")],
+              ["scrum", t("Scrum Progress")],
+              ["assignment", t("PR Assignment")],
+            ] as const
+          ).map(([sig, label]) => {
+            const titles = signals[sig] ?? [];
+            const linked = titles.length > 0;
+            return (
+              <button
+                key={sig}
+                type="button"
+                className={`signal-chip${linked ? " linked" : ""}`}
+                onClick={() => onSwitchTab("feishu")}
+                title={linked ? titles.join(", ") : t("Click to link a Feishu doc (optional — works automatically from GitHub too)")}
+              >
+                <Icon name={linked ? "check" : "sparkles"} size={12} />
+                <span>{label}:</span>
+                <span className="muted">
+                  {linked ? titles.join(" / ") : t("Auto from GitHub")}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
         <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
           <div className="stack tax-grow" style={{ gap: 2 }}>
             <strong>{t("PR focus ratio")}</strong>
@@ -310,16 +412,21 @@ function MainlinesTab({
             </span>
           </div>
           <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-            {sources.length > 0 && (
-              <button type="button" className="primary sm" disabled={busy} onClick={() => trigger("sync")}>
-                <Icon name="refresh" size={14} />
-                {busy ? t("Syncing…") : t("Sync from Feishu")}
+            {(data.feishu_status.app_configured || data.feishu_status.webhook_configured) && (
+              <button
+                type="button"
+                className="primary sm"
+                disabled={pushFeedback.isPending}
+                onClick={runFeishuFeedback}
+              >
+                <Icon name="send" size={14} />
+                {pushFeedback.isPending ? t("Pushing…") : t("Push progress to Feishu")}
               </button>
             )}
-            {mainlines.length > 0 && (
-              <button type="button" className="sm" disabled={busy} onClick={() => trigger("align")}>
-                <Icon name="sparkles" size={14} />
-                {t("Align PRs")}
+            {sources.length > 0 && (
+              <button type="button" className="sm" disabled={busy} onClick={() => trigger("sync")}>
+                <Icon name="refresh" size={14} />
+                {busy ? t("Syncing…") : t("Sync from Feishu")}
               </button>
             )}
             <button type="button" className="sm" onClick={() => setEditing(emptyMainline())}>
@@ -331,6 +438,25 @@ function MainlinesTab({
               {t("Import from Feishu / Notes")}
             </button>
           </div>
+        </div>
+
+        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className={`chip-btn${viewFilter === "all" ? " on" : ""}`}
+            style={{ borderStyle: "solid", height: 28 }}
+            onClick={() => setViewFilter("all")}
+          >
+            {t("All tracks & tasks")} ({mainlines.length + emergentTasks.length})
+          </button>
+          <button
+            type="button"
+            className={`chip-btn${viewFilter === "attention" ? " on" : ""}`}
+            style={{ borderStyle: "solid", height: 28 }}
+            onClick={() => setViewFilter("attention")}
+          >
+            {t("Drifts, blockers & gaps")} ({attentionCount})
+          </button>
         </div>
 
         {fr.total_open > 0 && (
@@ -357,7 +483,7 @@ function MainlinesTab({
             </div>
           </div>
         )}
-        <ErrorBox error={sync.error || saveRoadmap.error} />
+        <ErrorBox error={sync.error || saveRoadmap.error || pushFeedback.error} />
       </section>
 
       {/* Inline Editor */}
@@ -370,23 +496,85 @@ function MainlinesTab({
         />
       )}
 
+      {/* Inline Attention View OR Unified Tracks + Emergent PR Clusters */}
+      {viewFilter === "attention" ? (
+        <GapsTab repo={repo} data={data} />
+      ) : (
+        <>
       {/* Mainline Cards */}
       {mainlines.length === 0 && !editing ? (
-        <Empty icon="compass">
-          <div className="stack" style={{ gap: 8, alignItems: "center" }}>
-            <span>{t("No task mainlines configured yet for this repository.")}</span>
-            <div className="row" style={{ gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
-              <button type="button" className="primary sm" onClick={() => onSwitchTab("feishu")}>
-                <Icon name="file" size={14} />
-                {t("Connect Feishu doc or paste notes")}
+        <section className="card stack" style={{ gap: 14 }}>
+          <div className="stack" style={{ gap: 4 }}>
+            <div className="row" style={{ gap: 8 }}>
+              <Icon name="compass" size={18} />
+              <strong>{t("No task mainlines configured yet for this repository.")}</strong>
+            </div>
+            <span className="small muted">
+              {t("Choose how you want to bring in your team's roadmap:")}
+            </span>
+          </div>
+          <div className="feishu-quickstart-grid">
+            <div className="feishu-quickstart-card">
+              <div className="row" style={{ gap: 6, justifyContent: "space-between" }}>
+                <span className="row" style={{ gap: 6 }}>
+                  <Icon name="file" size={15} />
+                  <strong>{t("Auto-sync Feishu docs")}</strong>
+                </span>
+                <span className="pill status-ok">{t("Recommended")}</span>
+              </div>
+              <p className="small muted" style={{ margin: 0 }}>
+                {t("Connect Feishu Docx, Wiki, or Bitable links with a guided 4-step wizard.")}
+              </p>
+              <button
+                type="button"
+                className="primary sm"
+                onClick={() => onOpenFeishuGuide("app")}
+              >
+                <Icon name="compass" size={14} />
+                {t("Open Feishu setup guide")}
               </button>
-              <button type="button" className="sm" onClick={() => setEditing(emptyMainline())}>
+            </div>
+
+            <div className="feishu-quickstart-card">
+              <div className="row" style={{ gap: 6, justifyContent: "space-between" }}>
+                <span className="row" style={{ gap: 6 }}>
+                  <Icon name="sparkles" size={15} />
+                  <strong>{t("Paste planning notes")}</strong>
+                </span>
+                <span className="pill">{t("Instant")}</span>
+              </div>
+              <p className="small muted" style={{ margin: 0 }}>
+                {t("Copy any Feishu doc or meeting notes and let AI extract mainlines as a draft.")}
+              </p>
+              <button
+                type="button"
+                className="sm"
+                onClick={() => onOpenFeishuGuide("paste")}
+              >
+                <Icon name="sparkles" size={14} />
+                {t("Paste planning notes")}
+              </button>
+            </div>
+
+            <div className="feishu-quickstart-card">
+              <div className="row" style={{ gap: 6 }}>
+                <Icon name="plus" size={15} />
+                <strong>{t("Create mainline manually")}</strong>
+              </div>
+              <p className="small muted" style={{ margin: 0 }}>
+                {t("Define P0/P1/P2 mainlines and deliverables directly on the dashboard.")}
+              </p>
+              <button
+                type="button"
+                className="sm"
+                onClick={() => setEditing(emptyMainline())}
+              >
                 <Icon name="plus" size={14} />
                 {t("Create mainline manually")}
               </button>
             </div>
           </div>
-        </Empty>
+        </section>
       ) : (
         <div className="stack" style={{ gap: 12 }}>
           {mainlines.map((ml) => {
@@ -472,6 +660,54 @@ function MainlinesTab({
             );
           })}
         </div>
+      )}
+
+      {/* Emergent / Unplanned PR Clusters (unified into the same Plan & Scrum board) */}
+      {emergentTasks.length > 0 && (
+        <Section
+          title={`${t("Emergent PR tasks (unplanned)")} (${emergentTasks.length})`}
+          hint={t("Active multi-PR work detected automatically from GitHub that is not yet in the version plan.")}
+        >
+          <div className="list">
+            {emergentTasks.map((et) => (
+              <div key={et.id} className="list-row">
+                <div className="stack tax-grow" style={{ gap: 4 }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <span className={`cat-pill compact cat-${et.category_color}`}>
+                      <span className="cat-dot" aria-hidden="true" />
+                      <span>{et.category_label}</span>
+                    </span>
+                    <strong>{et.title}</strong>
+                    {et.overlap_warning && (
+                      <span className="ml-alert-chip warn" title={et.overlap_warning}>
+                        ⚠ {t("Possible overlap")}
+                      </span>
+                    )}
+                  </div>
+                  {et.summary && <span className="small muted">{et.summary}</span>}
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    {et.prs.map((p) => (
+                      <Link key={p.number} to={prPath(repo, p.number)} className="pill">
+                        #{p.number} {p.title}
+                      </Link>
+                    ))}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="sm"
+                  disabled={saveRoadmap.isPending}
+                  onClick={() => promoteEmergent(et)}
+                >
+                  <Icon name="plus" size={13} />
+                  {t("Promote to plan")}
+                </button>
+              </div>
+            ))}
+          </div>
+        </Section>
+      )}
+        </>
       )}
     </div>
   );
@@ -727,23 +963,49 @@ function MainlineEditor({
 
 // ---- Tab 2: Feishu & Planning ------------------------------------------------------------------
 
-function FeishuSourcesTab({ repo, data }: { repo: string; data: RepoMainlinesView }) {
+function FeishuSourcesTab({
+  repo,
+  data,
+  requestedMode,
+  onModeHandled,
+}: {
+  repo: string;
+  data: RepoMainlinesView;
+  requestedMode?: FeishuGuideMode | null;
+  onModeHandled?: () => void;
+}) {
   const t = useT();
   const toast = useToast();
   const sync = useTriggerMainlineSync(repo);
+  const pushFeedback = usePushFeishuFeedback(repo);
+  const urlInputRef = useRef<HTMLInputElement>(null);
+  const notesInputRef = useRef<HTMLTextAreaElement>(null);
 
   const [title, setTitle] = useState("");
   const [url, setUrl] = useState("");
-  const [role, setRole] = useState<FeishuSourceRole>("roadmap");
+  const [role, setRole] = useState<FeishuSourceRole>("plan");
+  const [selectedSignals, setSelectedSignals] = useState<FeishuSignal[]>(["plan"]);
+  const [writeBack, setWriteBack] = useState(true);
   const [syncNow, setSyncNow] = useState(true);
+  const [probeResult, setProbeResult] = useState<FeishuProbeResult | null>(null);
 
   const [noteTitle, setNoteTitle] = useState("");
   const [markdown, setMarkdown] = useState("");
 
   const addSource = useAct(
-    (payload: { title: string; url: string; role: FeishuSourceRole; sync_now: boolean }) =>
+    (payload: { title: string; url: string; role: FeishuSourceRole; signals: FeishuSignal[]; write_back: boolean; sync_now: boolean }) =>
       api.post<{ applied: boolean; reason: string; sync_event: string | null }>(`/api/repos/${repo}/mainlines/sources`, payload),
     [["mainlines", repo], ["memory"]],
+  );
+  const updateSource = useAct(
+    ({ id, ...patch }: { id: string; signals?: FeishuSignal[]; write_back?: boolean }) =>
+      api.patch<{ applied: boolean; reason: string }>(`/api/repos/${repo}/mainlines/sources/${encodeURIComponent(id)}`, patch),
+    [["mainlines", repo], ["memory"]],
+  );
+  const probeSource = useAct(
+    (payload: { url: string }) =>
+      api.post<FeishuProbeResult>(`/api/repos/${repo}/mainlines/sources/probe`, payload),
+    [],
   );
   const delSource = useAct(
     (id: string) => api.del<{ applied: boolean; reason: string }>(`/api/repos/${repo}/mainlines/sources/${encodeURIComponent(id)}`),
@@ -759,23 +1021,50 @@ function FeishuSourcesTab({ repo, data }: { repo: string; data: RepoMainlinesVie
   const cached = data.feishu_status.cached_docs;
   const appReady = data.feishu_status.app_configured;
   const busy = !!data.active_job || sync.isPending;
+  const detectedKind = detectFeishuUrlKind(url);
+  const fetchErrors = data.draft?.fetch_errors ?? [];
+
+  const jumpToUrl = () => {
+    urlInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    urlInputRef.current?.focus();
+  };
+  const jumpToNotes = () => {
+    notesInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    notesInputRef.current?.focus();
+  };
+
+  const probeDiag = probeResult && !probeResult.ok ? feishuProbeDiagnosis(t, probeResult.hint_code) : null;
 
   return (
     <div className="stack" style={{ gap: 16 }}>
-      {!appReady && (
-        <div className="strip dev" role="status">
-          <Icon name="alert" />
-          <span>
-            {t("Feishu app credentials are not configured yet. Configure FEISHU_APP_ID and FEISHU_APP_SECRET to sync Docx, Wiki, and Bitable links directly — or paste planning notes below.")}
-          </span>
-          <Link to="/settings?tab=system" className="right">
-            {t("Configure Feishu")} →
-          </Link>
+      <FeishuOnboardingGuide
+        sourcesCount={sources.length}
+        requestedMode={requestedMode}
+        onModeHandled={onModeHandled}
+        onJumpToUrl={jumpToUrl}
+        onJumpToNotes={jumpToNotes}
+      />
+
+      {fetchErrors.length > 0 && (
+        <div className="feishu-probe-banner bad" role="alert">
+          <Icon name="alert" size={15} />
+          <div className="stack" style={{ gap: 4 }}>
+            <strong>{t("Some Feishu documents failed to fetch during the last sync")}</strong>
+            <ul className="small" style={{ margin: 0, paddingLeft: 18 }}>
+              {fetchErrors.map((err, i) => (
+                <li key={i}>{err}</li>
+              ))}
+            </ul>
+            <span className="small muted">
+              {t("Tip: In Feishu, open the doc's top-right ··· → Add Document App and grant Can view before syncing.")}
+            </span>
+          </div>
         </div>
       )}
 
       <Section
         title={t("Connected Feishu documents")}
+        tour="feishu-add-source"
         aside={
           sources.length > 0 && (
             <button
@@ -809,36 +1098,120 @@ function FeishuSourcesTab({ repo, data }: { repo: string; data: RepoMainlinesVie
             <div className="list">
               {sources.map((src) => {
                 const docInfo = cached[src.id];
+                const wbInfo = data.feedback_settings?.writebacks?.[src.id];
+                const curSignals: FeishuSignal[] =
+                  src.signals && src.signals.length > 0
+                    ? src.signals
+                    : src.role === "weekly" || src.role === "scrum"
+                      ? ["scrum"]
+                      : src.role === "bitable" || src.role === "task_table" || src.role === "assignment"
+                        ? ["assignment"]
+                        : ["plan"];
+                const toggleSig = (sig: FeishuSignal) => {
+                  const has = curSignals.includes(sig);
+                  const next = has ? curSignals.filter((x) => x !== sig) : [...curSignals, sig];
+                  if (next.length === 0) return;
+                  updateSource.mutate(
+                    { id: src.id, signals: next },
+                    { onSuccess: () => toast({ title: t("Source signals updated"), icon: "check" }) },
+                  );
+                };
                 return (
-                  <div key={src.id} className="list-row">
-                    <div className="stack tax-grow" style={{ gap: 3 }}>
+                  <div key={src.id} className="list-row feishu-secret-row">
+                    <div className="stack tax-grow" style={{ gap: 5 }}>
                       <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                         <strong>{src.title}</strong>
                         <span className="pill">{src.kind.toUpperCase()}</span>
-                        <span className="pill">{t(src.role)}</span>
                         {docInfo && (
                           <span className="small muted">
                             {t("Synced")} <When at={docInfo.fetched_at} />
                             {docInfo.records_count > 0 ? ` · ${docInfo.records_count} ${t("rows")}` : ""}
                           </span>
                         )}
+                        {wbInfo?.at && (
+                          <span className="small muted">
+                            · {t("Written back")} <When at={wbInfo.at} />
+                          </span>
+                        )}
                       </div>
                       <a href={src.url} target="_blank" rel="noreferrer" className="small muted truncate">
                         {src.url}
                       </a>
+                      <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                        {(
+                          [
+                            ["plan", t("Version Plan")],
+                            ["scrum", t("Scrum Progress")],
+                            ["assignment", t("PR Assignment")],
+                          ] as const
+                        ).map(([sig, label]) => {
+                          const on = curSignals.includes(sig);
+                          return (
+                            <button
+                              key={sig}
+                              type="button"
+                              className={`chip-btn${on ? " on" : ""}`}
+                              style={{ borderStyle: "solid", height: 24, fontSize: 11.5 }}
+                              disabled={updateSource.isPending}
+                              onClick={() => toggleSig(sig)}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                        <label className="row small" style={{ gap: 5, marginLeft: 4 }}>
+                          <input
+                            type="checkbox"
+                            checked={!!src.write_back}
+                            disabled={updateSource.isPending}
+                            onChange={(e) =>
+                              updateSource.mutate(
+                                { id: src.id, write_back: e.target.checked },
+                                { onSuccess: () => toast({ title: t("Write-back setting updated"), icon: "check" }) },
+                              )
+                            }
+                          />
+                          {t("Write progress back")}
+                        </label>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      className="ghost sm"
-                      disabled={delSource.isPending}
-                      onClick={() =>
-                        delSource.mutate(src.id, {
-                          onSuccess: () => toast({ title: t("Feishu source removed"), icon: "check" }),
-                        })
-                      }
-                    >
-                      {t("Remove")}
-                    </button>
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                      {appReady && (
+                        <button
+                          type="button"
+                          className="sm"
+                          disabled={pushFeedback.isPending}
+                          onClick={() =>
+                            pushFeedback.mutate(
+                              { write_docs: true, notify_users: false, notify_group: false, source_ids: [src.id] },
+                              {
+                                onSuccess: (res) =>
+                                  toast({
+                                    title: res.docs_updated.length ? t("Progress written to Feishu doc") : t("Write-back failed"),
+                                    body: res.doc_errors[0] || undefined,
+                                    icon: res.docs_updated.length ? "check" : "alert",
+                                  }),
+                              },
+                            )
+                          }
+                        >
+                          <Icon name="send" size={12} />
+                          {t("Write back now")}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="ghost sm"
+                        disabled={delSource.isPending}
+                        onClick={() =>
+                          delSource.mutate(src.id, {
+                            onSuccess: () => toast({ title: t("Feishu source removed"), icon: "check" }),
+                          })
+                        }
+                      >
+                        {t("Remove")}
+                      </button>
+                    </div>
                   </div>
                 );
               })}
@@ -846,61 +1219,192 @@ function FeishuSourcesTab({ repo, data }: { repo: string; data: RepoMainlinesVie
           )}
 
           <div className="tax-cat-editor">
-            <strong className="small">{t("Add Feishu Docx, Wiki, or Bitable link")}</strong>
+            <strong className="small">{t("Add Feishu Docx, Wiki, Bitable, or Sheet link")}</strong>
             <div className="ml-editor-grid">
               <input
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder={t("Document title, e.g. Q2 Roadmap")}
+                placeholder={t("Document title, e.g. v0.3 Plan / Scrum / PR Assignment")}
               />
               <input
+                ref={urlInputRef}
                 value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                placeholder="https://xxx.feishu.cn/docx/... or /wiki/... or /base/..."
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setUrl(next);
+                  setProbeResult(null);
+                }}
+                placeholder="https://xxx.feishu.cn/docx/... /wiki/... /base/... /sheets/..."
               />
-              <select value={role} onChange={(e) => setRole(e.target.value as FeishuSourceRole)}>
+              <select
+                value={role}
+                onChange={(e) => {
+                  const r = e.target.value as FeishuSourceRole;
+                  setRole(r);
+                  if (r === "plan" || r === "roadmap") setSelectedSignals(["plan"]);
+                  else if (r === "scrum" || r === "weekly") setSelectedSignals(["scrum"]);
+                  else if (r === "assignment" || r === "bitable") setSelectedSignals(["assignment"]);
+                }}
+              >
+                <option value="plan">{t("Version Plan")}</option>
+                <option value="scrum">{t("Scrum Progress")}</option>
+                <option value="assignment">{t("PR Assignment")}</option>
                 <option value="roadmap">{t("Roadmap")}</option>
-                <option value="weekly">{t("Weekly notes")}</option>
-                <option value="bitable">{t("Task Bitable")}</option>
-                <option value="spec">{t("Design spec")}</option>
               </select>
             </div>
+
+            <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <span className="small muted">{t("Document signals")}:</span>
+              {(
+                [
+                  ["plan", t("Version Plan")],
+                  ["scrum", t("Scrum Progress")],
+                  ["assignment", t("PR Assignment")],
+                ] as const
+              ).map(([sig, label]) => {
+                const on = selectedSignals.includes(sig);
+                return (
+                  <button
+                    key={sig}
+                    type="button"
+                    className={`chip-btn${on ? " on" : ""}`}
+                    style={{ borderStyle: "solid", height: 24, fontSize: 11.5 }}
+                    onClick={() =>
+                      setSelectedSignals((prev) => {
+                        const next = prev.includes(sig) ? prev.filter((x) => x !== sig) : [...prev, sig];
+                        return next.length ? next : prev;
+                      })
+                    }
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {detectedKind && (
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                {detectedKind === "docx" && (
+                  <span className="pill status-ok">{t("Detected: Feishu Docx")}</span>
+                )}
+                {detectedKind === "wiki" && (
+                  <span className="pill status-ok">{t("Detected: Feishu Wiki")}</span>
+                )}
+                {detectedKind === "bitable" && (
+                  <span className="pill status-ok">{t("Detected: Feishu Bitable")}</span>
+                )}
+                {detectedKind === "sheet" && (
+                  <span className="pill status-ok">{t("Detected: Feishu Sheet")}</span>
+                )}
+                {detectedKind === "invalid" && (
+                  <span className="small" style={{ color: "var(--warn)" }}>
+                    {t("Enter a valid Feishu/Lark /docx/, /wiki/, /base/, or /sheets/ link.")}
+                  </span>
+                )}
+              </div>
+            )}
+
+            <span className="small muted">
+              {t("Tip: Grant Can view in Feishu (··· → Add Document App) for read-only sync, or Can edit to let auto-maintainer write live progress back.")}
+            </span>
+
             <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+              <label className="row small" style={{ gap: 5 }}>
+                <input type="checkbox" checked={writeBack} onChange={(e) => setWriteBack(e.target.checked)} />
+                {t("Write progress back")}
+              </label>
               <label className="row small" style={{ gap: 5 }}>
                 <input type="checkbox" checked={syncNow} onChange={(e) => setSyncNow(e.target.checked)} disabled={!appReady} />
                 {t("Sync immediately after adding")}
               </label>
-              <button
-                type="button"
-                className="primary sm right"
-                disabled={!title.trim() || !url.trim() || addSource.isPending}
-                onClick={() =>
-                  addSource.mutate(
-                    { title: title.trim(), url: url.trim(), role, sync_now: appReady && syncNow },
-                    {
-                      onSuccess: (res) => {
-                        setTitle("");
-                        setUrl("");
-                        toast({
-                          title: res.applied ? t("Feishu source added") : t("Proposed for maintainer approval"),
-                          body: res.applied ? undefined : res.reason,
-                          icon: "check",
-                        });
+              <div className="row right" style={{ gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="sm"
+                  disabled={!url.trim() || detectedKind === "invalid" || probeSource.isPending}
+                  onClick={() =>
+                    probeSource.mutate(
+                      { url: url.trim() },
+                      {
+                        onSuccess: (res) => {
+                          setProbeResult(res);
+                          if (res.ok && res.title && !title.trim()) {
+                            setTitle(res.title);
+                          }
+                        },
                       },
-                    },
-                  )
-                }
-              >
-                <Icon name="plus" size={14} />
-                {addSource.isPending ? t("Adding…") : t("Add source")}
-              </button>
+                    )
+                  }
+                >
+                  <Icon name="check" size={14} />
+                  {probeSource.isPending ? t("Checking…") : t("Verify access & fetch title")}
+                </button>
+                <button
+                  type="button"
+                  className="primary sm"
+                  disabled={!title.trim() || !url.trim() || detectedKind === "invalid" || addSource.isPending}
+                  onClick={() =>
+                    addSource.mutate(
+                      {
+                        title: title.trim(),
+                        url: url.trim(),
+                        role,
+                        signals: selectedSignals,
+                        write_back: writeBack,
+                        sync_now: appReady && syncNow,
+                      },
+                      {
+                        onSuccess: (res) => {
+                          setTitle("");
+                          setUrl("");
+                          setProbeResult(null);
+                          toast({
+                            title: res.applied ? t("Feishu source added") : t("Proposed for maintainer approval"),
+                            body: res.applied ? undefined : res.reason,
+                            icon: "check",
+                          });
+                        },
+                      },
+                    )
+                  }
+                >
+                  <Icon name="plus" size={14} />
+                  {addSource.isPending ? t("Adding…") : t("Add source")}
+                </button>
+              </div>
             </div>
-            <ErrorBox error={addSource.error || delSource.error} />
+
+            {probeResult && (
+              <div className={`feishu-probe-banner ${probeResult.ok ? "ok" : "bad"}`} role="status">
+                <Icon name={probeResult.ok ? "check" : "alert"} size={15} />
+                {probeResult.ok ? (
+                  <div className="stack" style={{ gap: 2 }}>
+                    <strong>
+                      {t("Document readable")}: {probeResult.title}
+                    </strong>
+                    <span className="small muted">
+                      {probeResult.chars ?? 0} {t("characters")}
+                      {(probeResult.records_count ?? 0) > 0 ? ` · ${probeResult.records_count} ${t("rows")}` : ""}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="stack" style={{ gap: 3 }}>
+                    <strong>{probeDiag?.title}</strong>
+                    <span className="small">{probeDiag?.fix}</span>
+                    {probeResult.error && (
+                      <code className="small muted">{probeResult.error}</code>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <ErrorBox error={addSource.error || delSource.error || probeSource.error} />
           </div>
         </div>
       </Section>
 
-      <Section title={t("Paste planning notes or exported Feishu Markdown")}>
+      <Section title={t("Paste planning notes or exported Feishu Markdown")} tour="feishu-paste-notes">
         <div className="stack" style={{ gap: 10 }}>
           <p className="small muted" style={{ margin: 0 }}>
             {t("Paste meeting notes, OKRs, or a copied Feishu document. An agent will extract structured mainlines and deliverables as a draft for your review.")}
@@ -911,6 +1415,7 @@ function FeishuSourcesTab({ repo, data }: { repo: string; data: RepoMainlinesVie
             placeholder={t("Notes title, e.g. Weekly sync 2026-04")}
           />
           <textarea
+            ref={notesInputRef}
             rows={8}
             value={markdown}
             onChange={(e) => setMarkdown(e.target.value)}

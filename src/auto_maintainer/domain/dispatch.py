@@ -861,6 +861,57 @@ def build_feishu_assignment_card(
     }
 
 
+def build_feishu_personal_progress_card(
+    repo: str,
+    *,
+    login: str,
+    desk: MyDeskView,
+    merged_deliverables: Sequence[str] = (),
+    dashboard_url: str = "",
+) -> dict[str, Any]:
+    """Build a direct Feishu DM card with one member's active reviews, blockers, and progress."""
+    lines: list[str] = [f"**@{login}** 在 `{repo}` 的实时任务进展与待办："]
+    if desk.blocking_others:
+        lines.append(f"\n**待你审阅 ({len(desk.blocking_others)}):**")
+        for p in desk.blocking_others[:6]:
+            overdue = " 🔴超时" if p.overdue else ""
+            lines.append(
+                f"- PR #{p.number} {p.title[:65]}（已等 {int(p.waiting_hours)}h{overdue}）"
+            )
+    if desk.my_prs_need_action:
+        lines.append(
+            f"\n**你的 PR 待处理 / CI 阻塞 ({len(desk.my_prs_need_action)}):**"
+        )
+        for p in desk.my_prs_need_action[:6]:
+            lines.append(f"- PR #{p.number} {p.title[:65]}（状态: {p.court}）")
+    if desk.ready_to_land:
+        lines.append(f"\n**就绪待合入 ({len(desk.ready_to_land)}):**")
+        for p in desk.ready_to_land[:4]:
+            lines.append(f"- ✅ PR #{p.number} {p.title[:65]}")
+    if merged_deliverables:
+        lines.append("\n**名下已合入可结项任务:**")
+        for title in merged_deliverables[:5]:
+            lines.append(f"- 🎉 {title}")
+    if len(lines) == 1:
+        lines.append("\n✅ 当前名下无阻塞或待处理 PR。")
+    if dashboard_url:
+        lines.append(f"\n[前往项目管理中心]({dashboard_url})")
+    has_urgent = any(p.overdue for p in desk.blocking_others) or any(
+        p.court == "ci" for p in desk.my_prs_need_action
+    )
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {
+                "tag": "plain_text",
+                "content": f"个人进展与待办提醒 · {repo}",
+            },
+            "template": "orange" if has_urgent else "blue",
+        },
+        "elements": [{"tag": "markdown", "content": "\n".join(lines)}],
+    }
+
+
 def category_reviewers_for(
     taxonomy: PrTaxonomy | None, classification: PrClassification | None
 ) -> list[str]:

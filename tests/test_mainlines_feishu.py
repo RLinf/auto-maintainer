@@ -38,7 +38,9 @@ from auto_maintainer.domain.mainlines import (
     MainlineDeliverable,
     MainlineRoadmap,
     PrMainlineMatch,
+    classify_feishu_error,
     dump_mainlines_yaml,
+    infer_feishu_signals,
     mainlines_to_stage_goals,
     parse_feishu_url,
     parse_mainlines_yaml,
@@ -48,7 +50,7 @@ from auto_maintainer.domain.mainlines import (
 from auto_maintainer.domain.permissions import Permission
 from auto_maintainer.domain.records import PersonAlias
 from auto_maintainer.domain.snapshot import CheckRun, IssueSnapshot, PrFile, PrSnapshot
-from auto_maintainer.notify.feishu import FeishuClient
+from auto_maintainer.notify.feishu import FeishuClient, docx_blocks_to_markdown
 from auto_maintainer.testing.fakes import FakeSecrets
 from auto_maintainer.testing.harness import Harness
 from auto_maintainer.web.app import create_app
@@ -673,5 +675,379 @@ async def test_mainline_playbook_scan_and_web_api(tmp_path: Path) -> None:
             assert gap_res.status_code == 200, gap_res.text
             assert gap_res.json()["issue_number"] == 500
             assert gap_res.json()["action_id"]
+    finally:
+        await h.close()
+
+
+def test_classify_feishu_error_hints() -> None:
+    assert (
+        classify_feishu_error("Feishu auth failed (code 10014): invalid secret")
+        == "auth"
+    )
+    assert (
+        classify_feishu_error("Feishu API failed (code 99991672): missing scope")
+        == "app_scope"
+    )
+    assert (
+        classify_feishu_error(
+            "Feishu API /docx/v1/documents/x failed (code 1770032): forbidden"
+        )
+        == "doc_collaborator"
+    )
+    assert classify_feishu_error("403 permission denied") == "doc_collaborator"
+    assert (
+        classify_feishu_error("Feishu API failed (code 1770002): not found")
+        == "not_found"
+    )
+    assert classify_feishu_error("connection reset by peer") == "other"
+
+
+@pytest.mark.asyncio
+async def test_feishu_source_probe_and_roles(tmp_path: Path) -> None:
+    h = await Harness.create(tmp_path)
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+        doc_url = "https://org.feishu.cn/docx/ProbeDoc12345"
+        h.feishu.docs["ProbeDoc12345"] = FeishuFetchedDoc(
+            source_id="probe",
+            title="Q3 Hardware Plan",
+            kind="docx",
+            revision="1",
+            markdown="# Q3 Hardware Plan\n- Ship driver v3",
+            fetched_at=datetime.now(UTC),
+        )
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        async with _client(app, "maria") as c:
+            # Valid readable document probe
+            ok = await c.post(
+                f"/api/repos/{REPO}/mainlines/sources/probe",
+                json={"url": doc_url},
+            )
+            assert ok.status_code == 200, ok.text
+            body = ok.json()
+            assert body["ok"] is True
+            assert body["title"] == "Q3 Hardware Plan"
+            assert body["kind"] == "docx"
+            assert body["chars"] > 10
+
+            # Invalid URL probe returns structured hint_code
+            bad_url = await c.post(
+                f"/api/repos/{REPO}/mainlines/sources/probe",
+                json={"url": "https://example.com/not-feishu"},
+            )
+            assert bad_url.status_code == 200
+            assert bad_url.json()["ok"] is False
+            assert bad_url.json()["hint_code"] == "invalid_url"
+
+            # Unconfigured app returns auth hint_code
+            h.feishu.app_configured = False
+            no_auth = await c.post(
+                f"/api/repos/{REPO}/mainlines/sources/probe",
+                json={"url": doc_url},
+            )
+            assert no_auth.status_code == 200
+            assert no_auth.json()["ok"] is False
+            assert no_auth.json()["hint_code"] == "auth"
+            h.feishu.app_configured = True
+
+            # 403 / 1770032 permission error classifies as doc_collaborator
+            orig_fetch = h.feishu.fetch_doc
+
+            async def _deny(ref: Any, *, source_id: str = "") -> FeishuFetchedDoc:
+                raise RuntimeError("Feishu API failed (code 1770032): forbidden")
+
+            h.feishu.fetch_doc = _deny  # type: ignore[method-assign]
+            denied = await c.post(
+                f"/api/repos/{REPO}/mainlines/sources/probe",
+                json={"url": doc_url},
+            )
+            h.feishu.fetch_doc = orig_fetch  # type: ignore[method-assign]
+            assert denied.status_code == 200
+            assert denied.json()["ok"] is False
+            assert denied.json()["hint_code"] == "doc_collaborator"
+
+            # UI dropdown roles ("bitable" and "spec") are accepted
+            for role, url in (
+                ("bitable", "https://org.feishu.cn/base/BaseApp123456"),
+                ("spec", "https://org.feishu.cn/wiki/WikiSpec12345"),
+            ):
+                add = await c.post(
+                    f"/api/repos/{REPO}/mainlines/sources",
+                    json={
+                        "title": f"Test {role}",
+                        "url": url,
+                        "role": role,
+                        "sync_now": False,
+                    },
+                )
+                assert add.status_code == 200, add.text
+                assert add.json()["source"]["role"] == role
+    finally:
+        await h.close()
+
+
+def test_feishu_sheets_url_signals_and_am_sync_skip() -> None:
+    ref = parse_feishu_url("https://team.feishu.cn/sheets/ShtTok123456?sheet=abc123")
+    assert ref is not None
+    assert ref.kind == "sheet"
+    assert ref.token == "ShtTok123456"
+    assert ref.table_id == "abc123"
+
+    assert infer_feishu_signals("v0.3 Version Plan", "plan") == ["plan"]
+    assert infer_feishu_signals("当前任务 Scrum 进展", "scrum") == ["scrum"]
+    assert infer_feishu_signals("PR 分配表", "assignment") == ["assignment"]
+    assert infer_feishu_signals("v0.3 Plan + Scrum 进展 + PR 分配", "roadmap") == [
+        "plan",
+        "scrum",
+        "assignment",
+    ]
+
+    # Reading Docx must stop before our managed [AM-SYNC] feedback block
+    md = docx_blocks_to_markdown(
+        [
+            {
+                "block_type": 3,
+                "heading1": {"elements": [{"text_run": {"content": "Human Plan"}}]},
+            },
+            {
+                "block_type": 2,
+                "text": {"elements": [{"text_run": {"content": "Keep this"}}]},
+            },
+            {
+                "block_type": 4,
+                "heading2": {
+                    "elements": [
+                        {
+                            "text_run": {
+                                "content": "🤖 Auto-Maintainer 实时进展同步 [AM-SYNC]"
+                            }
+                        }
+                    ]
+                },
+            },
+            {
+                "block_type": 15,
+                "quote": {"elements": [{"text_run": {"content": "Generated tail"}}]},
+            },
+        ]
+    )
+    assert "Human Plan" in md and "Keep this" in md
+    assert "Generated tail" not in md
+
+
+@pytest.mark.asyncio
+async def test_feishu_client_sheets_writeback_and_user_dm() -> None:
+    secrets = FakeSecrets({FEISHU_APP_ID: "cli_test", FEISHU_APP_SECRET: "sec_test"})
+    requests: list[tuple[str, str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        requests.append((request.method, path, dict(request.url.params)))
+        if path.endswith("/auth/v3/tenant_access_token/internal"):
+            return httpx.Response(
+                200, json={"code": 0, "tenant_access_token": "tok_1", "expire": 7200}
+            )
+        if path.endswith("/sheets/v3/spreadsheets/ShtTok123456"):
+            return httpx.Response(
+                200, json={"code": 0, "data": {"spreadsheet": {"title": "PR 分配表"}}}
+            )
+        if path.endswith("/sheets/v3/spreadsheets/ShtTok123456/sheets/query"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "sheets": [
+                            {"sheet_id": "s1", "title": "主表"},
+                            {"sheet_id": "s_sync", "title": "AM实时同步"},
+                        ]
+                    },
+                },
+            )
+        if path.endswith("/sheets/v2/spreadsheets/ShtTok123456/values/s1"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "valueRange": {
+                            "values": [
+                                ["PR", "Reviewer"],
+                                ["#101", "maria"],
+                            ]
+                        }
+                    },
+                },
+            )
+        if path.endswith("/sheets/v2/spreadsheets/ShtTok123456/values"):
+            return httpx.Response(200, json={"code": 0, "data": {"updatedRows": 2}})
+        if path.endswith("/docx/v1/documents/DocWb123456/blocks/DocWb123456/children"):
+            if request.method == "GET":
+                return httpx.Response(200, json={"code": 0, "data": {"items": []}})
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "children": [
+                            {"block_id": "blk_h2"},
+                            {"block_id": "blk_body"},
+                        ]
+                    },
+                },
+            )
+        if path.endswith("/docx/v1/documents/DocWb123456/blocks/blk_body"):
+            return httpx.Response(
+                200, json={"code": 0, "data": {"block": {"block_id": "blk_body"}}}
+            )
+        if path.endswith("/im/v1/messages"):
+            return httpx.Response(
+                200, json={"code": 0, "data": {"message_id": "om_dm"}}
+            )
+        raise AssertionError(
+            f"unexpected Feishu request: {request.method} {request.url}"
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
+        client = FeishuClient(secrets, client=hc)
+
+        # Read Feishu Sheet (skips AM实时同步 tab)
+        sref = parse_feishu_url("https://team.feishu.cn/sheets/ShtTok123456")
+        assert sref is not None
+        sdoc = await client.fetch_doc(sref)
+        assert sdoc.title == "PR 分配表"
+        assert len(sdoc.records) == 1
+        assert sdoc.records[0]["Reviewer"] == "maria"
+
+        # Write back to Sheet tab AM实时同步
+        wb_sheet = await client.write_doc_feedback(
+            sref,
+            title="PR 分配",
+            markdown="summary",
+            rows=[
+                {
+                    "模块": "真机",
+                    "任务/PR": "#101",
+                    "负责人/审阅人": "@maria",
+                    "文档状态": "-",
+                    "GitHub实况": "评审中",
+                    "联动建议": "",
+                    "更新时间": "2026-12-09",
+                }
+            ],
+        )
+        assert wb_sheet["ok"] is True
+        assert wb_sheet["sync_block_id"] == "s_sync"
+
+        # Write back to Docx: 1st call creates [AM-SYNC] + body block, 2nd call PATCHes in place
+        dref = parse_feishu_url("https://team.feishu.cn/docx/DocWb123456")
+        assert dref is not None
+        wb1 = await client.write_doc_feedback(
+            dref, title="Scrum", markdown="v1 progress", rows=[]
+        )
+        assert wb1["sync_block_id"] == "blk_body"
+        wb2 = await client.write_doc_feedback(
+            dref,
+            title="Scrum",
+            markdown="v2 progress",
+            rows=[],
+            sync_block_id=wb1["sync_block_id"],
+        )
+        assert wb2["ok"] is True
+        assert any(
+            m == "PATCH" and p.endswith("/blocks/blk_body") for m, p, _ in requests
+        )
+
+        # Direct user DM by email & open_id
+        assert await client.send_user_card("maria@example.com", {"header": {}}) is True
+        assert await client.send_user_card("ou_12345", {"header": {}}) is True
+        dm_types = [
+            params.get("receive_id_type")
+            for _, p, params in requests
+            if p.endswith("/im/v1/messages")
+        ]
+        assert dm_types == ["email", "open_id"]
+
+
+@pytest.mark.asyncio
+async def test_feishu_two_way_feedback_api_and_assign_dm(tmp_path: Path) -> None:
+    h = await Harness.create(tmp_path)
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+        pr1 = _pr(201, "feat: force control driver", paths=["drivers/force.py"])
+        h.forge.prs[(REPO, 201)] = pr1
+        await h.store.save_snapshot(pr1)
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        async with _client(app, "maria") as c:
+            # Configure member Feishu email contact
+            prof = await c.put(
+                f"/api/repos/{REPO}/dispatch/members/maria",
+                json={
+                    "weekly_review_cap": 6,
+                    "weekly_owner_cap": 4,
+                    "focus_areas": ["drivers"],
+                    "feishu_open_id": "maria@example.com",
+                },
+            )
+            assert prof.status_code == 200, prof.text
+
+            # Add Feishu PR Assignment sheet with write_back=True
+            add = await c.post(
+                f"/api/repos/{REPO}/mainlines/sources",
+                json={
+                    "title": "PR 分配表",
+                    "url": "https://org.feishu.cn/sheets/AssignSht123",
+                    "role": "assignment",
+                    "signals": ["assignment"],
+                    "write_back": True,
+                    "sync_now": False,
+                },
+            )
+            assert add.status_code == 200, add.text
+            src_id = add.json()["source"]["id"]
+
+            # PATCH signals & write_back
+            patch = await c.patch(
+                f"/api/repos/{REPO}/mainlines/sources/{src_id}",
+                json={"signals": ["scrum", "assignment"], "write_back": True},
+            )
+            assert patch.status_code == 200, patch.text
+
+            # Assign PR #201 to maria with notify_feishu=True -> sends direct DM + refreshes assignment doc
+            asgn = await c.post(
+                f"/api/repos/{REPO}/dispatch/assign",
+                json={
+                    "items": [
+                        {
+                            "kind": "pr",
+                            "number": 201,
+                            "login": "maria",
+                            "role": "reviewer",
+                        }
+                    ],
+                    "notify_feishu": True,
+                },
+            )
+            assert asgn.status_code == 200, asgn.text
+            assert asgn.json()["feishu_sent"] == 1
+            assert asgn.json()["docs_refreshed"] == 1
+            assert any(
+                dest == "maria@example.com" for dest, _ in h.feishu.sent_user_cards
+            )
+            assert "AssignSht123" in h.feishu.doc_writebacks
+
+            # Trigger explicit Feishu feedback endpoint (doc write-back + personal progress DM)
+            fb = await c.post(
+                f"/api/repos/{REPO}/mainlines/feishu-feedback",
+                json={"write_docs": True, "notify_users": True, "notify_group": False},
+            )
+            assert fb.status_code == 200, fb.text
+            fdata = fb.json()
+            assert len(fdata["docs_updated"]) == 1
+            assert "maria" in fdata["users_notified"]
     finally:
         await h.close()

@@ -1425,6 +1425,8 @@ class FakeFeishu:
         self.webhook_configured: bool = False
         self.docs: dict[str, FeishuFetchedDoc] = {}
         self.sent_cards: list[tuple[str | None, dict[str, Any]]] = []
+        self.sent_user_cards: list[tuple[str, dict[str, Any]]] = []
+        self.doc_writebacks: dict[str, dict[str, Any]] = {}
 
     async def status(self) -> dict[str, Any]:
         return {
@@ -1456,6 +1458,39 @@ class FakeFeishu:
             return False
         self.sent_cards.append((chat_id, card))
         return True
+
+    async def send_user_card(self, target: str, card: dict[str, Any]) -> bool:
+        dest = (target or "").strip()
+        if not self.app_configured or not dest:
+            return False
+        self.sent_user_cards.append((dest, card))
+        return True
+
+    async def write_doc_feedback(
+        self,
+        ref: FeishuDocRef,
+        *,
+        title: str,
+        markdown: str,
+        rows: list[dict[str, str]],
+        sync_block_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.app_configured:
+            raise RuntimeError("Feishu app credentials are not configured")
+        bid = sync_block_id or f"blk_{ref.token[:8]}"
+        self.doc_writebacks[ref.token] = {
+            "kind": ref.kind,
+            "title": title,
+            "markdown": markdown,
+            "rows": rows,
+            "sync_block_id": bid,
+        }
+        return {
+            "ok": True,
+            "kind": ref.kind,
+            "sync_block_id": bid,
+            "updated_rows": len(rows),
+        }
 
 
 def report(text: str = "# Review\n\nNo findings.") -> AgentResult:

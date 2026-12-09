@@ -349,8 +349,9 @@ export interface RepoTaxonomyView {
 
 // ---- Task Mainlines & Feishu Integration -------------------------------------------------------
 
-export type FeishuSourceKind = "docx" | "wiki" | "bitable";
-export type FeishuSourceRole = "roadmap" | "weekly" | "bitable" | "spec";
+export type FeishuSourceKind = "docx" | "wiki" | "bitable" | "sheet";
+export type FeishuSignal = "plan" | "scrum" | "assignment";
+export type FeishuSourceRole = "plan" | "scrum" | "assignment" | "roadmap" | "weekly" | "bitable" | "spec" | "task_table";
 export type DeliverableStage = "gap" | "planned" | "in_progress" | "in_review" | "blocked" | "done";
 export type AlignmentKind = "critical_path" | "on_track" | "off_track";
 
@@ -360,9 +361,13 @@ export interface FeishuSourceConfig {
   url: string;
   kind: FeishuSourceKind;
   role: FeishuSourceRole;
+  signals?: FeishuSignal[];
+  write_back?: boolean;
+  sync_block_id?: string | null;
   enabled: boolean;
   last_synced_at?: string | null;
   last_revision?: string | null;
+  last_writeback_at?: string | null;
 }
 
 export interface MainlineDeliverable {
@@ -496,6 +501,32 @@ export interface MainlineDraft {
   generated_at: string;
 }
 
+export interface EmergentTaskItem {
+  id: string;
+  title: string;
+  summary: string;
+  category_id: string;
+  category_label: string;
+  category_color: CategoryColor;
+  pr_numbers: number[];
+  prs: { number: number; title: string; author: string }[];
+  overlap_warning: string;
+}
+
+export interface FeishuFeedbackSettings {
+  auto_writeback: boolean;
+  notify_users_on_assign: boolean;
+  last_feedback_at: string | null;
+  writebacks: Record<string, { at: string; updated_rows: number; kind?: string }>;
+}
+
+export interface FeishuFeedbackResult {
+  docs_updated: { id: string; title: string; kind: string; updated_rows: number }[];
+  doc_errors: string[];
+  users_notified: string[];
+  group_sent: boolean;
+}
+
 export interface RepoMainlinesView {
   repo: string;
   roadmap: MainlineRoadmap | null;
@@ -505,6 +536,9 @@ export interface RepoMainlinesView {
   gaps: MainlineGapItem[];
   drifts: MainlineGapItem[];
   blockers: MainlineGapItem[];
+  emergent_tasks?: EmergentTaskItem[];
+  signal_coverage?: Record<FeishuSignal, string[]>;
+  feedback_settings?: FeishuFeedbackSettings;
   focus_ratio: FocusRatio;
   feishu_status: {
     app_configured: boolean;
@@ -532,6 +566,16 @@ export interface FeishuTestResult {
   webhook_configured: boolean;
   card_sent?: boolean;
   card_error?: string;
+}
+
+export interface FeishuProbeResult {
+  ok: boolean;
+  kind: FeishuSourceKind | null;
+  title?: string;
+  chars?: number;
+  records_count?: number;
+  hint_code?: "invalid_url" | "auth" | "app_scope" | "doc_collaborator" | "not_found" | "other";
+  error?: string;
 }
 
 // ---- Task Dispatch Center, Workload, SLA Radar & My Desk ---------------------------------------

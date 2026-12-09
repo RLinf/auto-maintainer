@@ -47,8 +47,18 @@ FEISHU_SECRETS: tuple[str, ...] = (
     FEISHU_WEBHOOK_URL,
 )
 
-FeishuSourceKind = Literal["docx", "wiki", "bitable", "markdown"]
-FeishuSourceRole = Literal["roadmap", "weekly", "task_table"]
+FeishuSourceKind = Literal["docx", "wiki", "bitable", "sheet", "markdown"]
+FeishuSignal = Literal["plan", "scrum", "assignment"]
+FeishuSourceRole = Literal[
+    "plan",
+    "scrum",
+    "assignment",
+    "roadmap",
+    "weekly",
+    "task_table",
+    "bitable",
+    "spec",
+]
 MainlinePriority = Literal["P0", "P1", "P2"]
 MainlineStatus = Literal["active", "planning", "completed", "paused"]
 DeliverableStage = Literal[
@@ -58,7 +68,7 @@ AlignmentKind = Literal["critical_path", "on_track", "off_track"]
 
 _FEISHU_HOSTS = ("feishu.cn", "larksuite.com", "larkoffice.com")
 _FEISHU_PATH_RE = re.compile(
-    r"^/(?P<kind>docx|docs|wiki|base)/(?P<token>[A-Za-z0-9_-]{8,128})(?:/.*)?$"
+    r"^/(?P<kind>docx|docs|wiki|base|sheets)/(?P<token>[A-Za-z0-9_-]{8,128})(?:/.*)?$"
 )
 _DOC_DONE_TOKENS = frozenset(
     {
@@ -133,11 +143,15 @@ def parse_feishu_url(url: str) -> FeishuDocRef | None:
     token = m.group("token")
     qs = parse_qs(parsed.query)
     table_id = (qs.get("table") or [None])[0]
+    sheet_id = (qs.get("sheet") or [None])[0]
     view_id = (qs.get("view") or [None])[0]
     if raw_kind in ("docx", "docs"):
         kind: FeishuSourceKind = "docx"
     elif raw_kind == "wiki":
         kind = "wiki"
+    elif raw_kind == "sheets":
+        kind = "sheet"
+        table_id = table_id or sheet_id
     else:
         kind = "bitable"
     return FeishuDocRef(
@@ -147,6 +161,99 @@ def parse_feishu_url(url: str) -> FeishuDocRef | None:
         view_id=view_id or None,
         url=raw,
     )
+
+
+def infer_feishu_signals(
+    title: str, role: str = "roadmap", markdown: str = ""
+) -> list[FeishuSignal]:
+    """Infer which project signals (plan, scrum, assignment) a Feishu source carries."""
+    hay = f"{title or ''} {markdown[:600] if markdown else ''}".lower()
+    r = (role or "").lower()
+    found: set[FeishuSignal] = set()
+
+    if r in ("plan", "roadmap", "spec") or any(
+        k in hay
+        for k in (
+            "plan",
+            "roadmap",
+            "version",
+            "版本",
+            "规划",
+            "路线图",
+            "milestone",
+            "okr",
+        )
+    ):
+        found.add("plan")
+    if r in ("scrum", "weekly") or any(
+        k in hay
+        for k in (
+            "scrum",
+            "sprint",
+            "进展",
+            "周会",
+            "迭代",
+            "进度",
+            "standup",
+            "weekly",
+        )
+    ):
+        found.add("scrum")
+    if r in ("assignment", "bitable", "task_table") or any(
+        k in hay
+        for k in (
+            "assign",
+            "review",
+            "分配",
+            "分工",
+            "排班",
+            "审阅",
+            "派单",
+            "pr 分配",
+        )
+    ):
+        found.add("assignment")
+
+    if not found:
+        return ["plan"]
+    return [s for s in ("plan", "scrum", "assignment") if s in found]
+
+
+def classify_feishu_error(message: str) -> str:
+    """Classify a redacted Feishu API error string into an actionable onboarding hint code."""
+    low = (message or "").lower()
+    if any(
+        k in low
+        for k in (
+            "10003",
+            "10014",
+            "auth failed",
+            "not configured",
+            "app_id",
+            "app_secret",
+        )
+    ):
+        return "auth"
+    if any(k in low for k in ("99991672", "99991668", "scope", "access_denied")):
+        return "app_scope"
+    if any(
+        k in low
+        for k in (
+            "1770032",
+            "131006",
+            "1254302",
+            "91403",
+            "99991663",
+            "99991664",
+            "403",
+            "forbidden",
+            "permission",
+        )
+    ):
+        return "doc_collaborator"
+    if any(k in low for k in ("1770002", "131005", "1254004", "404", "not found")):
+        return "not_found"
+    return "other"
 
 
 class FeishuSourceConfig(BaseModel):
@@ -159,14 +266,25 @@ class FeishuSourceConfig(BaseModel):
     url: str = Field(min_length=1, max_length=500)
     kind: FeishuSourceKind = "docx"
     role: FeishuSourceRole = "roadmap"
+    signals: list[FeishuSignal] = Field(default_factory=list)
+    write_back: bool = False
+    sync_block_id: str | None = None
     enabled: bool = True
     last_revision: str | None = None
     last_synced_at: datetime | None = None
+    last_writeback_at: datetime | None = None
 
     @field_validator("id")
     @classmethod
     def _clean_id(cls, value: str) -> str:
         return slugify(value, fallback="source")
+
+    def effective_signals(self) -> list[FeishuSignal]:
+        if self.signals:
+            return [
+                s for s in ("plan", "scrum", "assignment") if s in set(self.signals)
+            ]
+        return infer_feishu_signals(self.title, self.role)
 
 
 class FeishuFetchedDoc(BaseModel):
@@ -700,3 +818,174 @@ def reconcile_roadmap(
             total_open=len(open_prs),
         ),
     )
+
+
+_STAGE_ZH: dict[str, str] = {
+    "done": "✅ 已合入",
+    "in_review": "🔍 评审中",
+    "in_progress": "🛠 进行中",
+    "blocked": "🔴 CI阻塞",
+    "planned": "📋 已规划(有Issue)",
+    "gap": "⚪ 未启动缺口",
+}
+
+
+def render_feishu_doc_feedback(
+    repo: str,
+    *,
+    signals: Sequence[str],
+    summaries: Sequence[MainlineSummary],
+    roadmap: MainlineRoadmap | None,
+    deliverable_progress: Mapping[str, DeliverableProgress],
+    gaps: Sequence[Mapping[str, Any]] = (),
+    drifts: Sequence[Mapping[str, Any]] = (),
+    blockers: Sequence[Mapping[str, Any]] = (),
+    unstaffed_prs: Sequence[Mapping[str, Any]] = (),
+    workloads: Sequence[Mapping[str, Any]] = (),
+    emergent_tasks: Sequence[Mapping[str, Any]] = (),
+    updated_at_iso: str = "",
+) -> tuple[str, list[dict[str, str]]]:
+    """Render live GitHub progress feedback tailored to a Feishu document's signals.
+
+    Returns ``(markdown_block_text, structured_rows)`` for Docx, Bitable, and Sheets write-back.
+    """
+    sigs = set(signals) or {"plan"}
+    ts = updated_at_iso[:19].replace("T", " ") if updated_at_iso else ""
+    lines: list[str] = [f"更新时间: {ts} UTC · 仓库: {repo}"]
+    rows: list[dict[str, str]] = []
+
+    if "plan" in sigs:
+        active = [s for s in summaries if s.status != "paused"]
+        total_d = sum(s.total_deliverables for s in active)
+        done_d = sum(s.done_deliverables for s in active)
+        lines.append(f"\n【版本规划进展】已完成 {done_d}/{total_d} 项交付")
+        for s in active[:8]:
+            gap_txt = f" · 未启动 {s.gap_count}" if s.gap_count else ""
+            blk_txt = f" · 阻塞 {s.blocker_count}" if s.blocker_count else ""
+            lines.append(
+                f"• [{s.priority}] {s.title}: {s.done_deliverables}/{s.total_deliverables} ({s.progress_pct}%) · 开放 PR {s.open_pr_count}{gap_txt}{blk_txt}"
+            )
+        if roadmap:
+            for ml in roadmap.mainlines:
+                for d in ml.deliverables:
+                    prog = deliverable_progress.get(d.id)
+                    stage = prog.stage if prog else "gap"
+                    prs = (
+                        ", ".join(f"#{n}" for n in (prog.open_prs + prog.merged_prs))
+                        if prog
+                        else ""
+                    )
+                    rows.append(
+                        {
+                            "模块": f"[{ml.priority}] {ml.title}",
+                            "任务/PR": d.title + (f" ({prs})" if prs else ""),
+                            "负责人/审阅人": f"@{d.owner}"
+                            if d.owner
+                            else (d.owner_raw or "-"),
+                            "文档状态": d.doc_status or "-",
+                            "GitHub实况": _STAGE_ZH.get(stage, stage),
+                            "联动建议": (prog.drift if prog and prog.drift else ""),
+                            "更新时间": ts,
+                        }
+                    )
+        if gaps:
+            lines.append(
+                "未启动缺口: "
+                + "、".join(str(g.get("deliverable_title") or "") for g in gaps[:6])
+            )
+
+    if "scrum" in sigs:
+        lines.append("\n【Scrum 实时进展对账】")
+        ready_close = [d for d in drifts if d.get("stage") == "done"]
+        if ready_close:
+            lines.append(
+                "✅ 代码已合入（可在文档结项）: "
+                + "、".join(
+                    f"{d.get('deliverable_title')} ({', '.join('#' + str(n) for n in d.get('merged_prs', []))})"
+                    for d in ready_close[:6]
+                )
+            )
+        if blockers:
+            lines.append(
+                "🔴 阻塞/CI失败: "
+                + "、".join(
+                    f"{b.get('deliverable_title')} ({', '.join('#' + str(n) for n in b.get('failing_prs', []))})"
+                    for b in blockers[:6]
+                )
+            )
+        other_drifts = [d for d in drifts if d.get("stage") != "done"]
+        if other_drifts:
+            lines.append(
+                "⚠️ 文档状态偏差: "
+                + "；".join(
+                    f"{d.get('deliverable_title')}: {d.get('drift')}"
+                    for d in other_drifts[:5]
+                )
+            )
+        if emergent_tasks:
+            lines.append(
+                "🆕 计划外活跃任务簇: "
+                + "、".join(
+                    f"{et.get('title')} ({', '.join('#' + str(n) for n in et.get('pr_numbers', [])[:4])})"
+                    for et in emergent_tasks[:5]
+                )
+            )
+            for et in emergent_tasks[:10]:
+                rows.append(
+                    {
+                        "模块": str(et.get("category_label") or "计划外任务"),
+                        "任务/PR": f"{et.get('title')} ({', '.join('#' + str(n) for n in et.get('pr_numbers', []))})",
+                        "负责人/审阅人": "-",
+                        "文档状态": "未在文档中",
+                        "GitHub实况": f"活跃 PR {len(et.get('pr_numbers', []))} 个",
+                        "联动建议": "建议评估是否纳入版本计划",
+                        "更新时间": ts,
+                    }
+                )
+        if not ready_close and not blockers and not other_drifts:
+            lines.append("当前 Scrum 状态与 GitHub 代码实况一致，无阻塞项。")
+
+    if "assignment" in sigs:
+        lines.append(f"\n【PR 分配与评审负载】待分配 PR: {len(unstaffed_prs)} 个")
+        for p in unstaffed_prs[:10]:
+            sugs = p.get("suggestions") or []
+            rec = f" → 建议 @{sugs[0]['login']}" if sugs else ""
+            lines.append(
+                f"• PR #{p.get('number')} {str(p.get('title') or '')[:60]} (等待 {int(p.get('waiting_hours') or 0)}h){rec}"
+            )
+            rows.append(
+                {
+                    "模块": str(
+                        (p.get("mainline") or {}).get("mainline_title")
+                        or p.get("category_label")
+                        or "待分配PR"
+                    ),
+                    "任务/PR": f"PR #{p.get('number')} {p.get('title')}",
+                    "负责人/审阅人": f"建议 @{sugs[0]['login']}" if sugs else "待指派",
+                    "文档状态": "待分配",
+                    "GitHub实况": f"等待 {int(p.get('waiting_hours') or 0)}h",
+                    "联动建议": sugs[0].get("reason", "") if sugs else "",
+                    "更新时间": ts,
+                }
+            )
+        if workloads:
+            load_parts = [
+                f"@{w.get('login')}({w.get('active_reviews')}/{w.get('weekly_review_cap')}审)"
+                for w in workloads[:10]
+            ]
+            lines.append("成员负载: " + " · ".join(load_parts))
+
+    if not rows:
+        rows.append(
+            {
+                "模块": repo,
+                "任务/PR": "全部同步完成",
+                "负责人/审阅人": "-",
+                "文档状态": "-",
+                "GitHub实况": "正常",
+                "联动建议": "",
+                "更新时间": ts,
+            }
+        )
+
+    return "\n".join(lines).strip(), rows

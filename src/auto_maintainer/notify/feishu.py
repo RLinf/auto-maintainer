@@ -45,6 +45,17 @@ FEISHU_SECRETS: tuple[str, ...] = (
 )
 
 DEFAULT_BASE_URL = "https://open.feishu.cn/open-apis"
+SYNC_MARKER = "[AM-SYNC]"
+SYNC_TABLE_NAME = "AM实时同步"
+SYNC_COLUMNS: tuple[str, ...] = (
+    "模块",
+    "任务/PR",
+    "负责人/审阅人",
+    "文档状态",
+    "GitHub实况",
+    "联动建议",
+    "更新时间",
+)
 
 # Feishu Docx block_type numeric IDs (open.feishu.cn docx v1)
 _HEADING_TYPES: dict[int, tuple[str, int]] = {
@@ -99,7 +110,11 @@ def _extract_elements_text(elements: list[dict[str, Any]] | None) -> str:
 
 
 def docx_blocks_to_markdown(blocks: list[dict[str, Any]]) -> str:
-    """Convert Feishu Docx v1 blocks into clean Markdown preserving headings and todos."""
+    """Convert Feishu Docx v1 blocks into clean Markdown preserving headings and todos.
+
+    Stops before any ``[AM-SYNC]`` managed feedback block so auto-maintainer never
+    re-ingests its own written progress summary as human planning text.
+    """
     lines: list[str] = []
     for blk in blocks:
         if not isinstance(blk, dict):
@@ -112,6 +127,8 @@ def docx_blocks_to_markdown(blocks: list[dict[str, Any]]) -> str:
             key, level = _HEADING_TYPES[btype]
             body = blk.get(key) or {}
             text = _extract_elements_text(body.get("elements")).strip()
+            if SYNC_MARKER in text:
+                break
             if text:
                 lines.append(f"\n{'#' * level} {text}")
         elif btype == 2:
@@ -274,14 +291,21 @@ class FeishuClient:
         self._token_key = (app_id, app_secret)
         return self._token
 
-    async def _get(
-        self, path: str, *, params: dict[str, Any] | None = None
+    async def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         token = await self._tenant_token()
-        resp = await self._client.get(
+        resp = await self._client.request(
+            method,
             f"{self._base_url}{path}",
             headers={"Authorization": f"Bearer {token}"},
             params=params,
+            json=json_body,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -291,6 +315,11 @@ class FeishuClient:
                 f"Feishu API {path} failed (code {data.get('code')}): {msg}"
             )
         return data.get("data") or {}
+
+    async def _get(
+        self, path: str, *, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        return await self._request_json("GET", path, params=params)
 
     async def check_connection(self) -> dict[str, Any]:
         st = await self.status()
@@ -333,6 +362,14 @@ class FeishuClient:
                     title_hint=title_hint,
                     kind="wiki",
                 )
+            if obj_type == "sheet":
+                return await self._fetch_sheet(
+                    obj_token,
+                    ref.table_id,
+                    source_id=source_id,
+                    title_hint=title_hint,
+                    kind="wiki",
+                )
             return await self._fetch_docx(
                 obj_token,
                 source_id=source_id,
@@ -344,6 +381,12 @@ class FeishuClient:
                 ref.token,
                 ref.table_id,
                 ref.view_id,
+                source_id=source_id,
+            )
+        if ref.kind == "sheet":
+            return await self._fetch_sheet(
+                ref.token,
+                ref.table_id,
                 source_id=source_id,
             )
         return await self._fetch_docx(ref.token, source_id=source_id)
@@ -414,11 +457,13 @@ class FeishuClient:
             tables_data = await self._get(
                 f"/bitable/v1/apps/{app_token}/tables", params={"page_size": 20}
             )
-            for item in (tables_data.get("items") or [])[:3]:
+            for item in (tables_data.get("items") or [])[:5]:
                 tid = str(item.get("table_id") or "")
                 tname = str(item.get("name") or tid)
-                if tid:
+                if tid and tname != SYNC_TABLE_NAME:
                     table_specs.append((tid, tname))
+                if len(table_specs) >= 3:
+                    break
 
         all_records: list[dict[str, Any]] = []
         rendered_tables: list[tuple[str, list[dict[str, Any]]]] = []
@@ -456,27 +501,87 @@ class FeishuClient:
             fetched_at=utc_now(),
         )
 
+    async def _fetch_sheet(
+        self,
+        spreadsheet_token: str,
+        sheet_id: str | None,
+        *,
+        source_id: str = "",
+        title_hint: str = "",
+        kind: str = "sheet",
+    ) -> FeishuFetchedDoc:
+        title = title_hint or spreadsheet_token
+        try:
+            meta = await self._get(f"/sheets/v3/spreadsheets/{spreadsheet_token}")
+            sp = meta.get("spreadsheet") or {}
+            title = str(sp.get("title") or title)
+        except Exception:
+            pass
+
+        sheets_data = await self._get(
+            f"/sheets/v3/spreadsheets/{spreadsheet_token}/sheets/query"
+        )
+        sheet_specs: list[tuple[str, str]] = []
+        for item in sheets_data.get("sheets") or []:
+            sid = str(item.get("sheet_id") or "")
+            sname = str(item.get("title") or sid)
+            if not sid or sname == SYNC_TABLE_NAME:
+                continue
+            if sheet_id and sid != sheet_id:
+                continue
+            sheet_specs.append((sid, sname))
+            if len(sheet_specs) >= 3:
+                break
+
+        all_records: list[dict[str, Any]] = []
+        rendered_tables: list[tuple[str, list[dict[str, Any]]]] = []
+        for sid, sname in sheet_specs:
+            val_data = await self._get(
+                f"/sheets/v2/spreadsheets/{spreadsheet_token}/values/{sid}"
+            )
+            vr = val_data.get("valueRange") or {}
+            raw_rows = vr.get("values") or []
+            headers: list[str] = []
+            norm_rows: list[dict[str, Any]] = []
+            for raw_row in raw_rows:
+                if not isinstance(raw_row, list):
+                    continue
+                vals = [normalize_bitable_value(c) for c in raw_row]
+                if not any(v not in (None, "") for v in vals):
+                    continue
+                if not headers:
+                    headers = [
+                        str(v) if v not in (None, "") else f"col_{i + 1}"
+                        for i, v in enumerate(vals)
+                    ]
+                    continue
+                row = {
+                    headers[i]: vals[i]
+                    for i in range(min(len(headers), len(vals)))
+                    if vals[i] not in (None, "")
+                }
+                if row:
+                    norm_rows.append(row)
+                    all_records.append({"_table": sname, **row})
+            rendered_tables.append((sname, norm_rows))
+
+        markdown = bitable_records_to_markdown(rendered_tables)
+        rev = hashlib.sha256(markdown.encode("utf-8")).hexdigest()[:16]
+        return FeishuFetchedDoc(
+            source_id=source_id,
+            title=title,
+            kind=kind,  # type: ignore[arg-type]
+            revision=rev,
+            markdown=markdown,
+            records=all_records,
+            fetched_at=utc_now(),
+        )
+
     async def send_card(
         self, card: dict[str, Any], *, chat_id: str | None = None
     ) -> bool:
         if chat_id:
-            token = await self._tenant_token()
-            resp = await self._client.post(
-                f"{self._base_url}/im/v1/messages",
-                headers={"Authorization": f"Bearer {token}"},
-                params={"receive_id_type": "chat_id"},
-                json={
-                    "receive_id": chat_id,
-                    "msg_type": "interactive",
-                    "content": json.dumps(card, ensure_ascii=False),
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            if data.get("code") != 0:
-                msg, _ = redact_secrets(str(data.get("msg") or "send_card failed"))
-                raise RuntimeError(f"Feishu send_card failed: {msg}")
-            return True
+            return await self.send_user_card(chat_id, card)
         webhook = await self._secret(FEISHU_WEBHOOK_URL)
         if not webhook:
             return False
@@ -485,3 +590,275 @@ class FeishuClient:
         )
         resp.raise_for_status()
         return True
+
+    async def send_user_card(self, target: str, card: dict[str, Any]) -> bool:
+        """Send an interactive Feishu card directly to a user (email / open_id / user_id) or chat_id."""
+        dest = (target or "").strip()
+        if not dest:
+            return False
+        if "@" in dest:
+            id_type = "email"
+        elif dest.startswith("ou_"):
+            id_type = "open_id"
+        elif dest.startswith("oc_"):
+            id_type = "chat_id"
+        elif dest.startswith("on_"):
+            id_type = "union_id"
+        else:
+            id_type = "user_id"
+        await self._request_json(
+            "POST",
+            "/im/v1/messages",
+            params={"receive_id_type": id_type},
+            json_body={
+                "receive_id": dest,
+                "msg_type": "interactive",
+                "content": json.dumps(card, ensure_ascii=False),
+            },
+        )
+        return True
+
+    async def write_doc_feedback(
+        self,
+        ref: FeishuDocRef,
+        *,
+        title: str,
+        markdown: str,
+        rows: list[dict[str, str]],
+        sync_block_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Non-destructively write live GitHub progress feedback back to a Feishu Docx, Wiki, Bitable, or Sheet."""
+        if ref.kind == "wiki":
+            node_data = await self._get(
+                "/wiki/v2/spaces/get_node", params={"token": ref.token}
+            )
+            node = node_data.get("node") or {}
+            obj_type = str(node.get("obj_type") or "docx").lower()
+            obj_token = str(node.get("obj_token") or "")
+            if not obj_token:
+                raise RuntimeError(f"Wiki node {ref.token} has no obj_token")
+            if obj_type == "bitable":
+                return await self._writeback_bitable(obj_token, rows)
+            if obj_type == "sheet":
+                return await self._writeback_sheet(obj_token, rows)
+            return await self._writeback_docx(
+                obj_token, title, markdown, rows, sync_block_id=sync_block_id
+            )
+        if ref.kind == "bitable":
+            return await self._writeback_bitable(ref.token, rows)
+        if ref.kind == "sheet":
+            return await self._writeback_sheet(ref.token, rows)
+        return await self._writeback_docx(
+            ref.token, title, markdown, rows, sync_block_id=sync_block_id
+        )
+
+    async def _writeback_docx(
+        self,
+        document_id: str,
+        title: str,
+        markdown: str,
+        rows: list[dict[str, str]],
+        *,
+        sync_block_id: str | None = None,
+    ) -> dict[str, Any]:
+        body_text = (markdown or "").strip()[:9000]
+        patch_body = {
+            "update_text_elements": {"elements": [{"text_run": {"content": body_text}}]}
+        }
+        if sync_block_id:
+            try:
+                await self._request_json(
+                    "PATCH",
+                    f"/docx/v1/documents/{document_id}/blocks/{sync_block_id}",
+                    json_body=patch_body,
+                )
+                return {
+                    "ok": True,
+                    "kind": "docx",
+                    "sync_block_id": sync_block_id,
+                    "updated_rows": len(rows),
+                }
+            except Exception:
+                pass
+
+        children_data = await self._get(
+            f"/docx/v1/documents/{document_id}/blocks/{document_id}/children",
+            params={"page_size": 500},
+        )
+        items = children_data.get("items") or []
+        for idx, blk in enumerate(items):
+            if not isinstance(blk, dict):
+                continue
+            txt = ""
+            for val in blk.values():
+                if isinstance(val, dict) and isinstance(val.get("elements"), list):
+                    txt = _extract_elements_text(val["elements"])
+                    break
+            if SYNC_MARKER in txt and idx + 1 < len(items):
+                nxt = items[idx + 1]
+                nxt_id = str(nxt.get("block_id") or "")
+                if nxt_id and nxt.get("block_type") in (2, 15):
+                    await self._request_json(
+                        "PATCH",
+                        f"/docx/v1/documents/{document_id}/blocks/{nxt_id}",
+                        json_body=patch_body,
+                    )
+                    return {
+                        "ok": True,
+                        "kind": "docx",
+                        "sync_block_id": nxt_id,
+                        "updated_rows": len(rows),
+                    }
+
+        created = await self._request_json(
+            "POST",
+            f"/docx/v1/documents/{document_id}/blocks/{document_id}/children",
+            json_body={
+                "children": [
+                    {
+                        "block_type": 4,
+                        "heading2": {
+                            "elements": [
+                                {
+                                    "text_run": {
+                                        "content": f"🤖 Auto-Maintainer {title or '实时进展同步'} {SYNC_MARKER}"
+                                    }
+                                }
+                            ]
+                        },
+                    },
+                    {
+                        "block_type": 15,
+                        "quote": {"elements": [{"text_run": {"content": body_text}}]},
+                    },
+                ]
+            },
+        )
+        new_children = created.get("children") or []
+        body_bid = (
+            str(new_children[1].get("block_id") or "")
+            if len(new_children) >= 2 and isinstance(new_children[1], dict)
+            else None
+        )
+        return {
+            "ok": True,
+            "kind": "docx",
+            "sync_block_id": body_bid,
+            "updated_rows": len(rows),
+        }
+
+    async def _writeback_bitable(
+        self, app_token: str, rows: list[dict[str, str]]
+    ) -> dict[str, Any]:
+        tables_data = await self._get(
+            f"/bitable/v1/apps/{app_token}/tables", params={"page_size": 50}
+        )
+        table_id: str | None = None
+        for item in tables_data.get("items") or []:
+            if str(item.get("name") or "") == SYNC_TABLE_NAME:
+                table_id = str(item.get("table_id") or "")
+                break
+
+        if not table_id:
+            created = await self._request_json(
+                "POST",
+                f"/bitable/v1/apps/{app_token}/tables",
+                json_body={
+                    "table": {
+                        "name": SYNC_TABLE_NAME,
+                        "fields": [{"field_name": c, "type": 1} for c in SYNC_COLUMNS],
+                    }
+                },
+            )
+            table_id = str(created.get("table_id") or "")
+            if not table_id:
+                raise RuntimeError("Failed to create Feishu Bitable sync table")
+        else:
+            existing = await self._get(
+                f"/bitable/v1/apps/{app_token}/tables/{table_id}/records",
+                params={"page_size": 200},
+            )
+            rec_ids = [
+                str(r.get("record_id"))
+                for r in (existing.get("items") or [])
+                if r.get("record_id")
+            ]
+            if rec_ids:
+                await self._request_json(
+                    "POST",
+                    f"/bitable/v1/apps/{app_token}/tables/{table_id}/records/batch_delete",
+                    json_body={"records": rec_ids},
+                )
+
+        batch = rows[:200]
+        if batch:
+            await self._request_json(
+                "POST",
+                f"/bitable/v1/apps/{app_token}/tables/{table_id}/records/batch_create",
+                json_body={
+                    "records": [
+                        {"fields": {c: str(r.get(c, "")) for c in SYNC_COLUMNS}}
+                        for r in batch
+                    ]
+                },
+            )
+        return {
+            "ok": True,
+            "kind": "bitable",
+            "sync_block_id": table_id,
+            "updated_rows": len(batch),
+        }
+
+    async def _writeback_sheet(
+        self, spreadsheet_token: str, rows: list[dict[str, str]]
+    ) -> dict[str, Any]:
+        sheets_data = await self._get(
+            f"/sheets/v3/spreadsheets/{spreadsheet_token}/sheets/query"
+        )
+        sheet_id: str | None = None
+        for item in sheets_data.get("sheets") or []:
+            if str(item.get("title") or "") == SYNC_TABLE_NAME:
+                sheet_id = str(item.get("sheet_id") or "")
+                break
+
+        if not sheet_id:
+            created = await self._request_json(
+                "POST",
+                f"/sheets/v2/spreadsheets/{spreadsheet_token}/sheets_batch_update",
+                json_body={
+                    "requests": [
+                        {"addSheet": {"properties": {"title": SYNC_TABLE_NAME}}}
+                    ]
+                },
+            )
+            replies = created.get("replies") or []
+            if replies and isinstance(replies[0], dict):
+                sheet_id = str(
+                    ((replies[0].get("addSheet") or {}).get("properties") or {}).get(
+                        "sheetId"
+                    )
+                    or ""
+                )
+            if not sheet_id:
+                raise RuntimeError("Failed to create Feishu Sheet sync tab")
+
+        batch = rows[:300]
+        values = [list(SYNC_COLUMNS)] + [
+            [str(r.get(c, "")) for c in SYNC_COLUMNS] for r in batch
+        ]
+        await self._request_json(
+            "PUT",
+            f"/sheets/v2/spreadsheets/{spreadsheet_token}/values",
+            json_body={
+                "valueRange": {
+                    "range": f"{sheet_id}!A1:G{len(values)}",
+                    "values": values,
+                }
+            },
+        )
+        return {
+            "ok": True,
+            "kind": "sheet",
+            "sync_block_id": sheet_id,
+            "updated_rows": len(batch),
+        }

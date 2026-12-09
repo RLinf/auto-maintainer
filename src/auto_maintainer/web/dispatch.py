@@ -66,7 +66,7 @@ from .api import (
 )
 from .auth import User, current_user
 from .chat import check_agent
-from .mainlines import pr_mainline_row
+from .mainlines import execute_feishu_feedback, pr_mainline_row
 
 ACTIVE_JOBS = (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING)
 NEEDS_REVIEW_STATES = {
@@ -550,11 +550,48 @@ def build_router() -> APIRouter:
                     feishu_open_id=prof.feishu_open_id if prof else "",
                     reason=item.reason,
                 )
+                sent_one = False
+                if prof and prof.feishu_open_id:
+                    try:
+                        if await service.a.feishu.send_user_card(
+                            prof.feishu_open_id, card
+                        ):
+                            sent_one = True
+                    except Exception:
+                        pass
                 try:
                     if await service.a.feishu.send_card(card, chat_id=chat_id):
-                        feishu_sent += 1
+                        sent_one = True
                 except Exception:
                     pass
+                if sent_one:
+                    feishu_sent += 1
+
+        # Best-effort: refresh any connected Feishu PR Assignment doc with write_back enabled
+        docs_refreshed = 0
+        if applied > 0 and service.a.feishu is not None:
+            roadmap = await service.knowledge.mainlines(repo)
+            if roadmap is not None:
+                assign_doc_ids = [
+                    s.id
+                    for s in roadmap.sources
+                    if s.enabled
+                    and s.write_back
+                    and "assignment" in s.effective_signals()
+                ]
+                if assign_doc_ids:
+                    try:
+                        wb_res = await execute_feishu_feedback(
+                            service,
+                            repo,
+                            write_docs=True,
+                            notify_users=False,
+                            notify_group=False,
+                            source_ids=assign_doc_ids,
+                        )
+                        docs_refreshed = len(wb_res.get("docs_updated") or [])
+                    except Exception:
+                        pass
 
         await service.store.add_audit(
             AuditEntry(
@@ -562,10 +599,18 @@ def build_router() -> APIRouter:
                 repo=repo,
                 actor=user.login,
                 summary=f"dispatched {applied} task(s) in {repo}",
-                data={"count": applied, "feishu_sent": feishu_sent},
+                data={
+                    "count": applied,
+                    "feishu_sent": feishu_sent,
+                    "docs_refreshed": docs_refreshed,
+                },
             )
         )
-        return {"assigned": applied, "feishu_sent": feishu_sent}
+        return {
+            "assigned": applied,
+            "feishu_sent": feishu_sent,
+            "docs_refreshed": docs_refreshed,
+        }
 
     @r.delete("/repos/{repo:path}/dispatch/issues/{number:int}/assignees/{login}")
     async def remove_issue_assignee_route(

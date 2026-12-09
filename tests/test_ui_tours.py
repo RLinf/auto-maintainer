@@ -38,7 +38,11 @@ ENTRY = re.compile(
     r'^\s*(?:"((?:[^"\\]|\\.)*)"|([A-Za-z_]\w*)):\s*"((?:[^"\\]|\\.)*)",?\s*$'
 )
 # Where a page's `?tab=` values are defined, by the page's path.
-TAB_PAGES = {"/repos/": "pages/Repos.tsx", "/settings": "pages/Settings.tsx"}
+TAB_PAGES = {
+    "/repos/": "pages/Repos.tsx",
+    "/settings": "pages/Settings.tsx",
+    "/roadmap": "pages/Roadmap.tsx",
+}
 
 
 def _node_ts_argv() -> list[str] | None:

@@ -1260,22 +1260,26 @@ export const TOPICS: Topic[] = [
     },
     steps: [
       {
-        en: "Open [Task mainlines](/roadmap) and connect Feishu Docx, Wiki, or Bitable links under [[Feishu & Planning]] (or paste planning notes), then run [[Sync from Feishu]].",
-        zh: "打开 [任务主线](/roadmap)，在 [[飞书与规划源]] 中添加飞书文档、知识库或多维表格链接（或粘贴规划纪要），再点击 [[从飞书同步]]。",
+        en: "Open [Task mainlines](/roadmap) and connect Feishu Docx, Wiki, Bitable, or Sheet links under [[Feishu & Planning]] (or paste planning notes), tag each doc as Plan, Scrum, or PR Assignment, and run [[Sync from Feishu]].",
+        zh: "打开 [任务主线](/roadmap)，在 [[飞书与规划源]] 中添加飞书云文档、知识库、多维表格或电子表格链接（或粘贴规划纪要），勾选规划/进展/分配角色，再点击 [[从飞书同步]]。",
       },
       {
-        en: "Use [[Dispatch & Workload]] to view the PR pipeline, set member capacity or OOO dates, triage unstaffed PRs, and run [[Generate weekly plan]].",
-        zh: "在 [[任务分发与负载]] 中查看 PR 责任球流转、设置成员容量与休假日期、为待分流 PR 指派人选，并点击 [[生成本周规划与分发建议]]。",
+        en: "In [[Plan & Scrum]], review planned deliverables and emergent PR tracks together, inspect drifts or blockers inline, and press [[Push progress to Feishu]] to write live GitHub status back to enabled Feishu docs and notify members.",
+        zh: "在 [[版本与进展]] 中统一查看版本规划任务与计划外活跃 PR 簇，切换筛选定位状态偏差或卡点，并点击 [[反馈进展到飞书]] 将 GitHub 实况回写至飞书文档并私信提醒成员。",
       },
       {
-        en: "Check [[Gaps & Drift]] for planned deliverables without PRs or Feishu status mismatches, and [[SLA Radar & Digest]] to push Feishu digest cards.",
-        zh: "在 [[缺口与偏差]] 中查看尚未开工的交付项和状态偏差，并在 [[超时雷达与简报]] 中配置或推送飞书简报卡片。",
+        en: "Use [[PR Assignment]] to assign unstaffed PRs in one click, set member Feishu emails or OOO dates, DM personal progress cards, and configure scheduled Feishu group digests.",
+        zh: "在 [[PR 分配]] 中一键按推荐分配待分流 PR、配置成员飞书邮箱或休假日期、私信推送个人进展卡片，并管理定时飞书群简报。",
       },
     ],
     tips: [
       {
-        en: "Configure Feishu app credentials on [Settings](/settings) under System; credentials stay in the host SecretStore and never enter the memory repository.",
-        zh: "飞书应用凭据在 [设置](/settings) 的系统页中配置；密钥仅保存在宿主机 SecretStore，不会写入记忆仓库。",
+        en: "Configure Feishu app credentials in [[Feishu & Planning]] or on [Settings](/settings) under System; credentials stay in the host SecretStore and never enter the memory repository.",
+        zh: "飞书应用凭据可在 [[飞书与规划源]] 或 [设置](/settings) 的系统页中配置；密钥仅保存在宿主机 SecretStore，不会写入记忆仓库。",
+      },
+      {
+        en: "Use [[Copy permissions JSON]] to batch-import read scopes and publish the app version, then open each Feishu document's top-right **··· → Add Document App** to grant **Can view** before pressing [[Verify access & fetch title]].",
+        zh: "点击 [[复制权限 JSON]] 批量导入只读权限并发布应用版本，然后在目标飞书文档右上角点击 **··· → 添加文档应用** 授予 **可阅读** 权限，再点 [[测试读取并获取标题]] 校验连通性。",
       },
     ],
     open: [{ to: "/roadmap", label: { en: "Open Task mainlines", zh: "打开任务主线" } }],

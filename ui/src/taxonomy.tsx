@@ -193,6 +193,39 @@ export function ClassifyProgress({ repo }: { repo: string }) {
   );
 }
 
+// ---- Persistent collapse hook ------------------------------------------------------------------
+
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw === "1" ? true : raw === "0" ? false : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function useRememberedCollapse(
+  key: string,
+  defaultValue = false,
+): [boolean, (next: boolean | ((prev: boolean) => boolean)) => void] {
+  const [value, setValue] = useState<boolean>(() => readStoredBool(key, defaultValue));
+  useEffect(() => {
+    setValue(readStoredBool(key, defaultValue));
+  }, [key, defaultValue]);
+  const update = (next: boolean | ((prev: boolean) => boolean)) => {
+    setValue((prev) => {
+      const resolved = typeof next === "function" ? next(prev) : next;
+      try {
+        localStorage.setItem(key, resolved ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return resolved;
+    });
+  };
+  return [value, update];
+}
+
 // ---- Home page interactive classification overview card ----------------------------------------
 
 export function HomeCategoriesCard({
@@ -208,6 +241,7 @@ export function HomeCategoriesCard({
   const toast = useToast();
   const tax = useRepoTaxonomy(repo);
   const run = useTriggerClassify(repo);
+  const [collapsed, setCollapsed] = useRememberedCollapse("am.collapse.home.categories", false);
 
   if (!repo) return null;
   const data = tax.data;
@@ -272,22 +306,39 @@ export function HomeCategoriesCard({
     );
   }
 
+  const activeStat = activeCategory ? nonEmpty.find((s) => s.id === activeCategory) : null;
+
   return (
     <section className="card home-categories" aria-label={t("PR categories")}>
       <div className="home-cat-head">
         <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-          <h2 style={{ fontSize: 15, margin: 0 }}>{t("PR workstreams")}</h2>
+          <button
+            type="button"
+            className="link-button section-collapse-title"
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed((v) => !v)}
+          >
+            <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={14} />
+            <h2 style={{ fontSize: 15, margin: 0 }}>{t("PR workstreams")}</h2>
+          </button>
           <span className="small muted">
             {totalClassified} / {data.total_open} {t("classified")}
             {data.unclassified_count > 0 ? ` · ${data.unclassified_count} ${t("new")}` : ""}
           </span>
+          {collapsed && activeStat && (
+            <CategoryPill
+              compact
+              c={{ category_id: activeStat.id, category_label: activeStat.label, category_color: activeStat.color }}
+              onClick={() => onPickCategory(null)}
+            />
+          )}
           {data.source === "auto" && (
             <Link to={`/repos/${repo}?tab=categories`} className="pill tag" title={t("Auto-discovered categories — click to customize and save")}>
               {t("Auto-discovered")} · {t("Customize")}
             </Link>
           )}
         </div>
-        <div className="row" style={{ gap: 6 }}>
+        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
           {busy && data.active_job ? (
             <button className="ghost sm" onClick={() => openJob(data.active_job!.id)}>
               <span className="pulse" /> {t("Classifying…")}
@@ -340,70 +391,83 @@ export function HomeCategoriesCard({
           <Link to={`/prs?repo=${encodeURIComponent(repo)}&group=category`} className="button ghost sm">
             {t("Grouped queue")} →
           </Link>
+          <button
+            type="button"
+            className="ghost sm"
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed((v) => !v)}
+          >
+            <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={13} />
+            {collapsed ? t("Expand") : t("Collapse")}
+          </button>
         </div>
       </div>
 
-      {/* Proportional color bar */}
-      <div className="cat-bar" role="img" aria-label={t("Category distribution")}>
-        {nonEmpty.map((s) => (
-          <button
-            key={s.id}
-            type="button"
-            className={`cat-bar-seg cat-bg-${s.color}${activeCategory === s.id ? " on" : ""}`}
-            style={{ flexGrow: s.total }}
-            title={`${s.label}: ${s.total} (${s.needs_review} ${t("needs review")})`}
-            onClick={() => onPickCategory(activeCategory === s.id ? null : s.id)}
-          />
-        ))}
-      </div>
+      {!collapsed && (
+        <>
+          {/* Proportional color bar */}
+          <div className="cat-bar" role="img" aria-label={t("Category distribution")}>
+            {nonEmpty.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                className={`cat-bar-seg cat-bg-${s.color}${activeCategory === s.id ? " on" : ""}`}
+                style={{ flexGrow: s.total }}
+                title={`${s.label}: ${s.total} (${s.needs_review} ${t("needs review")})`}
+                onClick={() => onPickCategory(activeCategory === s.id ? null : s.id)}
+              />
+            ))}
+          </div>
 
-      {/* Interactive category tiles */}
-      <div className="home-cat-grid">
-        {nonEmpty.map((s) => {
-          const on = activeCategory === s.id;
-          return (
-            <div
-              key={s.id}
-              role="button"
-              tabIndex={0}
-              aria-pressed={on}
-              className={`home-cat-tile${on ? " on" : ""}`}
-              onClick={() => onPickCategory(on ? null : s.id)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onPickCategory(on ? null : s.id);
-                }
-              }}
-            >
-              <div className="row home-cat-tile-top">
-                <span className={`cat-dot cat-dot-${s.color} home-cat-dot`} aria-hidden="true" />
-                <strong className="home-cat-title">{s.label}</strong>
-                <span className="spacer" />
-                <span className="num home-cat-total">{s.total}</span>
-                <Link
-                  to={`/prs?repo=${encodeURIComponent(repo)}&f.category=${encodeURIComponent(s.label)}`}
-                  className="cat-tile-jump"
-                  title={t("Open in Pull requests")}
-                  onClick={(e) => e.stopPropagation()}
+          {/* Interactive category tiles */}
+          <div className="home-cat-grid">
+            {nonEmpty.map((s) => {
+              const on = activeCategory === s.id;
+              return (
+                <div
+                  key={s.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={on}
+                  className={`home-cat-tile${on ? " on" : ""}`}
+                  onClick={() => onPickCategory(on ? null : s.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onPickCategory(on ? null : s.id);
+                    }
+                  }}
                 >
-                  →
-                </Link>
-              </div>
-              <div className="row small muted" style={{ gap: 6, marginTop: 6 }}>
-                {s.needs_review > 0 ? (
-                  <span className="cat-review-count">
-                    {s.needs_review} {t("needs review")}
-                  </span>
-                ) : (
-                  <span>{t("All reviewed")}</span>
-                )}
-                {s.p0_p1 > 0 && <span className="cat-prio-count">P0/P1: {s.p0_p1}</span>}
-              </div>
-            </div>
-          );
-        })}
-      </div>
+                  <div className="row home-cat-tile-top">
+                    <span className={`cat-dot cat-dot-${s.color} home-cat-dot`} aria-hidden="true" />
+                    <strong className="home-cat-title">{s.label}</strong>
+                    <span className="spacer" />
+                    <span className="num home-cat-total">{s.total}</span>
+                    <Link
+                      to={`/prs?repo=${encodeURIComponent(repo)}&f.category=${encodeURIComponent(s.label)}`}
+                      className="cat-tile-jump"
+                      title={t("Open in Pull requests")}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      →
+                    </Link>
+                  </div>
+                  <div className="row small muted" style={{ gap: 6, marginTop: 6 }}>
+                    {s.needs_review > 0 ? (
+                      <span className="cat-review-count">
+                        {s.needs_review} {t("needs review")}
+                      </span>
+                    ) : (
+                      <span>{t("All reviewed")}</span>
+                    )}
+                    {s.p0_p1 > 0 && <span className="cat-prio-count">P0/P1: {s.p0_p1}</span>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
 
       <ErrorBox error={run.error} />
     </section>
@@ -417,27 +481,32 @@ const TOPIC_NEEDS_REVIEW = new Set(["NEW_REVIEW", "FOLLOWUP_REVIEW", "APPROVED_N
 export function TaskTopicsQueue({
   repo,
   prs,
+  storageKey = "am.collapse.topics",
   activeTopicId = null,
   selectedTopicTitles = [],
   onPickTopicId,
   onToggleTopicTitle,
   onStartReview,
   defaultExpandedAll = false,
+  forceExpanded = false,
 }: {
   repo: string;
   prs: PrRow[];
+  storageKey?: string;
   activeTopicId?: string | null;
   selectedTopicTitles?: string[];
   onPickTopicId?: (id: string | null) => void;
   onToggleTopicTitle?: (title: string) => void;
   onStartReview?: (prs: PrRow[]) => void;
   defaultExpandedAll?: boolean;
+  forceExpanded?: boolean;
 }) {
   const t = useT();
   const agent = useAgent();
   const tax = useRepoTaxonomy(repo);
-  const [showAll, setShowAll] = useState(false);
-  const [collapsed, setCollapsed] = useState(false);
+  const [showAll, setShowAll] = useRememberedCollapse(`${storageKey}.all`, false);
+  const [storedCollapsed, setCollapsed] = useRememberedCollapse(storageKey, false);
+  const collapsed = forceExpanded ? false : storedCollapsed;
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
 
   if (!repo || !tax.data) return null;
@@ -448,31 +517,71 @@ export function TaskTopicsQueue({
 
   const overlapCount = topics.filter((tp) => !!tp.overlap_warning).length;
   const visible = defaultExpandedAll || showAll ? topics : topics.slice(0, 6);
+  const activeTopicsInHeader = topics.filter(
+    (tp) => activeTopicId === tp.id || selectedTopicTitles.includes(tp.title),
+  );
 
   return (
     <section className="card topic-queue-section" aria-label={t("Task topic queues")}>
       <div className="home-cat-head">
         <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-          <Icon name="list" size={16} />
-          <h2 className="topic-section-heading">{t("Task topic queues")}</h2>
+          {forceExpanded ? (
+            <span className="row" style={{ gap: 6 }}>
+              <Icon name="list" size={16} />
+              <h2 className="topic-section-heading">{t("Task topic queues")}</h2>
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="link-button section-collapse-title"
+              aria-expanded={!collapsed}
+              onClick={() => setCollapsed((v) => !v)}
+            >
+              <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={14} />
+              <Icon name="list" size={15} />
+              <h2 className="topic-section-heading">{t("Task topic queues")}</h2>
+            </button>
+          )}
           <span className="pill">{topics.length}</span>
           {overlapCount > 0 && (
             <span className="ml-alert-chip warn">
               <Icon name="alert" size={11} /> {overlapCount} {t("overlap alerts")}
             </span>
           )}
-          <span className="small muted">{t("Related PRs grouped by concrete feature or fix track")}</span>
+          {collapsed && activeTopicsInHeader.length > 0 ? (
+            activeTopicsInHeader.map((tp) => (
+              <TopicPill
+                key={tp.id}
+                title={tp.title}
+                overlap={tp.overlap_warning}
+                count={tp.pr_count}
+                onClick={() => {
+                  if (onPickTopicId) onPickTopicId(null);
+                  else onToggleTopicTitle?.(tp.title);
+                }}
+              />
+            ))
+          ) : (
+            <span className="small muted">{t("Related PRs grouped by concrete feature or fix track")}</span>
+          )}
         </div>
         <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-          {!defaultExpandedAll && topics.length > 6 && (
+          {!collapsed && !defaultExpandedAll && topics.length > 6 && (
             <button type="button" className="ghost sm" onClick={() => setShowAll((v) => !v)}>
               {showAll ? t("Show top 6") : `${t("Show all topics")} (${topics.length})`}
             </button>
           )}
-          <button type="button" className="ghost sm" onClick={() => setCollapsed((v) => !v)}>
-            <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={13} />
-            {collapsed ? t("Expand") : t("Collapse")}
-          </button>
+          {!forceExpanded && (
+            <button
+              type="button"
+              className="ghost sm"
+              aria-expanded={!collapsed}
+              onClick={() => setCollapsed((v) => !v)}
+            >
+              <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={13} />
+              {collapsed ? t("Expand") : t("Collapse")}
+            </button>
+          )}
         </div>
       </div>
 
@@ -640,6 +749,7 @@ export function CategoryStrip({
   const toast = useToast();
   const tax = useRepoTaxonomy(repo);
   const run = useTriggerClassify(repo);
+  const [collapsed, setCollapsed] = useRememberedCollapse("am.collapse.prs.categories", false);
 
   if (!repo) return null;
   const data = tax.data;
@@ -679,44 +789,88 @@ export function CategoryStrip({
 
   return (
     <div className="cat-strip card">
-      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-        {nonEmpty.map((s) => {
-          const on = selectedCategories.includes(s.label);
-          return (
-            <button
-              key={s.id}
-              type="button"
-              aria-pressed={on}
-              className={`cat-chip cat-${s.color}${on ? " on" : ""}`}
-              title={s.description || `${s.label}: ${s.total}`}
-              onClick={() => onToggleCategory(s.label)}
-            >
-              <span className="cat-dot" aria-hidden="true" />
-              <span>{s.label}</span>
-              <span className="n">{s.total}</span>
-              {s.needs_review > 0 && (
-                <span className="sub-n" title={t("Needs review")}>
-                  · {s.needs_review}
-                </span>
-              )}
-            </button>
-          );
-        })}
-        {data.unclassified_count > 0 && (
+      <div className="home-cat-head">
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
           <button
             type="button"
-            className={`cat-chip cat-slate${selectedCategories.includes(t("Unclassified")) ? " on" : ""}`}
-            onClick={() => onToggleCategory(t("Unclassified"))}
+            className="link-button section-collapse-title"
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed((v) => !v)}
           >
-            <span>{t("Unclassified")}</span>
-            <span className="n">{data.unclassified_count}</span>
+            <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={14} />
+            <Icon name="filter" size={14} />
+            <strong className="topic-section-heading">{t("PR categories")}</strong>
           </button>
-        )}
-        <span className="spacer" />
-        <Link to={`/repos/${repo}?tab=categories`} className="small muted">
-          {t("Manage categories")}
-        </Link>
+          <span className="pill">{nonEmpty.length}</span>
+          {collapsed &&
+            selectedCategories.map((label) => {
+              const stat = nonEmpty.find((s) => s.label === label);
+              return (
+                <button
+                  key={label}
+                  type="button"
+                  className={`cat-chip cat-${stat?.color ?? "slate"} on`}
+                  onClick={() => onToggleCategory(label)}
+                >
+                  <span className="cat-dot" aria-hidden="true" />
+                  <span>{label}</span>
+                  <Icon name="x" size={11} />
+                </button>
+              );
+            })}
+        </div>
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          <Link to={`/repos/${repo}?tab=categories`} className="small muted">
+            {t("Manage categories")}
+          </Link>
+          <button
+            type="button"
+            className="ghost sm"
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed((v) => !v)}
+          >
+            <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={13} />
+            {collapsed ? t("Expand") : t("Collapse")}
+          </button>
+        </div>
       </div>
+
+      {!collapsed && (
+        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+          {nonEmpty.map((s) => {
+            const on = selectedCategories.includes(s.label);
+            return (
+              <button
+                key={s.id}
+                type="button"
+                aria-pressed={on}
+                className={`cat-chip cat-${s.color}${on ? " on" : ""}`}
+                title={s.description || `${s.label}: ${s.total}`}
+                onClick={() => onToggleCategory(s.label)}
+              >
+                <span className="cat-dot" aria-hidden="true" />
+                <span>{s.label}</span>
+                <span className="n">{s.total}</span>
+                {s.needs_review > 0 && (
+                  <span className="sub-n" title={t("Needs review")}>
+                    · {s.needs_review}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+          {data.unclassified_count > 0 && (
+            <button
+              type="button"
+              className={`cat-chip cat-slate${selectedCategories.includes(t("Unclassified")) ? " on" : ""}`}
+              onClick={() => onToggleCategory(t("Unclassified"))}
+            >
+              <span>{t("Unclassified")}</span>
+              <span className="n">{data.unclassified_count}</span>
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

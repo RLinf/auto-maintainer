@@ -29,6 +29,16 @@ from ..domain.actions import (
     MemoryChangePayload,
     make_action,
 )
+from ..domain.dispatch import (
+    build_feishu_digest_card,
+    build_feishu_personal_progress_card,
+    category_reviewers_for,
+    compute_dispatch_radar,
+    compute_my_desk,
+    compute_pr_court,
+    compute_team_workload,
+    recommend_assignees,
+)
 from ..domain.events import Event, EventKind
 from ..domain.ids import new_id
 from ..domain.issue_tasks import TaskUpdateOp, apply_task_updates
@@ -36,18 +46,26 @@ from ..domain.issues import is_tracking_issue
 from ..domain.mainlines import (
     FEISHU_SECRETS,
     AlignmentKind,
+    FeishuSignal,
     FeishuSourceConfig,
     FeishuSourceRole,
+    FocusRatio,
     Mainline,
     MainlineRoadmap,
     PrMainlineMatch,
+    classify_feishu_error,
+    infer_feishu_signals,
     parse_feishu_url,
     reconcile_roadmap,
+    render_feishu_doc_feedback,
 )
 from ..domain.memory import MemoryChange, MemoryChangeState, Tier
 from ..domain.pr_taxonomy import slugify
 from ..domain.records import AuditEntry, JobStatus
 from ..domain.review import ReviewState, classify_review_state
+from ..domain.secrets import redact_secrets
+from ..playbooks.classify import resolve_taxonomy
+from ..playbooks.dispatch_plan import load_digest_config
 from ..playbooks.mainline_sync import (
     MAINLINE_DRAFT_STATE,
     load_alignments,
@@ -77,6 +95,10 @@ NEEDS_REVIEW_STATES = {
 }
 
 
+FEEDBACK_CFG_STATE = "feishu_feedback_cfg:{repo}"
+WRITEBACK_STATE = "feishu_writeback:{repo}"
+
+
 class FeishuTestBody(BaseModel):
     send_test_card: bool = False
     chat_id: str | None = None
@@ -88,11 +110,36 @@ class MainlinesSaveBody(BaseModel):
     notes: str = Field(default="", max_length=2000)
 
 
+class SourceProbeBody(BaseModel):
+    url: str = Field(min_length=1, max_length=500)
+
+
 class SourceAddBody(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     url: str = Field(min_length=1, max_length=500)
     role: FeishuSourceRole = "roadmap"
+    signals: list[FeishuSignal] = Field(default_factory=list, max_length=3)
+    write_back: bool = False
     sync_now: bool = False
+
+
+class SourceUpdateBody(BaseModel):
+    signals: list[FeishuSignal] | None = None
+    write_back: bool | None = None
+    enabled: bool | None = None
+
+
+class FeedbackSettingsBody(BaseModel):
+    auto_writeback: bool = False
+    notify_users_on_assign: bool = True
+
+
+class FeishuFeedbackBody(BaseModel):
+    write_docs: bool = True
+    notify_users: bool = False
+    notify_group: bool = False
+    source_ids: list[str] | None = None
+    logins: list[str] | None = None
 
 
 class MainlineSyncBody(BaseModel):
@@ -174,6 +221,414 @@ def pr_mainline_row(
         "alignment": alignment,
         "rationale": match.rationale if match else "",
         "overridden": overridden,
+    }
+
+
+async def load_feedback_settings(service: Service, repo: str) -> dict[str, Any]:
+    raw = await service.store.get_state(FEEDBACK_CFG_STATE.format(repo=repo))
+    cfg = raw if isinstance(raw, dict) else {}
+    wb_raw = await service.store.get_state(WRITEBACK_STATE.format(repo=repo))
+    writebacks = wb_raw if isinstance(wb_raw, dict) else {}
+    return {
+        "auto_writeback": bool(cfg.get("auto_writeback", False)),
+        "notify_users_on_assign": bool(cfg.get("notify_users_on_assign", True)),
+        "last_feedback_at": cfg.get("last_feedback_at"),
+        "writebacks": writebacks,
+    }
+
+
+async def _collect_emergent_tasks(
+    service: Service,
+    repo: str,
+    roadmap: MainlineRoadmap | None,
+    open_prs: list[Any],
+    cls_map: dict[int, Any],
+) -> list[dict[str, Any]]:
+    """Return active multi-PR task topics not already linked to a planned deliverable."""
+    linked_topics: set[str] = set()
+    linked_prs: set[int] = set()
+    if roadmap:
+        for ml in roadmap.mainlines:
+            for d in ml.deliverables:
+                linked_topics.update(d.linked_topics)
+                linked_prs.update(d.linked_prs)
+    taxonomy, _ = await resolve_taxonomy(service.knowledge, service.store, repo)
+    cat_by_id = {c.id: c for c in taxonomy.categories} if taxonomy else {}
+    pr_by_num = {p.number: p for p in open_prs}
+    topics = await service.store.list_pr_topics(repo)
+    out: list[dict[str, Any]] = []
+    for tp in topics:
+        if tp.id in linked_topics or tp.status == "archived":
+            continue
+        nums = sorted(
+            n
+            for n, c in cls_map.items()
+            if c.effective_topic == tp.id and n in pr_by_num
+        )
+        if not nums:
+            continue
+        if len(nums) < 2 and not tp.overlap_warning and tp.source != "human":
+            continue
+        if all(n in linked_prs for n in nums):
+            continue
+        cat_id = tp.category_id or cls_map[nums[0]].effective_category
+        cat = cat_by_id.get(cat_id)
+        out.append(
+            {
+                "id": tp.id,
+                "title": tp.title,
+                "summary": tp.summary,
+                "category_id": cat_id,
+                "category_label": cat.label if cat else cat_id,
+                "category_color": cat.color if cat else "slate",
+                "pr_numbers": nums,
+                "prs": [
+                    {
+                        "number": n,
+                        "title": pr_by_num[n].title,
+                        "author": pr_by_num[n].author,
+                    }
+                    for n in nums
+                ],
+                "overlap_warning": tp.overlap_warning,
+            }
+        )
+    out.sort(key=lambda item: (-len(item["pr_numbers"]), item["title"]))
+    return out
+
+
+async def execute_feishu_feedback(
+    service: Service,
+    repo: str,
+    *,
+    write_docs: bool = True,
+    notify_users: bool = False,
+    notify_group: bool = False,
+    source_ids: list[str] | None = None,
+    target_logins: list[str] | None = None,
+) -> dict[str, Any]:
+    """Push reconciled GitHub progress back to Feishu documents, users, and/or group."""
+    if service.a.feishu is None:
+        return {
+            "docs_updated": [],
+            "doc_errors": ["Feishu adapter is not enabled on this host"],
+            "users_notified": [],
+            "group_sent": False,
+        }
+
+    now = service.a.clock.now()
+    profile = await service.profiles.active(repo)
+    roadmap = await service.knowledge.mainlines(repo)
+    open_prs = await service.store.list_snapshots(repo, open_only=True)
+    all_prs = await service.store.list_snapshots(repo, open_only=False)
+    open_issues = await service.store.list_issue_snapshots(repo, open_only=True)
+    cls_map = {c.number: c for c in await service.store.list_pr_classifications(repo)}
+    alignments = await load_alignments(service.store, repo)
+    pr_assignees = await service.store.list_assignees(repo)
+    issue_assignees = await service.store.list_issue_assignees(repo)
+    dispatch_profiles = await service.store.list_member_dispatch(repo)
+    aliases = await service.store.list_aliases()
+    pr_evals = {e.number: e for e in await service.store.list_evaluations(repo)}
+    issue_evals = {
+        e.number: e for e in await service.store.list_issue_evaluations(repo)
+    }
+    taxonomy, _ = await resolve_taxonomy(service.knowledge, service.store, repo)
+    gov_loaded = await service.governance.load(repo)
+    governance = gov_loaded.governance if gov_loaded else None
+
+    ids = service.info.identities | (
+        set(profile.people.review_identities) if profile else set()
+    )
+    own = await service.posted_as_people(repo)
+    by_pr: dict[int, list[Any]] = {}
+    for a in pr_assignees:
+        by_pr.setdefault(a.number, []).append(a)
+
+    needs_review_nums: set[int] = set()
+    failing_ci_nums: set[int] = set()
+    courts = {}
+    court_counts = {"triage": 0, "reviewer": 0, "author": 0, "ci": 0, "merge": 0}
+    for pr in open_prs:
+        rstate = (
+            classify_review_state(
+                pr,
+                ids,
+                profile.comments.legacy_markers,
+                profile.scope.include_drafts,
+                own_actions=own,
+            ).state
+            if profile
+            else ReviewState.NEW_REVIEW
+        )
+        if rstate in NEEDS_REVIEW_STATES:
+            needs_review_nums.add(pr.number)
+        if any(c.failed for c in pr.checks):
+            failing_ci_nums.add(pr.number)
+        ev = pr_evals.get(pr.number)
+        match = alignments.get(pr.number)
+        cs = compute_pr_court(
+            pr,
+            review_state=rstate,
+            assignees=by_pr.get(pr.number, []),
+            tier=ev.tier if ev else None,
+            critical_path=bool(match and match.alignment == "critical_path"),
+            now=now,
+        )
+        courts[pr.number] = cs
+        court_counts[cs.court] += 1
+
+    reconciled = (
+        reconcile_roadmap(
+            roadmap,
+            open_prs,
+            all_prs=all_prs,
+            open_issues=open_issues,
+            classifications=cls_map,
+            alignments=alignments,
+            needs_review_nums=needs_review_nums,
+            failing_ci_nums=failing_ci_nums,
+        )
+        if roadmap is not None
+        else None
+    )
+    gaps: list[dict[str, Any]] = []
+    drifts: list[dict[str, Any]] = []
+    blockers: list[dict[str, Any]] = []
+    merged_by_owner: dict[str, list[str]] = {}
+    if roadmap and reconciled:
+        for ml in roadmap.mainlines:
+            for d in ml.deliverables:
+                prog = reconciled.deliverable_progress.get(d.id)
+                if prog is None:
+                    continue
+                item = {
+                    "mainline_title": ml.title,
+                    "deliverable_title": d.title,
+                    "stage": prog.stage,
+                    "open_prs": prog.open_prs,
+                    "failing_prs": prog.failing_prs,
+                    "merged_prs": prog.merged_prs,
+                    "drift": prog.drift,
+                }
+                if prog.stage == "gap":
+                    gaps.append(item)
+                if prog.drift:
+                    drifts.append(item)
+                if prog.stage == "blocked" or (
+                    d.critical_path and prog.stage in ("gap", "blocked")
+                ):
+                    blockers.append(item)
+                if prog.stage == "done" and d.owner:
+                    merged_by_owner.setdefault(d.owner.lower(), []).append(d.title)
+
+    emergent_tasks = await _collect_emergent_tasks(
+        service, repo, roadmap, open_prs, cls_map
+    )
+    workloads = compute_team_workload(
+        governance=governance,
+        aliases=aliases,
+        dispatch_profiles=dispatch_profiles,
+        open_pr_nums={p.number for p in open_prs},
+        open_issue_nums={i.number for i in open_issues},
+        pr_assignees=pr_assignees,
+        issue_assignees=issue_assignees,
+        courts=courts,
+        now=now,
+    )
+
+    unstaffed_prs: list[dict[str, Any]] = []
+    pr_suggestions: dict[int, list[Any]] = {}
+    for pr in open_prs:
+        if pr.is_draft or by_pr.get(pr.number):
+            continue
+        cls = cls_map.get(pr.number)
+        match = alignments.get(pr.number)
+        ml = (
+            roadmap.mainline(match.mainline_id)
+            if roadmap and match and match.mainline_id
+            else None
+        )
+        sugs = recommend_assignees(
+            workloads=workloads,
+            paths=[f.path for f in pr.files],
+            title=pr.title,
+            exclude_logins={pr.author},
+            category_reviewers=category_reviewers_for(taxonomy, cls),
+            mainline_owner=ml.owner if ml else None,
+        )
+        pr_suggestions[pr.number] = sugs
+        cs = courts[pr.number]
+        unstaffed_prs.append(
+            {
+                "number": pr.number,
+                "title": pr.title,
+                "waiting_hours": cs.waiting_hours,
+                "mainline": {"mainline_title": ml.title} if ml else None,
+                "category_label": cls.effective_category if cls else None,
+                "suggestions": [s.model_dump(mode="json") for s in sugs],
+            }
+        )
+
+    base_url = (service.settings.base_url or "").rstrip("/")
+    dash_url = f"{base_url}/roadmap?repo={repo}" if base_url else ""
+
+    docs_updated: list[dict[str, Any]] = []
+    doc_errors: list[str] = []
+    if write_docs and roadmap:
+        wanted = set(source_ids) if source_ids is not None else None
+        wb_raw = await service.store.get_state(WRITEBACK_STATE.format(repo=repo))
+        wb_map: dict[str, Any] = dict(wb_raw) if isinstance(wb_raw, dict) else {}
+        for src in roadmap.sources:
+            if wanted is not None:
+                if src.id not in wanted:
+                    continue
+            elif not (src.enabled and src.write_back):
+                continue
+            ref = parse_feishu_url(src.url)
+            if ref is None:
+                doc_errors.append(f"{src.title}: invalid Feishu URL")
+                continue
+            md, rows = render_feishu_doc_feedback(
+                repo,
+                signals=src.effective_signals(),
+                summaries=reconciled.summaries if reconciled else [],
+                roadmap=roadmap,
+                deliverable_progress=reconciled.deliverable_progress
+                if reconciled
+                else {},
+                gaps=gaps,
+                drifts=drifts,
+                blockers=blockers,
+                unstaffed_prs=unstaffed_prs,
+                workloads=[w.model_dump(mode="json") for w in workloads],
+                emergent_tasks=emergent_tasks,
+                updated_at_iso=now.isoformat(),
+            )
+            prev_bid = (wb_map.get(src.id) or {}).get(
+                "sync_block_id"
+            ) or src.sync_block_id
+            try:
+                res = await service.a.feishu.write_doc_feedback(
+                    ref,
+                    title=f"{src.title} 实时进展",
+                    markdown=md,
+                    rows=rows,
+                    sync_block_id=prev_bid,
+                )
+                wb_map[src.id] = {
+                    "at": now.isoformat(),
+                    "sync_block_id": res.get("sync_block_id") or prev_bid,
+                    "updated_rows": res.get("updated_rows", len(rows)),
+                    "kind": res.get("kind", ref.kind),
+                }
+                docs_updated.append(
+                    {
+                        "id": src.id,
+                        "title": src.title,
+                        "kind": res.get("kind", ref.kind),
+                        "updated_rows": res.get("updated_rows", len(rows)),
+                    }
+                )
+            except Exception as exc:
+                msg, _ = redact_secrets(str(exc))
+                doc_errors.append(f"{src.title}: {msg}")
+        await service.store.set_state(WRITEBACK_STATE.format(repo=repo), wb_map)
+
+    users_notified: list[str] = []
+    if notify_users:
+        wanted_logins = (
+            {x.lower() for x in target_logins} if target_logins is not None else None
+        )
+        for w in workloads:
+            if not w.feishu_open_id:
+                continue
+            if wanted_logins is not None and w.login.lower() not in wanted_logins:
+                continue
+            desk = compute_my_desk(
+                login=w.login,
+                open_prs=open_prs,
+                courts=courts,
+                pr_assignees=pr_assignees,
+                pr_evals=pr_evals,
+                pr_alignments=alignments,
+                roadmap=roadmap,
+                reconciliation=reconciled,
+                open_issues=open_issues,
+                issue_assignees=issue_assignees,
+                issue_evals=issue_evals,
+                workloads=workloads,
+            )
+            merged_titles = merged_by_owner.get(w.login.lower(), [])
+            if (
+                wanted_logins is None
+                and not desk.blocking_others
+                and not desk.my_prs_need_action
+                and not merged_titles
+            ):
+                continue
+            card = build_feishu_personal_progress_card(
+                repo,
+                login=w.login,
+                desk=desk,
+                merged_deliverables=merged_titles,
+                dashboard_url=dash_url,
+            )
+            try:
+                if await service.a.feishu.send_user_card(w.feishu_open_id, card):
+                    users_notified.append(w.login)
+            except Exception as exc:
+                msg, _ = redact_secrets(str(exc))
+                doc_errors.append(f"@{w.login}: {msg}")
+
+    group_sent = False
+    if notify_group:
+        digest_cfg = await load_digest_config(service.store, repo)
+        sla_alerts = compute_dispatch_radar(
+            repo=repo,
+            open_prs=open_prs,
+            courts=courts,
+            pr_evals=pr_evals,
+            pr_alignments=alignments,
+            roadmap=roadmap,
+            open_issues=open_issues,
+            issue_evals=issue_evals,
+            issue_assignees=issue_assignees,
+            pr_suggestions=pr_suggestions,
+            issue_suggestions={},
+            now=now,
+        )
+        fr = (
+            reconciled.focus_ratio
+            if reconciled
+            else FocusRatio(off_track=len(open_prs), total_open=len(open_prs))
+        )
+        card = build_feishu_digest_card(
+            repo,
+            focus_ratio=fr,
+            summaries=reconciled.summaries if reconciled else [],
+            court_counts=court_counts,
+            sla_alerts=sla_alerts,
+            gaps_count=len(gaps),
+            dashboard_url=dash_url,
+        )
+        try:
+            group_sent = await service.a.feishu.send_card(
+                card, chat_id=digest_cfg.get("chat_id") or None
+            )
+        except Exception as exc:
+            msg, _ = redact_secrets(str(exc))
+            doc_errors.append(f"group: {msg}")
+
+    raw_cfg = await service.store.get_state(FEEDBACK_CFG_STATE.format(repo=repo))
+    next_cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+    next_cfg["last_feedback_at"] = now.isoformat()
+    await service.store.set_state(FEEDBACK_CFG_STATE.format(repo=repo), next_cfg)
+
+    return {
+        "docs_updated": docs_updated,
+        "doc_errors": doc_errors,
+        "users_notified": users_notified,
+        "group_sent": group_sent,
     }
 
 
@@ -433,6 +888,21 @@ def build_router() -> APIRouter:
             for i in open_issues
             if is_tracking_issue(i)
         ]
+        emergent_tasks = await _collect_emergent_tasks(
+            service, repo, roadmap, open_prs, cls_map
+        )
+        signal_coverage: dict[str, list[str]] = {
+            "plan": [],
+            "scrum": [],
+            "assignment": [],
+        }
+        if roadmap is not None:
+            for src in roadmap.sources:
+                if not src.enabled:
+                    continue
+                for sig in src.effective_signals():
+                    signal_coverage[sig].append(src.title)
+        feedback_settings = await load_feedback_settings(service, repo)
 
         return {
             "repo": repo,
@@ -450,6 +920,9 @@ def build_router() -> APIRouter:
             "gaps": gaps,
             "drifts": drifts,
             "blockers": blockers,
+            "emergent_tasks": emergent_tasks,
+            "signal_coverage": signal_coverage,
+            "feedback_settings": feedback_settings,
             "focus_ratio": reconciled.focus_ratio.model_dump(mode="json")
             if reconciled
             else {
@@ -506,6 +979,57 @@ def build_router() -> APIRouter:
             "roadmap": roadmap.model_dump(mode="json"),
         }
 
+    @r.post("/repos/{repo:path}/mainlines/sources/probe")
+    async def probe_feishu_source(
+        request: Request,
+        repo: str,
+        body: SourceProbeBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_propose(service, user, repo)
+        ref = parse_feishu_url(body.url)
+        if ref is None:
+            return {
+                "ok": False,
+                "kind": None,
+                "hint_code": "invalid_url",
+                "error": "URL must be a Feishu/Lark Docx (/docx/...), Wiki (/wiki/...), Bitable (/base/...), or Sheet (/sheets/...) link",
+            }
+        if service.a.feishu is None:
+            return {
+                "ok": False,
+                "kind": ref.kind,
+                "hint_code": "auth",
+                "error": "Feishu adapter is not enabled on this host",
+            }
+        st = await service.a.feishu.status()
+        if not st.get("app_configured"):
+            return {
+                "ok": False,
+                "kind": ref.kind,
+                "hint_code": "auth",
+                "error": "FEISHU_APP_ID and FEISHU_APP_SECRET are not configured yet",
+            }
+        try:
+            doc = await service.a.feishu.fetch_doc(ref)
+        except Exception as exc:
+            msg, _ = redact_secrets(str(exc))
+            return {
+                "ok": False,
+                "kind": ref.kind,
+                "hint_code": classify_feishu_error(msg),
+                "error": msg,
+            }
+        return {
+            "ok": True,
+            "kind": doc.kind,
+            "title": doc.title,
+            "chars": len(doc.markdown),
+            "records_count": len(doc.records),
+        }
+
     @r.post("/repos/{repo:path}/mainlines/sources")
     async def add_feishu_source(
         request: Request,
@@ -523,16 +1047,23 @@ def build_router() -> APIRouter:
         if ref is None:
             raise HTTPException(
                 422,
-                "URL must be a Feishu/Lark Docx (/docx/...), Wiki (/wiki/...), or Bitable (/base/...) link",
+                "URL must be a Feishu/Lark Docx (/docx/...), Wiki (/wiki/...), Bitable (/base/...), or Sheet (/sheets/...) link",
             )
         current = await service.knowledge.mainlines(repo) or MainlineRoadmap()
         sid = slugify(body.title, fallback=f"feishu_{ref.token[:8]}")
+        signals = (
+            list(body.signals)
+            if body.signals
+            else infer_feishu_signals(body.title, body.role)
+        )
         new_src = FeishuSourceConfig(
             id=sid,
             title=body.title.strip(),
             url=ref.url,
             kind=ref.kind,
             role=body.role,
+            signals=signals,
+            write_back=body.write_back,
             enabled=True,
         )
         sources = [s for s in current.sources if s.id != sid and s.url != ref.url]
@@ -605,6 +1136,112 @@ def build_router() -> APIRouter:
             f"Remove Feishu source {source_id} for {repo}",
         )
         return {"applied": applied, "reason": reason, "change": change}
+
+    @r.patch("/repos/{repo:path}/mainlines/sources/{source_id}")
+    async def update_feishu_source(
+        request: Request,
+        repo: str,
+        source_id: str,
+        body: SourceUpdateBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_propose(service, user, repo)
+        profile = await service.profiles.active(repo)
+        if profile is None:
+            raise HTTPException(404, f"{repo} has no active profile yet")
+        current = await service.knowledge.mainlines(repo)
+        if current is None:
+            raise HTTPException(404, "no roadmap configured")
+        found = False
+        next_sources: list[FeishuSourceConfig] = []
+        for s in current.sources:
+            if s.id == source_id:
+                found = True
+                upd: dict[str, Any] = {}
+                if body.signals is not None:
+                    upd["signals"] = list(body.signals)
+                if body.write_back is not None:
+                    upd["write_back"] = body.write_back
+                if body.enabled is not None:
+                    upd["enabled"] = body.enabled
+                next_sources.append(s.model_copy(update=upd))
+            else:
+                next_sources.append(s)
+        if not found:
+            raise HTTPException(404, f"source {source_id!r} not found")
+        updated = current.model_copy(
+            update={
+                "sources": next_sources,
+                "updated_at": service.a.clock.now(),
+                "updated_by": user.login,
+            }
+        )
+        applied, reason, change = await _commit_roadmap(
+            service,
+            repo,
+            profile,
+            user,
+            updated,
+            f"Update Feishu source {source_id} settings for {repo}",
+        )
+        return {"applied": applied, "reason": reason, "change": change}
+
+    @r.put("/repos/{repo:path}/mainlines/feedback-settings")
+    async def save_feedback_settings_route(
+        request: Request,
+        repo: str,
+        body: FeedbackSettingsBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_grant(
+            service, user, repo, Grant.PR_ASSIGN, "configure Feishu feedback"
+        )
+        raw = await service.store.get_state(FEEDBACK_CFG_STATE.format(repo=repo))
+        next_cfg = dict(raw) if isinstance(raw, dict) else {}
+        next_cfg["auto_writeback"] = body.auto_writeback
+        next_cfg["notify_users_on_assign"] = body.notify_users_on_assign
+        await service.store.set_state(FEEDBACK_CFG_STATE.format(repo=repo), next_cfg)
+        return await load_feedback_settings(service, repo)
+
+    @r.post("/repos/{repo:path}/mainlines/feishu-feedback")
+    async def push_feishu_feedback_route(
+        request: Request,
+        repo: str,
+        body: FeishuFeedbackBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_grant(
+            service, user, repo, Grant.PR_ASSIGN, "push progress feedback to Feishu"
+        )
+        res = await execute_feishu_feedback(
+            service,
+            repo,
+            write_docs=body.write_docs,
+            notify_users=body.notify_users,
+            notify_group=body.notify_group,
+            source_ids=body.source_ids,
+            target_logins=body.logins,
+        )
+        await service.store.add_audit(
+            AuditEntry(
+                kind="feishu.feedback",
+                repo=repo,
+                actor=user.login,
+                summary=f"pushed Feishu feedback for {repo}",
+                data={
+                    "docs": len(res["docs_updated"]),
+                    "users": len(res["users_notified"]),
+                    "group": res["group_sent"],
+                },
+            )
+        )
+        return res
 
     @r.post("/repos/{repo:path}/mainlines/sync")
     async def trigger_mainline_sync(
