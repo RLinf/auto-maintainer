@@ -16,6 +16,7 @@ import { Skeleton, useToast } from "../ui";
 import { holds, Person, PrPeopleLine } from "../avatar";
 import { useAliasOf } from "../aliases";
 import { ProgressInline } from "../progress";
+import { CategoryPill, TopicPill } from "../taxonomy";
 import { isHomeOrder, resolveHomeOrder, writeHomeOrder, type HomeOrder } from "../viewState";
 
 // ---- getting started ---------------------------------------------------------------------------
@@ -133,7 +134,8 @@ function activity(p: PrRow, me: Me, t: (s: string) => string): ReactNode {
  *  author, labels, summary, and the reviewers on it. */
 function matches(p: PrRow, words: string[], aliasOf: (login: string) => string | undefined): boolean {
   const names = [p.author, ...p.assignees.map((a) => a.login)].map((l) => `${l} ${aliasOf(l) ?? ""}`).join(" ");
-  const hay = `${p.title} ${p.repo}#${p.number} #${p.number} ${p.labels.join(" ")} ${p.summary} ${names}`.toLowerCase();
+  const cls = p.classification ? `${p.classification.category_label} ${p.classification.category_id} ${p.classification.topic_title ?? ""}` : "";
+  const hay = `${p.title} ${p.repo}#${p.number} #${p.number} ${p.labels.join(" ")} ${p.summary} ${cls} ${names}`.toLowerCase();
   return words.every((w) => hay.includes(w));
 }
 
@@ -182,12 +184,20 @@ export function ReviewCard({
   loading,
   me,
   searchParams,
+  activeCategory = null,
+  activeTopic = null,
+  onPickCategory,
+  onPickTopic,
 }: {
   rows: PrRow[];
   all: PrRow[];
   loading: boolean;
   me: Me;
   searchParams?: URLSearchParams;
+  activeCategory?: string | null;
+  activeTopic?: string | null;
+  onPickCategory?: (id: string | null) => void;
+  onPickTopic?: (id: string | null) => void;
 }) {
   const t = useT();
   const toast = useToast();
@@ -217,6 +227,8 @@ export function ReviewCard({
   const staffed: Staffed = rawStaffed in STAFFED ? (rawStaffed as Staffed) : "";
   const rawNeed = params.get("need") ?? "";
   const need: Needed = rawNeed in NEEDED ? (rawNeed as Needed) : "";
+  const rawGroup = params.get("rgroup") ?? "";
+  const groupBy: "" | "category" | "topic" = rawGroup === "category" || rawGroup === "topic" ? rawGroup : "";
   const order = resolveHomeOrder(params);
   const urlOrder = params.get("rorder");
   useEffect(() => {
@@ -227,25 +239,50 @@ export function ReviewCard({
   const setOnly = (v: "owner" | "reviewer" | null) => updateParams({ only: v });
   const setStaffed = (v: Staffed) => updateParams({ staffed: v || null });
   const setNeed = (v: Needed) => updateParams({ need: v || null });
+  const setGroupBy = (v: "" | "category" | "topic") => updateParams({ rgroup: v || null });
   const setOrder = (o: ReviewOrder) => {
     writeHomeOrder(o);
     updateParams({ rorder: o });
   };
   const setShowAll = (v: boolean) => updateParams({ rall: v ? "1" : null });
-  const filtering = Boolean(query || only || staffed || need);
+  const filtering = Boolean(query || only || staffed || need || activeCategory || activeTopic);
   const extraFilterCount = (staffed ? 1 : 0) + (need ? 1 : 0);
   const aliasOf = useAliasOf();
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const searching = words.length > 0;
   // The PRs one owns or reviews matter whatever their review state, so these two
   // filters look through every open PR, not only those waiting for a review.
+  // Focusing on a concrete task topic also shows all open PRs in that task.
   const ownedCount = all.filter((p) => holds(p.assignees, me.login, "owner")).length;
   const reviewingCount = all.filter((p) => holds(p.assignees, me.login, "reviewer")).length;
-  const pool = (searching ? all.filter((p) => matches(p, words, aliasOf)) : only ? all : rows).filter(
-    (p) => (!only || holds(p.assignees, me.login, only)) && STAFFED[staffed].keep(p) && NEEDED[need].keep(p),
+  const basePool = searching ? all.filter((p) => matches(p, words, aliasOf)) : only || activeTopic ? all : rows;
+  const pool = basePool.filter(
+    (p) =>
+      (!only || holds(p.assignees, me.login, only)) &&
+      (!activeCategory || (p.classification?.category_id ?? "other") === activeCategory) &&
+      (!activeTopic || p.classification?.topic_id === activeTopic) &&
+      STAFFED[staffed].keep(p) &&
+      NEEDED[need].keep(p),
   );
   const sorted = [...pool].sort(REVIEW_ORDERS[order].compare);
-  const shown = showAll || searching ? sorted : sorted.slice(0, 8);
+  const shown = showAll || searching || activeCategory || activeTopic || groupBy ? sorted : sorted.slice(0, 8);
+  const activeCatLabel = activeCategory
+    ? all.find((p) => p.classification?.category_id === activeCategory)?.classification?.category_label ?? activeCategory
+    : null;
+  const activeTopicPr = activeTopic ? all.find((p) => p.classification?.topic_id === activeTopic) : null;
+  const activeTopicTitle = activeTopicPr?.classification?.topic_title ?? activeTopic;
+  const grouped = groupBy
+    ? Array.from(
+        shown.reduce((map, p) => {
+          const k =
+            groupBy === "category"
+              ? p.classification?.category_label ?? t("Unclassified")
+              : p.classification?.topic_title ?? t("Standalone PRs");
+          map.set(k, [...(map.get(k) ?? []), p]);
+          return map;
+        }, new Map<string, PrRow[]>()),
+      )
+    : null;
   const waiting = new Set(rows.map(prKey));
   const review = useAct(
     (prs: PrRow[]) => api.post<ReviewStart[]>("/api/reviews", { prs: prs.map((p) => ({ repo: p.repo, number: p.number })), agent: who || null }),
@@ -350,10 +387,25 @@ export function ReviewCard({
             })}
           </select>
           {filtering && (
-            <button type="button" className="ghost sm" onClick={() => updateParams({ rq: null, only: null, staffed: null, need: null })}>
+            <button
+              type="button"
+              className="ghost sm"
+              onClick={() => updateParams({ rq: null, only: null, staffed: null, need: null, rcat: null, rtopic: null })}
+            >
               {t("Reset")}
             </button>
           )}
+          <select
+            value={groupBy}
+            onChange={(e) => setGroupBy(e.target.value as "" | "category" | "topic")}
+            aria-label={t("Group by")}
+            title={t("Group by")}
+            className="review-sort"
+          >
+            <option value="">{t("No grouping")}</option>
+            <option value="category">{t("Group by category")}</option>
+            <option value="topic">{t("Group by task")}</option>
+          </select>
           <select
             value={order}
             onChange={(e) => setOrder(e.target.value as ReviewOrder)}
@@ -369,6 +421,52 @@ export function ReviewCard({
           </select>
         </div>
       </div>
+      {(activeCategory || activeTopic) && (
+        <div className="home-active-filter">
+          <span className="small">
+            {activeCategory ? (
+              <>
+                {t("Category")}: <strong>{activeCatLabel}</strong>
+              </>
+            ) : (
+              <>
+                {t("Task")}: <strong>{activeTopicTitle}</strong>
+                {activeTopicPr?.classification?.topic_overlap && (
+                  <span style={{ color: "var(--warn)", marginLeft: 8 }}>
+                    ⚠ {activeTopicPr.classification.topic_overlap}
+                  </span>
+                )}
+              </>
+            )}
+          </span>
+          <span className="spacer" />
+          {sorted.length >= 2 && (
+            <button
+              type="button"
+              className="sm"
+              onClick={() =>
+                agent.open({
+                  prompt: `${t("Compare these PRs, check for duplicate work or shared design, and tell me which to review first")}: ${sorted
+                    .slice(0, 8)
+                    .map((p) => `${p.repo}#${p.number}`)
+                    .join(", ")}`,
+                  send: true,
+                })
+              }
+            >
+              <Icon name="sparkles" size={13} />
+              {t("Compare")} ({Math.min(sorted.length, 8)})
+            </button>
+          )}
+          <button
+            type="button"
+            className="ghost sm"
+            onClick={() => updateParams({ rcat: null, rtopic: null })}
+          >
+            {t("Clear")}
+          </button>
+        </div>
+      )}
       {loading ? (
         <Skeleton rows={4} />
       ) : searching && !sorted.length ? (
@@ -377,69 +475,145 @@ export function ReviewCard({
         <span className="small muted">
           {only === "owner" ? t("You own no open PR here.") : only === "reviewer" ? t("You review no open PR here.") : t("No PR needs a review.")}
         </span>
+      ) : grouped ? (
+        <div className="stack" style={{ gap: 12 }}>
+          {grouped.map(([groupName, groupRows]) => (
+            <div key={groupName} className="stack" style={{ gap: 4 }}>
+              <div className="home-group-head">
+                <strong className="small">{groupName}</strong>
+                <span className="small muted">· {groupRows.length}</span>
+              </div>
+              <div className="list">
+                {groupRows.map((p) => (
+                  <HomePrRow
+                    key={prKey(p)}
+                    p={p}
+                    me={me}
+                    checked={selected.has(prKey(p))}
+                    onToggle={() =>
+                      setSelected((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(prKey(p))) next.delete(prKey(p));
+                        else next.add(prKey(p));
+                        return next;
+                      })
+                    }
+                    searching={searching || !!activeTopic}
+                    waiting={waiting}
+                    onPickCategory={onPickCategory}
+                    onPickTopic={onPickTopic}
+                  />
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
       ) : (
         <div className="list">
           {shown.map((p) => (
-            <label key={prKey(p)} className="list-row pr-row" style={{ cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={selected.has(prKey(p))}
-                onChange={() =>
-                  setSelected((prev) => {
-                    const next = new Set(prev);
-                    if (next.has(prKey(p))) next.delete(prKey(p));
-                    else next.add(prKey(p));
-                    return next;
-                  })
-                }
-              />
-              <Tier tier={p.tier} />
-              <span className="main">
-                <Link to={prPath(p.repo, p.number)} state={{ from: "home" }} className="t" style={{ color: "var(--text)" }} onClick={(e) => e.stopPropagation()}>
-                  {p.title}
-                </Link>
-                <span className="meta">
-                  #{p.number} · <Person login={p.author} /> · <When at={p.updated_at} />
-                </span>
-                {p.assignees.length > 0 && (
-                  <span className="meta">
-                    <PrPeopleLine people={p.assignees} me={me.login} t={t} />
-                  </span>
-                )}
-              </span>
-              <ProgressInline p={p.progress} />
-              {(p.quality || p.quick_quality) && <Quality quality={p.quality} quick={p.quick_quality} head={p.head} compact />}
-              {(p.review_state === "FOLLOWUP_REVIEW" || p.review_state === "APPROVED_NEW_COMMITS") && (
-                <span className="pill status-warn" title={t("New commits since the last review")}>
-                  {t("Needs follow-up")}
-                </span>
-              )}
-              {searching && !waiting.has(prKey(p)) && <span className="pill tag">{t(REVIEW_STATES[p.review_state] ?? p.review_state)}</span>}
-              <span className="small">{activity(p, me, t)}</span>
-              <span className="row-actions">
-                <button
-                  className="ghost icon sm"
-                  title={t("Ask agent")}
-                  aria-label={t("Ask agent")}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    agent.open({ context: { page: "pr", repo: p.repo, number: p.number, label: `${p.repo}#${p.number}` } });
-                  }}
-                >
-                  <Icon name="sparkles" size={14} />
-                </button>
-              </span>
-            </label>
+            <HomePrRow
+              key={prKey(p)}
+              p={p}
+              me={me}
+              checked={selected.has(prKey(p))}
+              onToggle={() =>
+                setSelected((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(prKey(p))) next.delete(prKey(p));
+                  else next.add(prKey(p));
+                  return next;
+                })
+              }
+              searching={searching || !!activeTopic}
+              waiting={waiting}
+              onPickCategory={onPickCategory}
+              onPickTopic={onPickTopic}
+            />
           ))}
         </div>
       )}
-      {!searching && rows.length > 8 && (
+      {!searching && !activeCategory && !activeTopic && !groupBy && sorted.length > 8 && (
         <button className="ghost sm" style={{ marginTop: 8 }} onClick={() => setShowAll(!showAll)}>
-          {showAll ? t("Show fewer") : `${t("Show all")} (${rows.length})`}
+          {showAll ? t("Show fewer") : `${t("Show all")} (${sorted.length})`}
         </button>
       )}
       <ErrorBox error={review.error} />
     </section>
+  );
+}
+
+function HomePrRow({
+  p,
+  me,
+  checked,
+  onToggle,
+  searching,
+  waiting,
+  onPickCategory,
+  onPickTopic,
+}: {
+  p: PrRow;
+  me: Me;
+  checked: boolean;
+  onToggle: () => void;
+  searching: boolean;
+  waiting: Set<string>;
+  onPickCategory?: (id: string | null) => void;
+  onPickTopic?: (id: string | null) => void;
+}) {
+  const t = useT();
+  const agent = useAgent();
+  const cls = p.classification;
+  return (
+    <label className="list-row pr-row" style={{ cursor: "pointer" }}>
+      <input type="checkbox" checked={checked} onChange={onToggle} />
+      <Tier tier={p.tier} />
+      <span className="main">
+        <span className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          <Link to={prPath(p.repo, p.number)} state={{ from: "home" }} className="t" style={{ color: "var(--text)" }} onClick={(e) => e.stopPropagation()}>
+            {p.title}
+          </Link>
+          {cls && <CategoryPill compact c={cls} onClick={onPickCategory ? () => onPickCategory(cls.category_id) : undefined} />}
+          {cls?.topic_title && cls.topic_id && (
+            <TopicPill
+              title={cls.topic_title}
+              overlap={cls.topic_overlap}
+              onClick={onPickTopic ? () => onPickTopic(cls.topic_id) : undefined}
+            />
+          )}
+        </span>
+        <span className="meta">
+          #{p.number} · <Person login={p.author} /> · <When at={p.updated_at} />
+        </span>
+        {p.assignees.length > 0 && (
+          <span className="meta">
+            <PrPeopleLine people={p.assignees} me={me.login} t={t} />
+          </span>
+        )}
+      </span>
+      <ProgressInline p={p.progress} />
+      {(p.quality || p.quick_quality) && <Quality quality={p.quality} quick={p.quick_quality} head={p.head} compact />}
+      {(p.review_state === "FOLLOWUP_REVIEW" || p.review_state === "APPROVED_NEW_COMMITS") && (
+        <span className="pill status-warn" title={t("New commits since the last review")}>
+          {t("Needs follow-up")}
+        </span>
+      )}
+      {searching && !waiting.has(prKey(p)) && <span className="pill tag">{t(REVIEW_STATES[p.review_state] ?? p.review_state)}</span>}
+      <span className="small">{activity(p, me, t)}</span>
+      <span className="row-actions">
+        <button
+          className="ghost icon sm"
+          title={t("Ask agent")}
+          aria-label={t("Ask agent")}
+          onClick={(e) => {
+            e.preventDefault();
+            agent.open({ context: { page: "pr", repo: p.repo, number: p.number, label: `${p.repo}#${p.number}` } });
+          }}
+        >
+          <Icon name="sparkles" size={14} />
+        </button>
+      </span>
+    </label>
   );
 }
 

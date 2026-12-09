@@ -166,6 +166,24 @@ const PATHS: Record<string, ReactElement> = {
       <path d="m15.5 8.5-2 5-5 2 2-5z" />
     </>
   ),
+  alert: (
+    <>
+      <path d="M10.3 3.9 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
+      <path d="M12 9.5v4.5M12 17.2h.01" />
+    </>
+  ),
+  tag: (
+    <>
+      <path d="M20.6 13.4 12.6 21.4a2 2 0 0 1-2.8 0L2.5 14.1V4.5a2 2 0 0 1 2-2h9.6l6.5 6.5a2 2 0 0 1 0 2.8z" />
+      <circle cx="7.5" cy="7.5" r="1.2" fill="currentColor" stroke="none" />
+    </>
+  ),
+  user: (
+    <>
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4.5 20a7.5 7.5 0 0 1 15 0" />
+    </>
+  ),
 };
 
 export type IconName = keyof typeof PATHS;

@@ -5,7 +5,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, type ReactNode } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { addressedTo, api, type Me, type ServiceView } from "../api";
 import { CaughtUp, ErrorBox, prPath, Status, Tier, timeOf, useAct, When } from "../components";
 import { useMemoryChanges, useProposals, usePrs, useQuestions, useRepos, useService } from "../data";
@@ -18,6 +18,7 @@ import { ProposalCard, ServiceFixCiButton, ServiceMergeBaseButton } from "../pro
 import { Skeleton, useRememberedView, useTab } from "../ui";
 import { ACTIVE, useWork } from "../jobs";
 import { AgentWork, GettingStarted, ReviewCard } from "./homeParts";
+import { HomeCategoriesCard } from "../taxonomy";
 import { ToursCard } from "../tour";
 import { ChangeCard } from "./Memory";
 import { QuestionCard } from "./Questions";
@@ -80,6 +81,21 @@ export default function HomePage({ me }: { me: Me }) {
   const names = repoRows.map((r) => r.repo).sort((a, b) => a.localeCompare(b));
   const [scope, setScope] = useRepoScope(names);
   const viewParams = useRememberedView("home", scope);
+  const [, setSearchParams] = useSearchParams();
+  const activeCategory = viewParams.get("rcat") || null;
+  const activeTopic = viewParams.get("rtopic") || null;
+  const setHomeFilter = (changes: { rcat?: string | null; rtopic?: string | null }) =>
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        for (const [k, v] of Object.entries(changes)) {
+          if (!v) next.delete(k);
+          else next.set(k, v);
+        }
+        return next;
+      },
+      { replace: true },
+    );
   const inScope = (repo: string | null | undefined) => !scope || !repo || repo === scope;
   const allRows = prs.data ?? [];
   const rows = allRows.filter((p) => !scope || p.repo === scope);
@@ -190,7 +206,26 @@ export default function HomePage({ me }: { me: Me }) {
         <ToursCard welcome />
       )}
       <AgentWork me={me} />
-      <ReviewCard rows={needs} all={rows} loading={prs.isLoading} me={me} searchParams={viewParams} />
+      {scope && (
+        <HomeCategoriesCard
+          repo={scope}
+          activeCategory={activeCategory}
+          activeTopic={activeTopic}
+          onPickCategory={(id) => setHomeFilter({ rcat: id, rtopic: null })}
+          onPickTopic={(id) => setHomeFilter({ rtopic: id, rcat: null })}
+        />
+      )}
+      <ReviewCard
+        rows={needs}
+        all={rows}
+        loading={prs.isLoading}
+        me={me}
+        searchParams={viewParams}
+        activeCategory={activeCategory}
+        activeTopic={activeTopic}
+        onPickCategory={(id) => setHomeFilter({ rcat: id, rtopic: null })}
+        onPickTopic={(id) => setHomeFilter({ rtopic: id, rcat: null })}
+      />
 
       <section id="decisions" className="stack" style={{ gap: 12, minWidth: 0 }}>
         <div className="decisions-head">

@@ -100,6 +100,8 @@ class TaskKind(StrEnum):
     """Verify an issue against the codebase and draft a reply."""
     ISSUE_COMMENT_TRIAGE = "issue_comment_triage"
     """Classify whether unhandled tracking-issue comments need a reply."""
+    CLASSIFY = "classify"
+    """Classify pull requests into repository categories and concrete task topics."""
 
 
 class Capabilities(BaseModel):

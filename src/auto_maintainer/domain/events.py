@@ -60,6 +60,9 @@ class EventKind(StrEnum):
     PRIORITY_RESCORE = "priority.rescore"
     """The rubric's dimensions changed since this PR was scored; the evaluate
     playbook scores every dimension again."""
+    PR_CLASSIFY = "pr.classify"
+    """Classify PRs into repository task categories and topics, or discover/reconcile
+    the repository's taxonomy."""
     QUALITY_REQUESTED = "quality.requested"
     """Score the quality of a PR's latest review again, or for the first time when it
     has none; the quality playbook runs it."""

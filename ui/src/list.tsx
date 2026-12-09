@@ -465,6 +465,7 @@ export function DataTable<T>({
   selectable,
   empty,
   rowClass,
+  renderGroup,
 }: {
   list: ListState<T>;
   columns: Column<T>[];
@@ -472,8 +473,17 @@ export function DataTable<T>({
   selectable?: (row: T) => boolean;
   empty?: ReactNode;
   rowClass?: (row: T) => string;
+  renderGroup?: (group: string, rows: T[], collapsed: boolean, toggle: () => void) => ReactNode;
 }) {
   const [active, setActive] = useState(-1);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+  const toggleGroup = (g: string) =>
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(g)) next.delete(g);
+      else next.add(g);
+      return next;
+    });
   const flat = list.visible;
   const openRow = (row: T) => {
     if (!onOpen) return;
@@ -576,14 +586,24 @@ export function DataTable<T>({
           <thead>{header}</thead>
           <tbody>
             {list.grouped
-              ? list.grouped.map(([group, rows]) => [
-                  <tr key={`g:${group}`} className="group-row">
-                    <td colSpan={columns.length + (selectable ? 1 : 0)}>
-                      {group} <span className="muted">· {rows.length}</span>
-                    </td>
-                  </tr>,
-                  ...rows.map((row) => renderRow(row, ++index)),
-                ])
+              ? list.grouped.map(([group, rows]) => {
+                  const collapsed = collapsedGroups.has(group);
+                  const toggle = () => toggleGroup(group);
+                  return [
+                    <tr key={`g:${group}`} className="group-row">
+                      <td colSpan={columns.length + (selectable ? 1 : 0)}>
+                        {renderGroup ? (
+                          renderGroup(group, rows, collapsed, toggle)
+                        ) : (
+                          <>
+                            {group} <span className="muted">· {rows.length}</span>
+                          </>
+                        )}
+                      </td>
+                    </tr>,
+                    ...(collapsed ? [] : rows.map((row) => renderRow(row, ++index))),
+                  ];
+                })
               : flat.map((row, i) => renderRow(row, i))}
           </tbody>
         </table>

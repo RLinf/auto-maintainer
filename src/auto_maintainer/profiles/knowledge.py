@@ -26,11 +26,13 @@ import yaml
 
 from ..domain.memory import repo_dir
 from ..domain.ports import MemoryStore
+from ..domain.pr_taxonomy import PrTaxonomy, dump_taxonomy_yaml, parse_taxonomy_yaml
 from ..domain.profile import FlakeSignature, LabelRule, RepoProfile
 from ..domain.scoring import StageGoal
 
 STAGE_GOALS = "rubric/stage_goals.yaml"
 LABEL_RULES = "knowledge/labels.yaml"
+PR_TAXONOMY = "knowledge/pr_taxonomy.yaml"
 FLAKES = "ci/flake_signatures.yaml"
 LESSONS = "knowledge/review_lessons.md"
 """What the maintainers taught about reviewing the repository's PRs: every review,
@@ -65,6 +67,11 @@ def machine_lessons_path(name: str) -> str:
     return MACHINE_LESSONS.format(name=safe or "machine")
 
 
+def pr_taxonomy_path(repo: str) -> str:
+    """Where a repository's approved PR category taxonomy lives in the memory repo."""
+    return f"{repo_dir(repo)}/{PR_TAXONOMY}"
+
+
 class Knowledge:
     def __init__(self, memory: MemoryStore) -> None:
         self._memory = memory
@@ -91,6 +98,11 @@ class Knowledge:
         data = await self._yaml(f"{repo_dir(repo)}/{rules or LABEL_RULES}")
         items = data.get("rules", data) if isinstance(data, dict) else data
         return [LabelRule.model_validate(r) for r in items or []]
+
+    async def pr_taxonomy(self, repo: str) -> PrTaxonomy | None:
+        """Approved PR category taxonomy from ``knowledge/pr_taxonomy.yaml``, if any."""
+        text = await self._memory.read_text(pr_taxonomy_path(repo))
+        return parse_taxonomy_yaml(text)
 
     async def internal_entities(self, repo: str, profile: RepoProfile) -> list[str]:
         entities = profile.confidentiality.internal_entities
@@ -196,3 +208,7 @@ def dump_stage_goals(goals: list[StageGoal]) -> str:
         sort_keys=False,
         allow_unicode=True,
     )
+
+
+def dump_pr_taxonomy(taxonomy: PrTaxonomy) -> str:
+    return dump_taxonomy_yaml(taxonomy)

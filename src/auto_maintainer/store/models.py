@@ -72,6 +72,32 @@ evaluations = Table(
     Column("data", Text, nullable=False),
 )
 
+pr_classifications = Table(
+    "pr_classifications",
+    metadata,
+    Column("repo", String, primary_key=True),
+    Column("number", Integer, primary_key=True),
+    Column("category_id", String, nullable=False),
+    Column("topic_id", String),
+    Column("updated_at", String, nullable=False),
+    Column("data", Text, nullable=False),
+)
+Index(
+    "ix_pr_classifications_repo_category",
+    pr_classifications.c.repo,
+    pr_classifications.c.category_id,
+)
+
+pr_topics = Table(
+    "pr_topics",
+    metadata,
+    Column("repo", String, primary_key=True),
+    Column("id", String, primary_key=True),
+    Column("status", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+    Column("data", Text, nullable=False),
+)
+
 issue_snapshots = Table(
     "issue_snapshots",
     metadata,

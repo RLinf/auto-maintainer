@@ -50,8 +50,20 @@ def rubric_of(profile: RepoProfile) -> Rubric:
     return rubric if isinstance(rubric, Rubric) else DEFAULT_RUBRIC
 
 
-def haystack(pr: PrSnapshot, evaluation: Evaluation, state: str) -> str:
-    return " ".join([pr.title, evaluation.summary, state, " ".join(pr.labels)])
+def haystack(
+    pr: PrSnapshot, evaluation: Evaluation, state: str, extra: str = ""
+) -> str:
+    return " ".join(
+        part
+        for part in [
+            pr.title,
+            evaluation.summary,
+            state,
+            " ".join(pr.labels),
+            extra,
+        ]
+        if part
+    )
 
 
 def material_change(
@@ -179,11 +191,12 @@ class EvaluatePlaybook(Playbook):
                 )
                 scored = True
         goals = await ctx.knowledge.stage_goals(pr.repo, profile)
+        cls_extra = await self._classification_text(ctx, pr.repo, pr.number)
         evaluation = recompute(
             evaluation.model_copy(update={"title": pr.title}),
             rubric,
             goals,
-            haystack(pr, evaluation, state),
+            haystack(pr, evaluation, state, cls_extra),
             ctx.clock.now(),
         )
         await ctx.store.save_evaluation(evaluation)
@@ -222,12 +235,13 @@ class EvaluatePlaybook(Playbook):
                 )
                 continue
             state = ctx.classify(pr).state
+            cls_extra = await self._classification_text(ctx, pr.repo, pr.number)
             await ctx.store.save_evaluation(
                 recompute(
                     evaluation,
                     rubric,
                     goals,
-                    haystack(pr, evaluation, state),
+                    haystack(pr, evaluation, state, cls_extra),
                     ctx.clock.now(),
                 )
             )
@@ -235,6 +249,23 @@ class EvaluatePlaybook(Playbook):
         return PlaybookResult(
             events=again, result={"rescored": count, "scoring_again": len(again)}
         )
+
+    async def _classification_text(
+        self, ctx: PlaybookContext, repo: str, number: int
+    ) -> str:
+        """Category and topic words for ``repo#number`` so stage goals can match them."""
+        cls = await ctx.store.get_pr_classification(repo, number)
+        if cls is None:
+            return ""
+        parts = [cls.effective_category]
+        taxonomy = await ctx.knowledge.pr_taxonomy(repo)
+        if taxonomy is not None:
+            parts.append(taxonomy.label_for(cls.effective_category))
+        if cls.effective_topic:
+            tp = await ctx.store.get_pr_topic(repo, cls.effective_topic)
+            if tp is not None:
+                parts.append(tp.title)
+        return " ".join(p for p in parts if p)
 
     async def _ask(
         self,

@@ -18,6 +18,7 @@ import { MenuItem, Popover, Skeleton, Tabs, useRememberedView, useTab, useToast 
 import { holds, Person, PrPeopleLine } from "../avatar";
 import { useAliasOf } from "../aliases";
 import { ProgressInline } from "../progress";
+import { CategoryPill, CategoryStrip, ClassifyProgress, TopicPill, useBatchAssign, useRepoTaxonomy, useTriggerClassify } from "../taxonomy";
 
 const NEEDS_REVIEW = new Set(["NEW_REVIEW", "FOLLOWUP_REVIEW", "APPROVED_NEW_COMMITS"]);
 
@@ -33,6 +34,14 @@ export default function QueuePage({ me }: { me: Me }) {
   const names = (repos.data ?? []).map((r) => r.repo).sort((a, b) => a.localeCompare(b));
   const [scope, setScope] = useRepoScope(names);
   const viewParams = useRememberedView("prs", scope);
+  const tax = useRepoTaxonomy(scope);
+  const runClassify = useTriggerClassify(scope);
+  const batchAssign = useBatchAssign(scope);
+  const [assignInput, setAssignInput] = useState("");
+  const taxonomyOrder = (tax.data?.stats ?? []).map((s) => s.label);
+  const topicCountById = new Map((tax.data?.topics ?? []).map((tp) => [tp.id, tp]));
+  const statByLabel = new Map((tax.data?.stats ?? []).map((s) => [s.label, s]));
+  const topicByTitle = new Map((tax.data?.topics ?? []).map((tp) => [tp.title, tp]));
   const allRows = all.data ?? [];
   const rows = allRows.filter((p) => !scope || p.repo === scope);
   const myRows = rows.filter((p) => holds(p.assignees, me.login, "owner"));
@@ -67,8 +76,11 @@ export default function QueuePage({ me }: { me: Me }) {
   const list = useList<PrRow>({
     rows: source,
     key: prKey,
-    search: (p) => `${p.title} ${p.repo}#${p.number} #${p.number} ${p.labels.join(" ")} ${p.summary} ${[p.author, ...p.assignees.map((a) => a.login)].map((l) => `${l} ${aliasOf(l) ?? ""}`).join(" ")}`,
+    search: (p) =>
+      `${p.title} ${p.repo}#${p.number} #${p.number} ${p.labels.join(" ")} ${p.summary} ${p.classification?.category_label ?? ""} ${p.classification?.category_id ?? ""} ${p.classification?.topic_title ?? ""} ${[p.author, ...p.assignees.map((a) => a.login)].map((l) => `${l} ${aliasOf(l) ?? ""}`).join(" ")}`,
     facets: [
+      { id: "category", label: t("Category"), values: (p) => p.classification?.category_label ?? t("Unclassified") },
+      { id: "topic", label: t("Task"), values: (p) => p.classification?.topic_title ?? t("Standalone PRs") },
       { id: "tier", label: t("Priority"), values: (p) => p.tier ?? t("Not evaluated") },
       { id: "state", label: t("Review state"), values: (p) => t(REVIEW_STATES[p.review_state] ?? p.review_state) },
       { id: "quality", label: t("Quality"), values: (p) => bandOf(p) },
@@ -94,6 +106,17 @@ export default function QueuePage({ me }: { me: Me }) {
     ],
     defaultSort: "-priority",
     groups: [
+      {
+        id: "category",
+        label: t("Category"),
+        value: (p) => p.classification?.category_label ?? t("Unclassified"),
+        order: [...taxonomyOrder, t("Unclassified")],
+      },
+      {
+        id: "topic",
+        label: t("Task"),
+        value: (p) => p.classification?.topic_title ?? t("Standalone PRs"),
+      },
       { id: "tier", label: t("Priority"), value: (p) => p.tier ?? t("Not evaluated"), order: [...TIER_ORDER, t("Not evaluated")] },
       { id: "state", label: t("Review state"), value: (p) => t(REVIEW_STATES[p.review_state] ?? p.review_state), order: REVIEW_ORDER.map((s) => t(REVIEW_STATES[s])) },
       {
@@ -166,6 +189,21 @@ export default function QueuePage({ me }: { me: Me }) {
             <Link to={prPath(p.repo, p.number)} state={{ from: "prs" }} style={{ color: "var(--text)", fontWeight: 550 }}>
               {p.title}
             </Link>
+            {p.classification && (
+              <CategoryPill
+                compact
+                c={p.classification}
+                onClick={() => list.toggleFacet("category", p.classification!.category_label)}
+              />
+            )}
+            {p.classification?.topic_title && (
+              <TopicPill
+                title={p.classification.topic_title}
+                overlap={p.classification.topic_overlap}
+                count={p.classification.topic_id ? topicCountById.get(p.classification.topic_id)?.pr_count : undefined}
+                onClick={() => list.toggleFacet("topic", p.classification!.topic_title!)}
+              />
+            )}
             {p.labels.length > 0 && <Labels labels={p.labels} max={2} />}
           </span>
           <div className="small muted">
@@ -342,6 +380,85 @@ export default function QueuePage({ me }: { me: Me }) {
                   <Icon name="sparkles" />
                   {t("Score quality")}
                 </button>
+                {scope && (
+                  <Popover
+                    align="right"
+                    label={t("Organize PRs")}
+                    trigger={(_, toggle) => (
+                      <button disabled={runClassify.isPending || !rows.length} onClick={toggle}>
+                        <Icon name="filter" />
+                        {t("Classify")}
+                      </button>
+                    )}
+                  >
+                    {(close) => (
+                      <>
+                        <MenuItem
+                          icon="sparkles"
+                          onClick={() => {
+                            runClassify.mutate(
+                              { mode: "batch", classify_after: true },
+                              {
+                                onSuccess: (res) =>
+                                  toast({
+                                    title: t("Classifying pull requests"),
+                                    body: t("Running in batches; the list updates automatically."),
+                                    icon: "sparkles",
+                                    action: res.event ? { label: t("Watch"), onClick: () => openJob(res.event) } : undefined,
+                                  }),
+                              },
+                            );
+                            close();
+                          }}
+                        >
+                          {t("Classify unclassified PRs")}
+                        </MenuItem>
+                        <MenuItem
+                          icon="refresh"
+                          onClick={() => {
+                            runClassify.mutate(
+                              { mode: "reconcile", classify_after: true },
+                              {
+                                onSuccess: (res) =>
+                                  toast({
+                                    title: t("Reclassifying & merging tasks"),
+                                    body: t("Human overrides are preserved."),
+                                    icon: "sparkles",
+                                    action: res.event ? { label: t("Watch"), onClick: () => openJob(res.event) } : undefined,
+                                  }),
+                              },
+                            );
+                            close();
+                          }}
+                        >
+                          {t("Reclassify all & merge tasks")}
+                        </MenuItem>
+                        <MenuItem
+                          icon="filter"
+                          onClick={() => {
+                            runClassify.mutate(
+                              { mode: "discover", classify_after: true },
+                              {
+                                onSuccess: (res) =>
+                                  toast({
+                                    title: t("Discovering PR categories"),
+                                    icon: "sparkles",
+                                    action: res.event ? { label: t("Watch"), onClick: () => openJob(res.event) } : undefined,
+                                  }),
+                              },
+                            );
+                            close();
+                          }}
+                        >
+                          {t("Auto-discover categories")}
+                        </MenuItem>
+                        <MenuItem icon="settings" onClick={() => (navigate(`/repos/${scope}?tab=categories`), close())}>
+                          {t("Manage categories")}
+                        </MenuItem>
+                      </>
+                    )}
+                  </Popover>
+                )}
               </>
             )}
             <button className="agent" onClick={() => agent.open()}>
@@ -352,10 +469,18 @@ export default function QueuePage({ me }: { me: Me }) {
         }
       />
       <RepoTabs names={names} scope={scope} onPick={setScope} count={(repo) => allRows.filter((p) => p.repo === repo).length} />
+      <ClassifyProgress repo={scope} />
       <ScoringProgress key={scope} repo={scope} me={me.login} />
+      <CategoryStrip
+        repo={scope}
+        selectedCategories={list.selectedFacets.category ?? []}
+        selectedTopics={list.selectedFacets.topic ?? []}
+        onToggleCategory={(label) => list.toggleFacet("category", label)}
+        onToggleTopic={(title) => list.toggleFacet("topic", title)}
+      />
       <Tabs tabs={views} active={view} onChange={setView} />
-      <ListToolbar list={list} placeholder={t("Search by title, number, author, label…")} />
-      <ErrorBox error={all.error || review.error || again.error || quality.error || sync.error} />
+      <ListToolbar list={list} placeholder={t("Search by title, number, author, category, task, label…")} />
+      <ErrorBox error={all.error || review.error || again.error || quality.error || sync.error || runClassify.error || batchAssign.error} />
       {all.isLoading ? (
         <div className="card">
           <Skeleton rows={8} />
@@ -367,6 +492,84 @@ export default function QueuePage({ me }: { me: Me }) {
           onOpen={openPr}
           selectable={(p) => p.review_state !== "UP_TO_DATE"}
           empty={view === "review" ? t("No PR needs a review.") : t("No open PRs.")}
+          renderGroup={(group, groupRows, collapsed, toggle) => {
+            const reviewCount = groupRows.filter((r) => NEEDS_REVIEW.has(r.review_state)).length;
+            const highPrio = groupRows.filter((r) => r.tier === "P0" || r.tier === "P1").length;
+            const catStat = list.groupId === "category" ? statByLabel.get(group) : undefined;
+            const topicInfo = list.groupId === "topic" ? topicByTitle.get(group) : undefined;
+            const selectableInGroup = groupRows.filter((r) => r.review_state !== "UP_TO_DATE");
+            return (
+              <div className="group-header-bar">
+                <button type="button" className="link-button group-toggle" onClick={toggle}>
+                  <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={13} />
+                  {catStat && <span className={`cat-dot cat-dot-${catStat.color}`} />}
+                  <strong>{group}</strong>
+                </button>
+                <span className="small muted">
+                  · {groupRows.length} PRs
+                  {reviewCount > 0 ? ` · ${reviewCount} ${t("needs review")}` : ""}
+                  {highPrio > 0 ? ` · P0/P1: ${highPrio}` : ""}
+                </span>
+                {topicInfo?.overlap_warning && (
+                  <span className="pill status-warn" title={topicInfo.overlap_warning}>
+                    ⚠ {t("Possible overlap")}
+                  </span>
+                )}
+                <span className="spacer" />
+                {selectableInGroup.length > 0 && (
+                  <button
+                    type="button"
+                    className="ghost sm"
+                    onClick={() => list.selectAll(selectableInGroup)}
+                  >
+                    {t("Select group")} ({selectableInGroup.length})
+                  </button>
+                )}
+                {catStat && catStat.default_reviewers.length > 0 && (
+                  <button
+                    type="button"
+                    className="ghost sm"
+                    disabled={batchAssign.isPending}
+                    title={catStat.default_reviewers.map((r) => `@${r}`).join(", ")}
+                    onClick={() =>
+                      batchAssign.mutate(
+                        { numbers: groupRows.map((r) => r.number), logins: catStat.default_reviewers, role: "reviewer" },
+                        {
+                          onSuccess: (res) =>
+                            toast({
+                              title: t("Reviewers assigned"),
+                              body: `${res.logins.map((l) => `@${l}`).join(", ")} → ${res.assigned} PRs`,
+                              icon: "check",
+                            }),
+                        },
+                      )
+                    }
+                  >
+                    <Icon name="user" size={12} />
+                    {t("Assign domain reviewers")}
+                  </button>
+                )}
+                {groupRows.length >= 2 && (
+                  <button
+                    type="button"
+                    className="ghost sm"
+                    onClick={() =>
+                      agent.open({
+                        prompt: `${t("Compare these PRs, check for duplicate work or shared abstractions, and tell me which to review first")}: ${groupRows
+                          .slice(0, 10)
+                          .map((p) => `${p.repo}#${p.number}`)
+                          .join(", ")}`,
+                        send: true,
+                      })
+                    }
+                  >
+                    <Icon name="sparkles" size={12} />
+                    {t("Compare")}
+                  </button>
+                )}
+              </div>
+            );
+          }}
         />
       )}
       <BulkBar count={selected.length} onClear={list.clearSelection}>
@@ -374,6 +577,57 @@ export default function QueuePage({ me }: { me: Me }) {
         <button className="primary sm" disabled={review.isPending} onClick={() => startReview(selected)}>
           {review.isPending ? t("Starting…") : `${t("Review")} ${selected.length}`}
         </button>
+        {scope && (
+          <Popover
+            align="left"
+            label={t("Assign reviewers")}
+            trigger={(_, toggle) => (
+              <button className="sm" disabled={batchAssign.isPending} onClick={toggle}>
+                <Icon name="user" size={13} />
+                {t("Assign reviewers")}
+              </button>
+            )}
+          >
+            {(close) => (
+              <div className="stack assign-pop" style={{ gap: 8, padding: 8 }}>
+                <span className="small muted">{t("Assign GitHub logins (comma-separated) as reviewers")}</span>
+                <input
+                  value={assignInput}
+                  onChange={(e) => setAssignInput(e.target.value)}
+                  placeholder="alice, bob"
+                />
+                <button
+                  className="primary sm"
+                  disabled={!assignInput.trim() || batchAssign.isPending}
+                  onClick={() => {
+                    const logins = assignInput
+                      .split(",")
+                      .map((s) => s.trim().replace(/^@/, ""))
+                      .filter(Boolean);
+                    if (!logins.length) return;
+                    batchAssign.mutate(
+                      { numbers: selected.map((p) => p.number), logins, role: "reviewer" },
+                      {
+                        onSuccess: (res) => {
+                          setAssignInput("");
+                          list.clearSelection();
+                          close();
+                          toast({
+                            title: t("Reviewers assigned"),
+                            body: `${res.logins.map((l) => `@${l}`).join(", ")} → ${res.assigned} PRs`,
+                            icon: "check",
+                          });
+                        },
+                      },
+                    );
+                  }}
+                >
+                  {t("Assign")} ({selected.length})
+                </button>
+              </div>
+            )}
+          </Popover>
+        )}
         <button className="sm" disabled={again.isPending} onClick={() => scoreAgain(selected, list.clearSelection)}>
           <Icon name="sparkles" size={14} />
           {`${t("Score priority")} ${selected.length}`}

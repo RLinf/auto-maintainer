@@ -230,6 +230,120 @@ export interface PrRow {
   review_activity: ReviewActivity;
   quality: ReviewQuality | null;
   quick_quality: QuickQuality | null;
+  classification?: PrClassification | null;
+}
+
+export type CategoryColor = "blue" | "green" | "purple" | "amber" | "rose" | "teal" | "indigo" | "slate";
+
+export interface PrCategoryDef {
+  id: string;
+  label: string;
+  description: string;
+  paths: string[];
+  keywords: string[];
+  color: CategoryColor;
+  default_reviewers: string[];
+  github_label: string | null;
+}
+
+export interface PrTaxonomy {
+  version: number;
+  categories: PrCategoryDef[];
+  fallback_id: string;
+  fallback_label: string;
+  grouping_notes: string;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export interface PrClassification {
+  category_id: string;
+  category_label: string;
+  category_color: CategoryColor;
+  secondary_categories: { id: string; label: string; color: CategoryColor }[];
+  topic_id: string | null;
+  topic_title: string | null;
+  topic_summary?: string;
+  topic_overlap?: string | null;
+  topic_issue?: number | null;
+  confidence: "high" | "medium" | "low";
+  rationale: string;
+  by: "heuristic" | "agent" | "human";
+  overridden: boolean;
+  override_by: string | null;
+  default_reviewers?: string[];
+  github_label?: string | null;
+  updated_at?: string;
+}
+
+export interface RelatedPr {
+  repo: string;
+  number: number;
+  title: string;
+  author: string;
+  url: string;
+  review_state: string;
+  tier: string | null;
+  relation: "same_topic" | "file_overlap";
+  topic_title?: string;
+  category_id?: string | null;
+  overlap_score: number | null;
+  shared_paths: string[];
+}
+
+export interface CategoryStat {
+  id: string;
+  label: string;
+  color: CategoryColor;
+  description: string;
+  default_reviewers: string[];
+  github_label: string | null;
+  total: number;
+  needs_review: number;
+  p0_p1: number;
+  avg_age_days: number | null;
+  top_topics: { id: string; title: string; count: number; overlap: boolean }[];
+}
+
+export interface PrTopicSummary {
+  repo: string;
+  id: string;
+  title: string;
+  summary: string;
+  category_id: string | null;
+  category_label?: string | null;
+  category_color?: CategoryColor;
+  issue_number: number | null;
+  status: "active" | "archived";
+  source: "issue" | "stack" | "agent" | "human";
+  overlap_warning: string | null;
+  updated_at: string;
+  pr_numbers: number[];
+  pr_count: number;
+  needs_review: number;
+  p0_p1: number;
+}
+
+export interface TaxonomySuggestion {
+  id: string;
+  label: string;
+  description: string;
+  sample_prs: number[];
+}
+
+export interface RepoTaxonomyView {
+  repo: string;
+  source: "approved" | "auto" | "none";
+  taxonomy: PrTaxonomy | null;
+  can_configure: boolean;
+  gate: GateDecision | null;
+  stats: CategoryStat[];
+  topics: PrTopicSummary[];
+  suggestions: TaxonomySuggestion[];
+  corrections_count: number;
+  unclassified_count: number;
+  total_open: number;
+  active_job: { id: string; status: string; updated_at: string } | null;
 }
 
 /** A PR's quality as the reviewing agent judged it, by the repository's quality guide
@@ -932,6 +1046,8 @@ export interface PrDetail {
    * the reviews it has are others'. */
   own_review?: boolean;
   evaluation: Evaluation | null;
+  classification?: PrClassification | null;
+  related_prs?: RelatedPr[];
   quality: ReviewQuality | null;
   quick_quality: QuickQuality | null;
   /** The timeline: each action without its payload, but a review's ``fixable``, how

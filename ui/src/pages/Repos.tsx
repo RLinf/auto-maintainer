@@ -12,6 +12,7 @@ import { LessonsTab } from "../lessons";
 import { ReviewAutomationSection } from "../reviewAutomation";
 import { PeopleTab } from "../people";
 import { RepoStatsTab } from "../prActivity";
+import { RepoCategoriesTab } from "../taxonomy";
 import { UsageTab } from "../usage";
 import { ProfileChanges, type Profile } from "../profileView";
 import { kindLabel } from "../proposal";
@@ -230,6 +231,7 @@ export function RepoDetailPage() {
   const guides = useReviewGuides(full, !!profile.data?.lock);
   const tabs = [
     { id: "overview", label: t("Overview") },
+    { id: "categories", label: t("Categories") },
     { id: "stats", label: t("Statistics") },
     { id: "people", label: t("People") },
     { id: "lessons", label: t("Lessons") },
@@ -404,6 +406,7 @@ export function RepoDetailPage() {
         </Section>
       )}
 
+      {tab === "categories" && <RepoCategoriesTab repo={full} />}
       {tab === "stats" && <RepoStatsTab repo={full} />}
       {tab === "people" && <PeopleTab repo={full} />}
       {tab === "lessons" && <LessonsTab repo={full} />}

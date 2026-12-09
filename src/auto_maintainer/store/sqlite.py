@@ -51,6 +51,7 @@ from ..domain.issues import IssueDiagnosis, IssueEvaluation
 from ..domain.memory import MemoryChange, MemoryChangeState, Signal
 from ..domain.merge_gate import MergeArm
 from ..domain.ports import UserRecord
+from ..domain.pr_taxonomy import PrClassification, PrTopic
 from ..domain.records import (
     ActionRecord,
     AgentRunRecord,
@@ -446,6 +447,80 @@ class SqliteStore:
             IssueDiagnosis,
             await self._fetch(stmt.order_by(m.issue_diagnoses.c.diagnosed_at.desc())),
         )
+
+    # -- PR classifications and task topics --------------------------------------
+
+    async def get_pr_classification(
+        self, repo: str, number: int
+    ) -> PrClassification | None:
+        stmt = select(m.pr_classifications.c.data).where(
+            m.pr_classifications.c.repo == repo,
+            m.pr_classifications.c.number == number,
+        )
+        return _load(PrClassification, await self._one(stmt))
+
+    async def save_pr_classification(self, classification: PrClassification) -> None:
+        await self._upsert(
+            m.pr_classifications,
+            {"repo": classification.repo, "number": classification.number},
+            {
+                "category_id": classification.effective_category,
+                "topic_id": classification.effective_topic,
+                "updated_at": ts(classification.updated_at),
+                "data": _dump(classification),
+            },
+        )
+
+    async def list_pr_classifications(
+        self, repo: str | None = None
+    ) -> list[PrClassification]:
+        stmt = select(m.pr_classifications.c.data)
+        if repo:
+            stmt = stmt.where(m.pr_classifications.c.repo == repo)
+        return _many(
+            PrClassification,
+            await self._fetch(stmt.order_by(m.pr_classifications.c.number.desc())),
+        )
+
+    async def get_pr_topic(self, repo: str, topic_id: str) -> PrTopic | None:
+        stmt = select(m.pr_topics.c.data).where(
+            m.pr_topics.c.repo == repo,
+            m.pr_topics.c.id == topic_id,
+        )
+        return _load(PrTopic, await self._one(stmt))
+
+    async def save_pr_topic(self, topic: PrTopic) -> None:
+        await self._upsert(
+            m.pr_topics,
+            {"repo": topic.repo, "id": topic.id},
+            {
+                "status": topic.status,
+                "updated_at": ts(topic.updated_at),
+                "data": _dump(topic),
+            },
+        )
+
+    async def list_pr_topics(
+        self, repo: str | None = None, *, active_only: bool = False
+    ) -> list[PrTopic]:
+        stmt = select(m.pr_topics.c.data)
+        if repo:
+            stmt = stmt.where(m.pr_topics.c.repo == repo)
+        if active_only:
+            stmt = stmt.where(m.pr_topics.c.status == "active")
+        return _many(
+            PrTopic,
+            await self._fetch(stmt.order_by(m.pr_topics.c.updated_at.desc())),
+        )
+
+    async def delete_pr_topic(self, repo: str, topic_id: str) -> None:
+        async with self._write() as conn:
+            await conn.execute(
+                delete(m.pr_topics).where(
+                    m.pr_topics.c.repo == repo,
+                    m.pr_topics.c.id == topic_id,
+                )
+            )
 
     # -- jobs --------------------------------------------------------------------
 

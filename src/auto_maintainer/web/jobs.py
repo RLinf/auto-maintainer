@@ -77,6 +77,7 @@ AGENT_PLAYBOOKS = {
     "issue_evaluate": "issue_evaluate",
     "issue_diagnose": "issue_diagnose",
     "issue_comment_triage": "issue_comment_triage",
+    "classify": "classify",
 }
 """Playbooks whose work is an agent's, and the task kind of their main agent run:
 the Agents' work list shows their jobs, and a live view opened by the request that
@@ -731,12 +732,12 @@ def build_router() -> APIRouter:
             out = []
             for job in candidates:
                 if (
-                    job.playbook == "evaluate"
+                    job.playbook in ("evaluate", "classify")
                     and _first_kind(job) not in ASKED_FOR
                     and not batch.steps_by_job.get(job.id)
                 ):
-                    # Scoring nobody asked for mostly runs no agent (a PR changed a
-                    # little, so only its total is recomputed): it shows once an agent
+                    # Scoring or classification nobody asked for mostly runs no agent
+                    # (a PR changed a little, or skipped): it shows once an agent
                     # works on it.
                     continue
                 view = await job_view(

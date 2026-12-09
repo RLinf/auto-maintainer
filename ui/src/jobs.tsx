@@ -38,6 +38,7 @@ const PLAYBOOK: Record<string, { label: string; icon: IconName }> = {
   issue_comment_triage: { label: "Comment triage", icon: "issue" },
   quality: { label: "Quality score", icon: "sparkles" },
   quick_quality: { label: "Quick quality score", icon: "sparkles" },
+  classify: { label: "PR classification", icon: "filter" },
 };
 
 export function playbookLabel(name: string): string {

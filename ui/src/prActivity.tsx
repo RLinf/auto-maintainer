@@ -6,6 +6,7 @@ import { useState } from "react";
 import { api } from "./api";
 import { Empty, ErrorBox, Section } from "./components";
 import { useT } from "./i18n";
+import { CategoryBacklogCard } from "./taxonomy";
 import { Skeleton } from "./ui";
 
 export interface PrActivityDay {
@@ -524,6 +525,7 @@ export function IssueActivitySection({ repo }: { repo: string }) {
 export function RepoStatsTab({ repo }: { repo: string }) {
   return (
     <div className="stack" style={{ gap: 16 }}>
+      <CategoryBacklogCard repo={repo} />
       <StarHistorySection repo={repo} />
       <PrActivitySection repo={repo} />
       <IssueActivitySection repo={repo} />

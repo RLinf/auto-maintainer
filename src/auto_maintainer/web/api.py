@@ -560,6 +560,9 @@ async def pr_rows(service: Service, name: str) -> list[dict[str, Any]]:
         if r.state == ReviewEventState.APPROVED
         and r.author.lower() != pr.author.lower()
     ]
+    from ..playbooks.classify import resolve_taxonomy
+    from .taxonomy import classification_row
+
     (
         activity,
         quality,
@@ -567,6 +570,9 @@ async def pr_rows(service: Service, name: str) -> list[dict[str, Any]]:
         check_states,
         info,
         perms,
+        cls_list,
+        topics_list,
+        (taxonomy, _),
     ) = await asyncio.gather(
         review_activity(service, name),
         review_qualities(service, name),
@@ -574,7 +580,12 @@ async def pr_rows(service: Service, name: str) -> list[dict[str, Any]]:
         service.store.get_states([checks_key(name, n) for n in numbers]),
         service.view_repo(name),
         permissions_of(service, name, approvers),
+        service.store.list_pr_classifications(name),
+        service.store.list_pr_topics(name, active_only=True),
+        resolve_taxonomy(service.knowledge, service.store, name),
     )
+    cls_by_num = {c.number: c for c in cls_list}
+    topics_by_id = {tp.id: tp for tp in topics_list}
     owner_rules = _OwnerRules(service, name, profile.people.codeowners)
     for pr, cls, ev, assignees in kept:
         out.append(
@@ -616,6 +627,9 @@ async def pr_rows(service: Service, name: str) -> list[dict[str, Any]]:
                 "quick_quality": quicks[pr.number].model_dump(mode="json")
                 if pr.number in quicks
                 else None,
+                "classification": classification_row(
+                    cls_by_num.get(pr.number), taxonomy, topics_by_id
+                ),
             }
         )
     return out
@@ -2546,6 +2560,18 @@ def build_router() -> APIRouter:
             ),
             await assessed_quality(service.store, repo, number),
         )
+        from ..playbooks.classify import resolve_taxonomy
+        from .taxonomy import classification_row, related_prs_for
+
+        pr_cls = await service.store.get_pr_classification(repo, number)
+        taxonomy, _ = await resolve_taxonomy(service.knowledge, service.store, repo)
+        topics_by_id = {
+            tp.id: tp
+            for tp in await service.store.list_pr_topics(repo, active_only=True)
+        }
+        related = await related_prs_for(
+            service, repo, number, cls=pr_cls, topics=topics_by_id
+        )
         return {
             "pr": pr.model_dump(mode="json"),
             "assignees": await _assignees(service, repo, number),
@@ -2555,6 +2581,8 @@ def build_router() -> APIRouter:
                 service, user.login, repo, number, str(cls.state)
             ),
             "evaluation": ev.model_dump(mode="json") if ev and scored else None,
+            "classification": classification_row(pr_cls, taxonomy, topics_by_id),
+            "related_prs": related,
             "quality": quality.model_dump(mode="json") if quality and scored else None,
             "quick_quality": quick.model_dump(mode="json")
             if scored and (quick := await quick_quality(service.store, repo, number))

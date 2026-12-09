@@ -22,6 +22,7 @@ from .calibrate import Calibrate
 from .ci_automation import CiAutomation
 from .ci_doctor import CiDoctor
 from .ci_rules import CiRulesPlaybook
+from .classify import ClassifyPlaybook, ClassifyScan
 from .commands import Commands
 from .comment_check import CommentCheckPlaybook, CommentScan
 from .evaluate import EvaluatePlaybook
@@ -94,6 +95,8 @@ def all_playbooks() -> list[Playbook]:
         IssueEvaluatePlaybook(),
         IssueDiagnosePlaybook(),
         IssueCommentTriagePlaybook(),
+        ClassifyPlaybook(),
+        ClassifyScan(),
     ]
 
 
