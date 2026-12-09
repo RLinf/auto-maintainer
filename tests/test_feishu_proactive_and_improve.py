@@ -695,3 +695,132 @@ async def test_feishu_group_strict_bot_mention_and_private_bind_dm(
         assert "私聊" in grp_json
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_feishu_chat_bind_identity_and_alias_service_maintainer_only(
+    tmp_path: Path,
+) -> None:
+    """Only a service maintainer (owner or service admin) can bind others' Feishu
+    identities & aliases in chat; supports both @mention open_id and Chinese name
+    lookup from the current Feishu group, and auto-saves PersonAlias entries."""
+    h = await Harness.create(tmp_path)
+    try:
+        code_repo = "acme/auto-maintainer"
+        h.service.settings.owner = "maria"
+        h.service.settings.code_repo = code_repo
+        h.forge.set_permission(code_repo, "maria", Permission.ADMIN)
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        # alice is an ADMIN on target REPO, but NOT a service maintainer!
+        h.forge.set_permission(REPO, "alice", Permission.ADMIN)
+        h.forge.set_permission(code_repo, "alice", Permission.READ)
+        h.feishu.app_configured = True
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="alice", feishu_open_id="ou_alice")
+        )
+        h.feishu.chat_members["oc_grp_bind"] = [
+            {"open_id": "ou_panhe", "name": "潘鹤"},
+            {"open_id": "ou_yangke", "name": "杨轲"},
+        ]
+
+        seen_prompts: list[str] = []
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: (
+                seen_prompts.append(task.prompt),
+                AgentResult(
+                    runtime="fake",
+                    ok=True,
+                    structured={
+                        "reply": "好的，正在建立飞书与 GitHub 身份及别名绑定。",
+                        "proposals": [
+                            {
+                                "kind": "bind_feishu",
+                                "logins": ["panhe"],
+                                "feishu_name": "潘鹤",
+                                "feishu_open_id": "ou_panhe",
+                            },
+                            {
+                                "kind": "bind_feishu",
+                                "logins": ["YangKe1427"],
+                                "feishu_name": "杨轲",
+                            },
+                        ],
+                    },
+                ),
+            )[1],
+        )
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+
+        # 1. Repo admin alice (NOT service maintainer) is DENIED!
+        r_denied = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_bind_deny",
+            chat_id="oc_grp_bind",
+            sender_open_id="ou_alice",
+            text="@_user_1 @_user_2 是 panhe，杨轲 是 YangKe1427",
+            chat_type="group",
+            mentions=[
+                {
+                    "key": "@_user_1",
+                    "name": "auto-maintainer",
+                    "id": {"open_id": "ou_bot_self"},
+                },
+                {
+                    "key": "@_user_2",
+                    "name": "潘鹤",
+                    "id": {"open_id": "ou_panhe"},
+                },
+            ],
+            bot_open_id="ou_bot_self",
+        )
+        assert r_denied["ok"] is True
+        assert any("Permission denied" in n for n in r_denied.get("notes", []))
+        assert await h.store.list_aliases() == []
+        profs_after_deny = {
+            p.login: p for p in await h.store.list_member_dispatch(REPO)
+        }
+        assert "panhe" not in profs_after_deny
+        assert "YangKe1427" not in profs_after_deny
+
+        # 2. Service owner maria succeeds: saves BOTH open_ids AND PersonAliases!
+        r_ok = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_bind_ok",
+            chat_id="oc_grp_bind",
+            sender_open_id="ou_maria",
+            text="@_user_1 @_user_2 是 panhe，杨轲 是 YangKe1427",
+            chat_type="group",
+            mentions=[
+                {
+                    "key": "@_user_1",
+                    "name": "auto-maintainer",
+                    "id": {"open_id": "ou_bot_self"},
+                },
+                {
+                    "key": "@_user_2",
+                    "name": "潘鹤",
+                    "id": {"open_id": "ou_panhe"},
+                },
+            ],
+            bot_open_id="ou_bot_self",
+        )
+        assert r_ok["ok"] is True
+        # Prompt received expanded @潘鹤 text AND mentioned open_id context
+        assert "@潘鹤 是 panhe" in seen_prompts[-1]
+        assert "潘鹤 (open_id=ou_panhe)" in seen_prompts[-1]
+
+        profs = {p.login: p for p in await h.store.list_member_dispatch(REPO)}
+        assert profs["panhe"].feishu_open_id == "ou_panhe"
+        assert profs["YangKe1427"].feishu_open_id == "ou_yangke"
+
+        aliases = {a.login: a.alias for a in await h.store.list_aliases()}
+        assert aliases["panhe"] == "潘鹤"
+        assert aliases["YangKe1427"] == "杨轲"
+    finally:
+        await h.close()

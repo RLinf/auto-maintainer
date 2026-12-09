@@ -62,6 +62,7 @@ from ..domain.dispatch import (
     IssueRole,
     MemberDispatchProfile,
     build_feishu_assignment_card,
+    is_bot_login,
 )
 from ..domain.events import Event, EventKind
 from ..domain.feishu_prefs import (
@@ -98,7 +99,9 @@ from ..domain.records import (
     ChatRequest,
     ChatThread,
     JobStatus,
+    PersonAlias,
     PrAssignee,
+    clean_alias,
 )
 from ..domain.review import review_quality
 from ..domain.run_ci import latest_checks, plan_run_ci
@@ -133,6 +136,7 @@ from .api import (
     require_view,
     review_setup,
     service_of,
+    shows_owner,
     start_change,
     start_evaluations,
     visible_repos,
@@ -505,6 +509,7 @@ class ProposedAction(BaseModel):
         "run_ci",
         "exclude_reviewer",
         "schedule_merge",
+        "bind_feishu",
     ]
     repo: str = Field(
         default="",
@@ -618,6 +623,14 @@ class ProposedAction(BaseModel):
     numbers: list[int] = Field(
         default_factory=list,
         description="For kind=schedule_merge (reorder): desired order of scheduled PR numbers.",
+    )
+    feishu_open_id: str = Field(
+        default="",
+        description="For kind=bind_feishu: Feishu open_id (ou_...) or work email (copy open_id from the mentioned Feishu users context when the user @mentioned a teammate).",
+    )
+    feishu_name: str = Field(
+        default="",
+        description="For kind=bind_feishu: Feishu display / Chinese name (e.g. '潘鹤') to save as a PersonAlias and/or look up in the Feishu group member list.",
     )
 
 
@@ -2834,6 +2847,161 @@ async def _chat_schedule_merge(
     return f"Scheduled {matched}#{p.number} to merge as @{user.login}{suffix}."
 
 
+async def _chat_bind_feishu(
+    service: Any,
+    user: User,
+    p: ProposedAction,
+    *,
+    feishu_chat_id: str = "",
+) -> str:
+    """Link a Feishu identity (open_id/email) + Chinese/display alias to a GitHub
+    login across all active repositories. Strictly service owner / service admin only."""
+    is_owner = (await shows_owner(service, user.login)).allowed
+    if not (is_owner or service.access.is_admin(user.login)):
+        return (
+            "Permission denied: only the service's owner or service admins may bind "
+            "Feishu identities and aliases."
+        )
+    raw_logins = [
+        x.strip().lstrip("@") for x in p.logins if x and x.strip().lstrip("@")
+    ]
+    if not raw_logins and p.text.strip():
+        raw_logins = [p.text.strip().lstrip("@")]
+    if not raw_logins:
+        return "No GitHub login was specified to bind."
+    target_login = raw_logins[0]
+    if is_bot_login(target_login):
+        return f"Refused to bind bot account @{target_login}."
+
+    alias_name = clean_alias(p.feishu_name)
+    feishu_target = (p.feishu_open_id or "").strip()
+    active_repos = [r.repo for r in await service.store.list_repos() if r.active]
+    now = service.a.clock.now()
+
+    # If no explicit open_id/email was passed, try unique lookup by Feishu display name
+    # in the current group chat (or other known group chats).
+    ambiguous = False
+    if not feishu_target and alias_name and service.a.feishu is not None:
+        candidate_cids: list[str] = []
+        if feishu_chat_id and feishu_chat_id.startswith("oc_"):
+            candidate_cids.append(feishu_chat_id)
+        known_raw = await service.store.get_state("feishu_known_chats")
+        if isinstance(known_raw, list):
+            for item in known_raw:
+                cid = (
+                    str(item.get("chat_id") or "").strip()
+                    if isinstance(item, dict)
+                    else str(item or "").strip()
+                )
+                if cid.startswith("oc_") and cid not in candidate_cids:
+                    candidate_cids.append(cid)
+        for repo in active_repos:
+            dcfg = await load_digest_config(service.store, repo)
+            cid = str(dcfg.get("chat_id") or "").strip()
+            if cid.startswith("oc_") and cid not in candidate_cids:
+                candidate_cids.append(cid)
+
+        alias_low = alias_name.lower()
+        for cid in candidate_cids:
+            try:
+                members = await service.a.feishu.list_chat_members(cid)
+            except Exception:
+                continue
+            hits = [
+                str(m.get("open_id") or "").strip()
+                for m in members
+                if str(m.get("name") or "").strip().lower() == alias_low
+                and str(m.get("open_id") or "").strip()
+            ]
+            unique_hits = list(dict.fromkeys(hits))
+            if len(unique_hits) == 1:
+                feishu_target = unique_hits[0]
+                break
+            if len(unique_hits) > 1:
+                ambiguous = True
+                break
+
+    if ambiguous:
+        return (
+            f"Multiple Feishu group members are named '{alias_name}'; "
+            f"please @mention the specific person or provide their open_id to bind @{target_login}."
+        )
+
+    if not alias_name and not feishu_target:
+        return f"Need either a Feishu @mention/open_id or a display name to bind @{target_login}."
+
+    saved_alias = False
+    if alias_name and alias_name.lower() != target_login.lower():
+        await service.store.set_alias(
+            PersonAlias(
+                login=target_login,
+                alias=alias_name,
+                set_by=user.login,
+                updated_at=now,
+            )
+        )
+        saved_alias = True
+
+    bound_repos: list[str] = []
+    if feishu_target:
+        for repo in active_repos:
+            existing = {
+                mp.login.lower(): mp
+                for mp in await service.store.list_member_dispatch(repo)
+            }
+            prev = existing.get(target_login.lower())
+            prof = MemberDispatchProfile(
+                repo=repo,
+                login=prev.login if prev else target_login,
+                weekly_review_cap=prev.weekly_review_cap if prev else 6,
+                weekly_owner_cap=prev.weekly_owner_cap if prev else 4,
+                ooo_until=prev.ooo_until if prev else None,
+                ooo_note=prev.ooo_note if prev else "",
+                focus_areas=list(prev.focus_areas) if prev else [],
+                feishu_open_id=feishu_target,
+                exclude_from_review=prev.exclude_from_review if prev else False,
+                exclude_reason=prev.exclude_reason if prev else "",
+                updated_by=user.login,
+                updated_at=now,
+            )
+            await service.store.save_member_dispatch(prof)
+            bound_repos.append(repo)
+
+    await service.store.add_audit(
+        AuditEntry(
+            kind="feishu_bind",
+            repo=bound_repos[0] if bound_repos else None,
+            actor=user.login,
+            summary=(
+                f"bound @{target_login}"
+                + (f" alias={alias_name!r}" if saved_alias else "")
+                + (
+                    f" feishu={feishu_target} ({len(bound_repos)} repo(s))"
+                    if feishu_target
+                    else " (alias only; Feishu open_id not found in group)"
+                )
+            ),
+            data={
+                "login": target_login,
+                "alias": alias_name,
+                "feishu_open_id": feishu_target,
+                "repos": bound_repos,
+            },
+        )
+    )
+
+    parts: list[str] = []
+    if feishu_target:
+        parts.append(
+            f"Feishu `{feishu_target}` linked across {len(bound_repos)} repo(s)"
+        )
+    elif alias_name:
+        parts.append("Feishu open_id not found in group members yet")
+    if saved_alias:
+        parts.append(f"alias `{alias_name}` saved")
+    return f"Updated @{target_login}: " + "; ".join(parts) + "."
+
+
 async def apply_chat_proposals(
     service: Any,
     user: User,
@@ -2843,6 +3011,7 @@ async def apply_chat_proposals(
     *,
     agent: str | None = None,
     removed: list[str] | tuple[str, ...] = (),
+    feishu_chat_id: str = "",
 ) -> dict[str, list[Any]]:
     """Apply all proposals returned by a chat turn (shared by Web chat and Feishu bot)."""
     created: list[str] = []
@@ -2937,6 +3106,13 @@ async def apply_chat_proposals(
             continue
         if p.kind == "schedule_merge":
             note = await _chat_schedule_merge(service, user, p, repos)
+            if note:
+                notes.append(note)
+            continue
+        if p.kind == "bind_feishu":
+            note = await _chat_bind_feishu(
+                service, user, p, feishu_chat_id=feishu_chat_id
+            )
             if note:
                 notes.append(note)
             continue
