@@ -1902,3 +1902,47 @@ async def test_feishu_bot_merge_forward_images_container_nested_fallback_and_fai
         assert "\x00" not in prompt_blocked
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_copilot_pull_request_reviewer_filtered_everywhere(
+    tmp_path: Path,
+) -> None:
+    """copilot-pull-request-reviewer is recognized as a bot, never synced by poller
+    from GitHub review requests, automatically cleaned if previously forge-synced,
+    and excluded from merge-gate approvals and People list."""
+    from auto_maintainer.domain.dispatch import is_bot_login
+    from auto_maintainer.domain.merge_gate import is_bot
+    from auto_maintainer.engine.poller import sync_roles
+
+    assert is_bot_login("copilot-pull-request-reviewer") is True
+    assert is_bot_login("Copilot-Pull-Request-Reviewer") is True
+    assert is_bot("copilot-pull-request-reviewer") is True
+
+    h = await Harness.create(tmp_path)
+    try:
+        # Pre-existing stale forge-synced copilot reviewer in store
+        await h.store.add_assignee(
+            PrAssignee(
+                repo=REPO,
+                number=77,
+                login="copilot-pull-request-reviewer",
+                role="reviewer",
+                kind="forge",
+                by="GitHub",
+            )
+        )
+        pr = _pr(77, "feat: test bot filtering").model_copy(
+            update={
+                "requested_directly": ["copilot-pull-request-reviewer", "alice"],
+                "requested_reviewers": ["copilot-pull-request-reviewer", "alice"],
+            }
+        )
+        changed = await sync_roles(h.store, pr)
+        assert changed is True
+        assignees = await h.store.list_assignees(REPO, 77)
+        logins = [a.login for a in assignees]
+        assert "alice" in logins
+        assert "copilot-pull-request-reviewer" not in logins
+    finally:
+        await h.close()

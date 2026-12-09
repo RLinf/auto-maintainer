@@ -27,6 +27,7 @@ from collections.abc import Callable
 
 from ..domain.clock import Clock
 from ..domain.codeowners import CODEOWNERS_LOCATIONS
+from ..domain.dispatch import is_bot_login
 from ..domain.events import Event, EventKind, parse_commands
 from ..domain.issue_tasks import (
     comment_triage_key,
@@ -221,20 +222,26 @@ async def sync_roles(store: Store, pr: PrSnapshot) -> bool:
             ("owner", pr.assignees),
         )
         for login in logins
-        if login.lower() != author
+        if login.lower() != author and not is_bot_login(login)
     }
     key = FORGE_ROLES.format(repo=pr.repo, number=pr.number)
     before = set(await store.get_state(key) or [])
-    if before == set(wanted):
-        return False
     held = {
         f"{a.role}:{a.login.lower()}": a
         for a in await store.list_assignees(pr.repo, pr.number)
     }
+    stale_bots = [
+        a for a in held.values() if a.kind == "forge" and is_bot_login(a.login)
+    ]
+    if before == set(wanted) and not stale_bots:
+        return False
     reviewed = {r.author.lower() for r in pr.reviews} | {
         c.author.lower() for t in pr.threads for c in t.comments
     }
     changed = False
+    for a in stale_bots:
+        await store.remove_assignee(pr.repo, pr.number, a.login, a.role)
+        changed = True
     for entry in set(wanted) - before:
         if entry in held:
             continue
@@ -255,7 +262,7 @@ async def sync_roles(store: Store, pr: PrSnapshot) -> bool:
         a = held.get(entry)
         if a is None or a.kind != "forge":
             continue
-        if role == "reviewer" and login in reviewed:
+        if role == "reviewer" and login in reviewed and not is_bot_login(a.login):
             continue
         await store.remove_assignee(pr.repo, pr.number, a.login, role)
         changed = True

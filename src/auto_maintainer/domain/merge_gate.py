@@ -89,9 +89,20 @@ class GateResult(BaseModel):
         return [i for i in self.items if not i.ok]
 
 
+_KNOWN_BOT_LOGINS = frozenset(
+    {
+        "copilot",
+        "copilot-pull-request-reviewer",
+        "copilot-swe-agent",
+        "github-copilot",
+    }
+)
+
+
 def is_bot(login: str) -> bool:
     """Whether ``login`` is a bot's account (a GitHub App), never a person's."""
-    return login.lower().endswith("[bot]")
+    low = login.strip().lower()
+    return low.endswith("[bot]") or low in _KNOWN_BOT_LOGINS
 
 
 def _latest_review_by_author(pr: PrSnapshot) -> dict[str, ReviewEventState]:

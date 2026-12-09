@@ -77,6 +77,7 @@ from ..domain.codeowners import (
     OwnerRule,
     code_owner_report,
 )
+from ..domain.dispatch import is_bot_login
 from ..domain.events import Event, EventKind
 from ..domain.forges import all_infos, default_forge
 from ..domain.ids import check_login, check_repo, new_id, same_commit
@@ -2914,7 +2915,9 @@ def build_router() -> APIRouter:
             **report.model_dump(mode="json"),
             "approvals": await approvals_view(service, repo, pr, report),
             "requested": [
-                r_ for r_ in pr.requested_reviewers if r_.lower() not in owners
+                r_
+                for r_ in pr.requested_reviewers
+                if r_.lower() not in owners and not is_bot_login(r_)
             ],
         }
 

@@ -280,6 +280,12 @@ _BOT_LOGINS = frozenset(
         "codecov",
         "pre-commit-ci",
         "copilot",
+        "copilot-pull-request-reviewer",
+        "copilot-swe-agent",
+        "github-copilot",
+        "coderabbitai",
+        "gemini-code-assist",
+        "sourcery-ai",
         "mergify",
         "kodiak-hq",
     }

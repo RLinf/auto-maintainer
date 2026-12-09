@@ -40,7 +40,7 @@ from ..domain.access import (
     dump_access,
     parse_access,
 )
-from ..domain.dispatch import MemberDispatchProfile
+from ..domain.dispatch import MemberDispatchProfile, is_bot_login
 from ..domain.records import AuditEntry
 from ..playbooks.dispatch_plan import load_digest_config
 from .api import access_of, permissions_of, service_of, shows_owner
@@ -309,6 +309,8 @@ def build_router() -> APIRouter:
             for login in await service.governance.members_of(repo):
                 known.setdefault(login.lower(), login)
             for prof in await service.store.list_member_dispatch(repo):
+                if is_bot_login(prof.login):
+                    continue
                 known.setdefault(prof.login.lower(), prof.login)
                 profiles_by_login.setdefault(prof.login.lower(), []).append(prof)
         for login in [*service.access.people, *service.access.admins]:
