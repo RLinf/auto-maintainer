@@ -239,6 +239,8 @@ class FeishuProactiveNotify(Playbook):
             return PlaybookResult(result={"skipped": "job not found"})
 
         pb = job.playbook
+        if job.status == JobStatus.CANCELLED:
+            return PlaybookResult(result={"skipped": "job cancelled"})
         ok = job.status == JobStatus.DONE
         requesters = _job_requesters(job)
 
@@ -302,6 +304,16 @@ class FeishuProactiveNotify(Playbook):
             return PlaybookResult(result={"sent": sent})
 
         # Review / Follow-up / Fix / Merge-base / Reproduce / CI root-cause
+        # Never announce completion when the playbook skipped or handed off
+        # (for example, `review` delegating new commits to `followup` while
+        # `followup` is still running).
+        res_dict = job.result if isinstance(job.result, dict) else {}
+        if ok and (res_dict.get("skipped") or res_dict.get("handed_to")):
+            return PlaybookResult(result={"skipped": "job skipped or handed off"})
+        refused_reason = str(res_dict.get("refused") or "").strip() if ok else ""
+        if refused_reason:
+            ok = False
+
         recipients = list(requesters)
         pr_title = ""
         if job.repo and job.number is not None:
@@ -320,7 +332,11 @@ class FeishuProactiveNotify(Playbook):
             else base_url
         )
         inbox_link = f"{base_url}/inbox" if base_url else ""
-        err_txt, _ = redact_secrets(str(job.error or "")) if not ok else ("", False)
+        err_txt, _ = (
+            redact_secrets(refused_reason or str(job.error or ""))
+            if not ok
+            else ("", False)
+        )
 
         def _build_review(_lg: str, zh: bool) -> dict[str, Any]:
             label = (

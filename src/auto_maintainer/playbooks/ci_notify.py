@@ -267,9 +267,8 @@ class CiNotify(Playbook):
 
             if view.state != "gated":
                 state.gated_notified = False
-            if view.state != "approval":
-                state.approval_key = ""
             if view.state == "passed" or arm is None:
+                state.approval_key = ""
                 state.failure_key = ""
 
             sent_kinds: list[str] = []
@@ -312,9 +311,11 @@ class CiNotify(Playbook):
                             )
                         )
 
-            # 2a. Held fork workflow approval alert
+            # 2a. Held fork workflow approval alert (only for scheduled PRs in
+            # the Merge Schedule with auto CI, deduplicated once per head SHA so
+            # staggered workflow runs never spam duplicate DMs).
             if view.state == "approval" and view.held:
-                if arm is None or arm.auto:
+                if arm is not None and arm.auto:
                     approved = await _approved_runs_at_head(ctx.store, pr)
                     held = [
                         c for c in view.held if c.run_id and c.run_id not in approved
@@ -340,7 +341,8 @@ class CiNotify(Playbook):
                                 skip_note = decision.reason
                         if not auto_handled:
                             akey = approval_dedupe_key(pr.head_sha, run_ids)
-                            if akey and akey != state.approval_key:
+                            prev_sha = state.approval_key.split(":", 1)[0]
+                            if akey and prev_sha != pr.head_sha:
                                 approve_url = next(
                                     (c.details_url for c in held if c.details_url),
                                     None,

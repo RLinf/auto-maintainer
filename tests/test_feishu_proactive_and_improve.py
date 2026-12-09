@@ -349,7 +349,37 @@ async def test_proactive_feishu_notifications_and_personal_settings_api(
         )
         assert seen_budgets == ["normal"]
 
-        # 3. Proactive DM on PR review finished
+        # 3a. Skipped / handed-off review job (e.g. delegating to followup) MUST NOT
+        # send a false "PR review completed" DM.
+        h.feishu.sent_user_cards.clear()
+        skipped_rev_job = Job(
+            key="review:acme/widget:55:handoff",
+            playbook="review",
+            repo=REPO,
+            number=55,
+            status=JobStatus.DONE,
+            result={
+                "skipped": "already reviewed; the follow-up handles new commits",
+                "handed_to": "followup",
+            },
+            events=[{"payload": {"by": "maria"}}],
+        )
+        await h.store.upsert_job(skipped_rev_job)
+        await h.emit(
+            Event(
+                kind=EventKind.JOB_FINISHED,
+                repo=REPO,
+                number=55,
+                payload={
+                    "job": skipped_rev_job.id,
+                    "playbook": "review",
+                    "status": "done",
+                },
+            )
+        )
+        assert h.feishu.sent_user_cards == []
+
+        # 3b. Proactive DM on PR review finished
         h.feishu.sent_user_cards.clear()
         rev_job = Job(
             key="review:acme/widget:55",

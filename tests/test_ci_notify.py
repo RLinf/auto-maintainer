@@ -639,7 +639,8 @@ async def test_proactive_dm_for_held_fork_approval_and_auto_approve_interaction(
             "maria", UserToken(token="tok-maria")
         )
 
-        # PR #201 from known contributor without workflow changes -> auto-approved, NO manual DM!
+        # PR #201 from known contributor without workflow changes (auto-armed) ->
+        # auto-approved, NO manual DM!
         pr_auto = make_pr(
             number=201,
             author="regular",
@@ -647,6 +648,17 @@ async def test_proactive_dm_for_held_fork_approval_and_auto_approve_interaction(
             checks=[_held(1, 501, workflow="CI Test")],
         )
         h.forge.put_pr(pr_auto)
+        await h.service.store.save_arm(
+            MergeArm(
+                repo=REPO,
+                number=201,
+                sha=pr_auto.head_sha,
+                armed_by="maria",
+                armed_at=T0,
+                armer_permission=Permission.ADMIN,
+                auto=True,
+            )
+        )
         await h.service.bus.publish(
             Event(
                 kind=EventKind.CHECKS_UPDATED,
@@ -658,7 +670,7 @@ async def test_proactive_dm_for_held_fork_approval_and_auto_approve_interaction(
         await h.settle()
         assert h.feishu.sent_user_cards == []
 
-        # PR #202 edits .github/workflows/ -> auto_approve skips -> maintainers ARE DM'd!
+        # PR #202 edits .github/workflows/ -> NOT scheduled in Merge Schedule -> NO DM!
         pr_wf = make_pr(
             number=202,
             author="regular",
@@ -683,6 +695,29 @@ async def test_proactive_dm_for_held_fork_approval_and_auto_approve_interaction(
             )
         )
         await h.settle()
+        assert h.feishu.sent_user_cards == []
+
+        # Once PR #202 IS scheduled (auto-armed), auto_approve skips -> maintainers ARE DM'd!
+        await h.service.store.save_arm(
+            MergeArm(
+                repo=REPO,
+                number=202,
+                sha=pr_wf.head_sha,
+                armed_by="maria",
+                armed_at=T0,
+                armer_permission=Permission.ADMIN,
+                auto=True,
+            )
+        )
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.CHECKS_UPDATED,
+                repo=REPO,
+                number=202,
+                sha=pr_wf.head_sha,
+            )
+        )
+        await h.settle()
 
         assert [dest for dest, _ in h.feishu.sent_user_cards] == ["ou_maria"]
         md = _card_md(h.feishu.sent_user_cards[0][1])
@@ -691,7 +726,22 @@ async def test_proactive_dm_for_held_fork_approval_and_auto_approve_interaction(
         assert "https://github.com/acme/widget/actions/runs/502" in md
         assert ".github/workflows/" in md
 
-        # Duplicate CHECKS_UPDATED for same held run does not resend.
+        # Duplicate CHECKS_UPDATED — and even a second staggered held workflow run
+        # arriving for the SAME head_sha — does NOT resend a second DM.
+        pr_wf_second = pr_wf.model_copy(
+            update={
+                "checks": [
+                    *pr_wf.checks,
+                    _held(
+                        22,
+                        522,
+                        workflow="Simulator CI",
+                        details_url="https://github.com/acme/widget/actions/runs/522",
+                    ),
+                ]
+            }
+        )
+        h.forge.put_pr(pr_wf_second)
         await h.service.bus.publish(
             Event(
                 kind=EventKind.CHECKS_UPDATED,
