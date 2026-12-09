@@ -38,10 +38,12 @@ from ..domain.secrets import redact_secrets
 FEISHU_APP_ID = "FEISHU_APP_ID"
 FEISHU_APP_SECRET = "FEISHU_APP_SECRET"
 FEISHU_WEBHOOK_URL = "FEISHU_WEBHOOK_URL"
+FEISHU_VERIFICATION_TOKEN = "FEISHU_VERIFICATION_TOKEN"
 FEISHU_SECRETS: tuple[str, ...] = (
     FEISHU_APP_ID,
     FEISHU_APP_SECRET,
     FEISHU_WEBHOOK_URL,
+    FEISHU_VERIFICATION_TOKEN,
 )
 
 DEFAULT_BASE_URL = "https://open.feishu.cn/open-apis"
@@ -862,3 +864,70 @@ class FeishuClient:
             "sync_block_id": sheet_id,
             "updated_rows": len(batch),
         }
+
+    async def reply_message(self, message_id: str, card: dict[str, Any]) -> bool:
+        """Reply to a Feishu message (DM or group) with an Interactive Card."""
+        mid = (message_id or "").strip()
+        if not mid:
+            return False
+        await self._request_json(
+            "POST",
+            f"/im/v1/messages/{mid}/reply",
+            json_body={
+                "msg_type": "interactive",
+                "content": json.dumps(card, ensure_ascii=False),
+            },
+        )
+        return True
+
+    async def get_user_info(self, open_id: str) -> dict[str, str]:
+        """Look up a Feishu user's email and display name by open_id (best-effort)."""
+        oid = (open_id or "").strip()
+        if not oid:
+            return {}
+        try:
+            data = await self._get(
+                f"/contact/v3/users/{oid}",
+                params={"user_id_type": "open_id"},
+            )
+            user = data.get("user") if isinstance(data, dict) else None
+            if not isinstance(user, dict):
+                return {"open_id": oid}
+            return {
+                "open_id": oid,
+                "email": str(
+                    user.get("email") or user.get("enterprise_email") or ""
+                ).strip(),
+                "name": str(user.get("name") or "").strip(),
+            }
+        except Exception:
+            return {"open_id": oid}
+
+    async def list_chat_members(self, chat_id: str) -> list[dict[str, str]]:
+        """List human members of a Feishu group chat (open_id, name, optional email)."""
+        cid = (chat_id or "").strip()
+        if not cid:
+            return []
+        members: list[dict[str, str]] = []
+        page_token: str | None = None
+        for _ in range(10):
+            params: dict[str, Any] = {"member_id_type": "open_id", "page_size": 100}
+            if page_token:
+                params["page_token"] = page_token
+            data = await self._get(f"/im/v1/chats/{cid}/members", params=params)
+            for item in data.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                oid = str(item.get("member_id") or "").strip()
+                if not oid:
+                    continue
+                members.append(
+                    {
+                        "open_id": oid,
+                        "name": str(item.get("name") or "").strip(),
+                    }
+                )
+            if not data.get("has_more") or not data.get("page_token"):
+                break
+            page_token = str(data["page_token"])
+        return members

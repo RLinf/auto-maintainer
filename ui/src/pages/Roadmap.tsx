@@ -552,7 +552,7 @@ function MainlinesTab({
                   <Icon name="file" size={15} />
                   <strong>{t("Auto-sync Feishu docs")}</strong>
                 </span>
-                <span className="pill status-ok">{t("Recommended")}</span>
+                <span className="pill status-ok">{t("Recommended option")}</span>
               </div>
               <p className="small muted" style={{ margin: 0 }}>
                 {t("Connect Feishu Docx, Wiki, or Bitable links with a guided 4-step wizard.")}

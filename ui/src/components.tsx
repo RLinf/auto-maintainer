@@ -475,6 +475,37 @@ export function When({ at, absolute }: { at: string | null | undefined; absolute
   );
 }
 
+/** Compact elapsed age since a PR/issue was opened (e.g. "已耗时 3天" / "open 3d"). */
+export function ElapsedAge({ at, hours }: { at?: string | null; hours?: number | null }) {
+  useMinute();
+  const { lang } = useLang();
+  const h =
+    typeof hours === "number" && Number.isFinite(hours)
+      ? Math.max(0, hours)
+      : at
+        ? Math.max(0, (Date.now() - Date.parse(at)) / 3_600_000)
+        : null;
+  if (h === null || Number.isNaN(h)) return null;
+  const zh = lang === "zh";
+  let label: string;
+  if (h < 1) {
+    const m = Math.max(1, Math.round(h * 60));
+    label = zh ? `已耗时 ${m}分` : `open ${m}m`;
+  } else if (h < 48) {
+    const hrs = Math.round(h);
+    label = zh ? `已耗时 ${hrs}小时` : `open ${hrs}h`;
+  } else {
+    const days = Math.round(h / 24);
+    label = zh ? `已耗时 ${days}天` : `open ${days}d`;
+  }
+  const title = at ? new Date(at).toLocaleString() : `${Math.round(h)}h`;
+  return (
+    <span className={`elapsed-age${h >= 168 ? " stale" : ""}`} title={title}>
+      {label}
+    </span>
+  );
+}
+
 export function timeOf(at: string | null | undefined): number | null {
   if (!at) return null;
   const n = new Date(at).getTime();

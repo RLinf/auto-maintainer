@@ -634,6 +634,9 @@ export interface UnstaffedPrItem {
   tier: string | null;
   court: BallInCourt;
   waiting_hours: number;
+  age_hours?: number;
+  created_at?: string | null;
+  updated_at?: string | null;
   overdue: boolean;
   ci_failing?: boolean;
   category_label: string | null;
@@ -720,6 +723,7 @@ export interface DigestConfig {
   chat_id: string;
   cadence: "daily" | "weekly";
   alert_on_sla: boolean;
+  dm_reminders?: boolean;
   language?: "zh" | "en";
   reply_language?: "auto" | "zh" | "en";
   last_sent_at: string | null;

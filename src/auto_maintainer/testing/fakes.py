@@ -1426,6 +1426,9 @@ class FakeFeishu:
         self.docs: dict[str, FeishuFetchedDoc] = {}
         self.sent_cards: list[tuple[str | None, dict[str, Any]]] = []
         self.sent_user_cards: list[tuple[str, dict[str, Any]]] = []
+        self.replied_messages: list[tuple[str, dict[str, Any]]] = []
+        self.user_info: dict[str, dict[str, str]] = {}
+        self.chat_members: dict[str, list[dict[str, str]]] = {}
         self.doc_writebacks: dict[str, dict[str, Any]] = {}
 
     async def status(self) -> dict[str, Any]:
@@ -1465,6 +1468,19 @@ class FakeFeishu:
             return False
         self.sent_user_cards.append((dest, card))
         return True
+
+    async def reply_message(self, message_id: str, card: dict[str, Any]) -> bool:
+        mid = (message_id or "").strip()
+        if not self.app_configured or not mid:
+            return False
+        self.replied_messages.append((mid, card))
+        return True
+
+    async def get_user_info(self, open_id: str) -> dict[str, str]:
+        return dict(self.user_info.get(open_id, {"open_id": open_id}))
+
+    async def list_chat_members(self, chat_id: str) -> list[dict[str, str]]:
+        return [dict(m) for m in self.chat_members.get(chat_id, [])]
 
     async def write_doc_feedback(
         self,

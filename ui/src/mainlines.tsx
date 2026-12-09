@@ -68,9 +68,11 @@ export function usePushFeishuFeedback(repo: string) {
 export function ProjectBadge({
   pr,
   onClick,
+  compact = false,
 }: {
   pr: Pick<PrRow, "mainline" | "classification">;
   onClick?: () => void;
+  compact?: boolean;
 }) {
   const ml = pr.mainline;
   const cls = pr.classification;
@@ -80,8 +82,9 @@ export function ProjectBadge({
   const isCritical = ml?.alignment === "critical_path";
   const primary = ml ? ml.mainline_title : cls!.category_label;
   const secondary = ml ? (ml.deliverable_title || cls?.topic_title || null) : (cls?.topic_title || null);
-  const label = secondary && secondary !== primary ? `${primary} · ${secondary}` : primary;
+  const label = compact ? primary : (secondary && secondary !== primary ? `${primary} · ${secondary}` : primary);
   const tip = [
+    secondary && secondary !== primary ? `${primary} · ${secondary}` : primary,
     ml?.rationale,
     cls?.rationale,
     cls?.topic_overlap ? `⚠ ${cls.topic_overlap}` : null,
@@ -96,7 +99,7 @@ export function ProjectBadge({
     </>
   );
 
-  const className = `project-badge cat-${color}${isCritical ? " critical" : ""}${onClick ? " clickable" : ""}`;
+  const className = `project-badge cat-${color}${isCritical ? " critical" : ""}${compact ? " compact" : ""}${onClick ? " clickable" : ""}`;
   if (onClick) {
     return (
       <button
@@ -623,6 +626,10 @@ export const FEISHU_SCOPES_JSON = JSON.stringify(
         "bitable:app",
         "sheets:spreadsheet",
         "im:message:send_as_bot",
+        "im:message.p2p_msg:readonly",
+        "im:message.group_at_msg:readonly",
+        "im:chat.members:read",
+        "contact:user.email:readonly",
       ],
       user: [],
     },
@@ -708,6 +715,11 @@ const FEISHU_SECRET_META: Record<string, { label: string; hint: string; placehol
     label: "Feishu Bot Webhook URL (optional)",
     hint: "Custom group bot webhook for sending test cards and digests",
     placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
+  },
+  FEISHU_VERIFICATION_TOKEN: {
+    label: "Feishu Event Verification Token (for bot chat)",
+    hint: "From Feishu Open Platform → Events & Callbacks → Encrypt Strategy → Verification Token",
+    placeholder: "v_...",
   },
 };
 
@@ -1020,7 +1032,7 @@ export function FeishuOnboardingGuide({
                   <strong>{t("Auto-sync Docx, Wiki & Bitable")}</strong>
                 </span>
                 <span className={`pill ${appReady && hasDocs ? "status-ok" : ""}`}>
-                  {appReady && hasDocs ? t("Ready") : t("Recommended")}
+                  {appReady && hasDocs ? t("Ready") : t("Recommended option")}
                 </span>
               </div>
               <span className="small muted">
@@ -1170,6 +1182,43 @@ export function FeishuOnboardingGuide({
                         {t("Paste Feishu link below")}
                       </button>
                     </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="feishu-step">
+                <span className="feishu-step-num">5</span>
+                <div className="stack tax-grow" style={{ gap: 8 }}>
+                  <strong>{t("Optional: enable two-way Feishu bot chat (1-on-1 DM or @bot in group)")}</strong>
+                  <span className="small muted">
+                    {t("In Feishu Open Platform → Events & Callbacks → Request URL, set the callback below (disable Encrypt Key), subscribe to im.message.receive_v1. First-time users get a 1-click GitHub binding link right in Feishu, and maintainers can sync group members in PR Assignment:")}
+                  </span>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <code className="feishu-code" style={{ padding: "4px 8px" }}>
+                      {`${typeof window !== "undefined" ? window.location.origin : ""}/webhooks/feishu`}
+                    </code>
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(`${window.location.origin}/webhooks/feishu`);
+                          toast({ title: t("Webhook callback URL copied"), icon: "check" });
+                        } catch {
+                          toast({ title: t("Copy failed"), icon: "alert" });
+                        }
+                      }}
+                    >
+                      <Icon name="copy" size={13} />
+                      {t("Copy URL")}
+                    </button>
+                  </div>
+                  {data && (
+                    <FeishuSecretRows
+                      data={data}
+                      filterNames={["FEISHU_VERIFICATION_TOKEN"]}
+                      showTestCard={false}
+                    />
                   )}
                 </div>
               </div>

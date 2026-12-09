@@ -32,6 +32,7 @@ from ..domain.dispatch import (
     IssueAssignee,
     IssueRole,
     MemberDispatchProfile,
+    build_digest_action_items,
     build_feishu_assignment_card,
     build_feishu_digest_card,
     build_feishu_sla_alert_card,
@@ -54,6 +55,7 @@ from ..playbooks.dispatch_plan import (
     load_digest_config,
     load_dispatch_plan,
     save_digest_config,
+    send_personal_digest_dms,
 )
 from ..playbooks.mainline_sync import load_alignments
 from ..service import Service
@@ -68,6 +70,7 @@ from .api import (
 )
 from .auth import User, current_user
 from .chat import check_agent
+from .feishu_bot import sync_feishu_chat_members
 from .mainlines import execute_feishu_feedback, pr_mainline_row
 
 ACTIVE_JOBS = (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING)
@@ -111,6 +114,7 @@ class DigestConfigBody(BaseModel):
     chat_id: str = Field(default="", max_length=120)
     cadence: Literal["daily", "weekly"] = "daily"
     alert_on_sla: bool = False
+    dm_reminders: bool = True
     language: Literal["zh", "en"] = "zh"
     reply_language: Literal["auto", "zh", "en"] = "auto"
 
@@ -118,6 +122,10 @@ class DigestConfigBody(BaseModel):
 class SendDigestBody(BaseModel):
     kind: Literal["digest", "sla"] = "digest"
     chat_id: str | None = None
+
+
+class SyncFeishuMembersBody(BaseModel):
+    chat_id: str = Field(default="", max_length=120)
 
 
 async def _gather_dispatch_state(
@@ -299,6 +307,11 @@ async def _gather_dispatch_state(
             topic_id=cls.effective_topic if cls else None,
         )
         pas = by_pr.get(pr.number, [])
+        age_hours = (
+            round(max(0.0, (now - pr.created_at).total_seconds() / 3600.0), 1)
+            if pr.created_at
+            else st.waiting_hours
+        )
         row = {
             "number": pr.number,
             "title": pr.title,
@@ -308,6 +321,9 @@ async def _gather_dispatch_state(
             "tier": ev.tier if ev else None,
             "court": st.court,
             "waiting_hours": st.waiting_hours,
+            "age_hours": age_hours,
+            "created_at": pr.created_at.isoformat() if pr.created_at else None,
+            "updated_at": pr.updated_at.isoformat() if pr.updated_at else None,
             "overdue": st.overdue,
             "ci_failing": pr.number in failing_ci_nums,
             "category_label": taxonomy.label_for(cls.effective_category)
@@ -391,6 +407,19 @@ async def _gather_dispatch_state(
         if reconciled
         else 0
     )
+    feishu_ids = {
+        p.login: p.feishu_open_id
+        for p in dispatch_profiles
+        if (p.feishu_open_id or "").strip()
+    }
+    action_items, suggestions = build_digest_action_items(
+        open_prs=open_prs,
+        courts=courts,
+        pr_suggestions=pr_sugs,
+        workloads=workloads,
+        feishu_ids=feishu_ids,
+        language=lang,
+    )
     digest_preview = render_digest_markdown(
         repo,
         focus_ratio=focus,
@@ -398,6 +427,8 @@ async def _gather_dispatch_state(
         court_counts=court_counts,
         sla_alerts=sla_alerts,
         gaps_count=gaps_count,
+        action_items=action_items,
+        suggestions=suggestions,
         language=lang,
     )
     return {
@@ -414,6 +445,16 @@ async def _gather_dispatch_state(
         "sla_alerts": sla_alerts,
         "my_desk": my_desk,
         "digest_preview": digest_preview,
+        "action_items": action_items,
+        "suggestions": suggestions,
+        "open_prs": open_prs,
+        "open_issues": open_issues,
+        "pr_assignees": pr_assignees,
+        "issue_assignees": issue_assignees,
+        "courts": courts,
+        "pr_evals": pr_evals,
+        "issue_evals": issue_evals,
+        "dispatch_profiles": dispatch_profiles,
         "language": lang,
     }
 
@@ -731,6 +772,7 @@ def build_router() -> APIRouter:
             "chat_id": body.chat_id.strip(),
             "cadence": body.cadence,
             "alert_on_sla": body.alert_on_sla,
+            "dm_reminders": body.dm_reminders,
             "language": body.language,
             "reply_language": body.reply_language,
             "last_sent_at": prev.get("last_sent_at"),
@@ -766,14 +808,20 @@ def build_router() -> APIRouter:
         chat_id = (body.chat_id or cfg.get("chat_id") or "").strip() or None
         lang = str(cfg.get("language") or "zh")
 
+        dms_sent = 0
+        base_url = (service.settings.base_url or "").rstrip("/")
+        dash_url = f"{base_url}/roadmap?repo={repo}&tab=dispatch" if base_url else ""
         if body.kind == "sla":
             if not st["sla_alerts"]:
                 return {
                     "sent": False,
+                    "dms_sent": 0,
                     "items_count": 0,
                     "detail": "No active SLA alerts",
                 }
-            card = build_feishu_sla_alert_card(repo, st["sla_alerts"], language=lang)
+            card = build_feishu_sla_alert_card(
+                repo, st["sla_alerts"], dashboard_url=dash_url, language=lang
+            )
             count = len(st["sla_alerts"])
         else:
             card = build_feishu_digest_card(
@@ -783,12 +831,32 @@ def build_router() -> APIRouter:
                 court_counts=st["court_counts"],
                 sla_alerts=st["sla_alerts"],
                 gaps_count=st["gaps_count"],
+                action_items=st["action_items"],
+                suggestions=st["suggestions"],
+                dashboard_url=dash_url,
                 language=lang,
             )
-            count = len(st["sla_alerts"])
+            count = len(st["action_items"]) or len(st["sla_alerts"])
 
         sent = await service.a.feishu.send_card(card, chat_id=chat_id)
-        if sent:
+        if body.kind == "digest" and cfg.get("dm_reminders", True):
+            dms_sent = await send_personal_digest_dms(
+                service.a.feishu,
+                repo=repo,
+                open_prs=st["open_prs"],
+                open_issues=st["open_issues"],
+                pr_assignees=st["pr_assignees"],
+                issue_assignees=st["issue_assignees"],
+                courts=st["courts"],
+                pr_evals=st["pr_evals"],
+                issue_evals=st["issue_evals"],
+                workloads=st["workloads"],
+                dispatch_profiles=st["dispatch_profiles"],
+                dashboard_url=dash_url,
+                language=lang,
+                now=service.a.clock.now(),
+            )
+        if sent or dms_sent:
             cfg["last_sent_at"] = service.a.clock.now().isoformat()
             await save_digest_config(service.store, repo, cfg)
             await service.store.add_audit(
@@ -796,10 +864,38 @@ def build_router() -> APIRouter:
                     kind="dispatch",
                     repo=repo,
                     actor=user.login,
-                    summary=f"sent Feishu {body.kind} card for {repo}",
-                    data={"kind": body.kind, "items": count},
+                    summary=f"sent Feishu {body.kind} card for {repo} (dms={dms_sent})",
+                    data={"kind": body.kind, "items": count, "dms_sent": dms_sent},
                 )
             )
-        return {"sent": sent, "items_count": count}
+        return {"sent": sent, "dms_sent": dms_sent, "items_count": count}
+
+    @r.post("/repos/{repo:path}/dispatch/feishu-sync-members")
+    async def feishu_sync_members(
+        request: Request,
+        repo: str,
+        body: SyncFeishuMembersBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Auto-match recognizable Feishu group members to repository GitHub logins."""
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_propose(service, user, repo)
+        profile = await service.profiles.active(repo)
+        if profile is None:
+            raise HTTPException(404, f"{repo} has no active profile yet")
+        decision = await service.gate.check(repo, user.login, profile, person=True)
+        if not decision.allowed:
+            raise HTTPException(403, decision.reason)
+        if service.a.feishu is None:
+            raise HTTPException(409, "Feishu adapter is not enabled on this host")
+        cfg = await load_digest_config(service.store, repo)
+        chat_id = (body.chat_id or cfg.get("chat_id") or "").strip()
+        if not chat_id:
+            raise HTTPException(
+                400,
+                "Configure a Feishu group chat_id first (e.g. oc_...) to sync group members.",
+            )
+        return await sync_feishu_chat_members(service, repo, chat_id, actor=user.login)
 
     return r

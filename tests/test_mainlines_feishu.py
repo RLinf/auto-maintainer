@@ -31,6 +31,8 @@ from auto_maintainer.domain.events import Event, EventKind
 from auto_maintainer.domain.mainlines import (
     FEISHU_APP_ID,
     FEISHU_APP_SECRET,
+    FEISHU_SECRETS,
+    FEISHU_VERIFICATION_TOKEN,
     FEISHU_WEBHOOK_URL,
     FeishuFetchedDoc,
     FeishuSourceConfig,
@@ -1141,6 +1143,7 @@ async def test_set_multiple_secrets_and_feishu_settings_filter(tmp_path: Path) -
                     FEISHU_WEBHOOK_URL,
                     "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
                 ),
+                (FEISHU_VERIFICATION_TOKEN, "tok_dummy_verify"),
             ):
                 r = await c.put(f"/api/settings/secrets/{name}", json={"value": val})
                 assert r.status_code == 200, r.text
@@ -1148,11 +1151,11 @@ async def test_set_multiple_secrets_and_feishu_settings_filter(tmp_path: Path) -
                 assert body["name"] == name
                 assert body["configured"] is True
 
-            # GET /api/settings/feishu must return only the 3 Feishu secrets in order
+            # GET /api/settings/feishu must return only the Feishu secrets in order
             fs = await c.get("/api/settings/feishu")
             assert fs.status_code == 200, fs.text
             names = [s["name"] for s in fs.json()["secrets"]]
-            assert names == [FEISHU_APP_ID, FEISHU_APP_SECRET, FEISHU_WEBHOOK_URL]
+            assert names == list(FEISHU_SECRETS)
             assert all(s["configured"] is True for s in fs.json()["secrets"])
     finally:
         await h.close()

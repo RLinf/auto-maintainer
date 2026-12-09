@@ -74,6 +74,16 @@ from ..domain.memory import (
     profile_path,
     repo_dir,
 )
+from ..domain.merge_gate import MergeArm
+from ..domain.merge_schedule import (
+    holding_back,
+    next_position,
+    ordered,
+    position,
+    ready_conditions,
+    skip_key,
+)
+from ..domain.permissions import Permission
 from ..domain.profile import Route
 from ..domain.progress import work_session_key
 from ..domain.records import (
@@ -124,7 +134,8 @@ from .api import (
 )
 from .auth import User, current_user
 from .live_turns import LiveTurns, Stopped
-from .merge_schedule import schedule_brief
+from .merge_schedule import _item as _merge_item
+from .merge_schedule import gate_of, schedule_brief
 from .records import open_door, reading_line
 
 log = logging.getLogger(__name__)
@@ -488,6 +499,7 @@ class ProposedAction(BaseModel):
         "assign",
         "run_ci",
         "exclude_reviewer",
+        "schedule_merge",
     ]
     repo: str = Field(
         default="",
@@ -588,6 +600,19 @@ class ProposedAction(BaseModel):
     notify_feishu: bool = Field(
         default=True,
         description="For kind=assign / kind=run_ci: whether to notify on Feishu when configured.",
+    )
+    merge_op: Literal["arm", "unarm", "reorder"] = Field(
+        default="arm",
+        description="For kind=schedule_merge: 'arm' adds PR #number to the merge schedule, "
+        "'unarm' removes PR #number from the merge schedule, 'reorder' puts scheduled PRs in `numbers` order.",
+    )
+    force: bool = Field(
+        default=False,
+        description="For kind=schedule_merge (arm): schedule even if the PR does not meet all ready conditions yet.",
+    )
+    numbers: list[int] = Field(
+        default_factory=list,
+        description="For kind=schedule_merge (reorder): desired order of scheduled PR numbers.",
     )
 
 
@@ -1107,6 +1132,7 @@ async def _run_turn(
                 "(label, comment, rerun, run_ci, close with an optional comment, ...; comment also targets issues, with target='issue' on GitLab) and configuration changes wait for the maintainer to approve the card; "
                 "assign (change PR or issue assignees: add/remove/replace owner or reviewer) and exclude_reviewer (exclude or re-enable members in review recommendations) execute at once when the user has permission (otherwise they are refused with an explanation); "
                 "run_ci (schedule/start CI on a PR: adds the ci_gate label such as run-ci, reruns failed jobs, or proposes approving held fork runs, and can notify Feishu that CI is ready) checks that the user has permission (pr.assign, merge.schedule, or maintainer) before proposing the action card; "
+                "schedule_merge (add a PR to the merge schedule with merge_op='arm', remove with 'unarm', or reorder with 'reorder' and `numbers`; set force=true when explicitly asked to schedule before all checks pass) executes at once when the user has merge.schedule permission and meets the repository's GitHub permission rule (otherwise refused with an explanation); "
                 "review and evaluate (score a PR's priority again, or every open PR's when number is empty, with "
                 "the repository's lessons as they are now) start at once; "
                 "change starts at once too: when the person asks for a change to a PR's code, "
@@ -1234,107 +1260,20 @@ async def _run_turn(
 
     try:
         answer = ChatAnswer.model_validate(result.structured)
-        created: list[str] = []
-        changes: list[str] = []
-        jobs: list[str] = []
-        requests: list[ChatRequest] = []
-        notes: list[str] = []
-        if removed:
-            notes.append(
-                "I removed what looked like a credential from your message before "
-                "reading it. Set API keys in the key field on the Settings page: they "
-                "stay on the service host and never pass through a conversation."
-            )
-        for p in answer.proposals:
-            if p.kind == "improve":
-                if any(r.kind == "improve" for r in requests):
-                    notes.append(
-                        "I asked for one change to the service's code at a time; "
-                        "the first request is below."
-                    )
-                    continue
-                job, note = await _improve_request(service, p, thread_id)
-                if job:
-                    jobs.append(job)
-                elif not note:
-                    requests.append(ChatRequest(kind="improve", text=p.request.strip()))
-                notes += [note] if note else []
-                continue
-            if p.kind == "add_repo":
-                try:
-                    requests.append(
-                        ChatRequest(kind="add_repo", text=check_repo(p.repo))
-                    )
-                except ValueError as e:
-                    notes.append(str(e))
-                continue
-            if p.kind == "lesson":
-                if p.repo in repos and p.lesson.strip():
-                    changes.append(await save_lesson(service, user, p))
-                continue
-            if p.kind == "preference":
-                if p.lesson.strip():
-                    await add_note(service.store, user.login, p.lesson, p.about)
-                    notes.append(
-                        "Saved to your preferences (Settings → Agents → My "
-                        "preferences); the agents follow them for you."
-                    )
-                continue
-            if p.kind == "evaluate":
-                if p.repo in repos:
-                    notes.append(await _evaluate(service, user, p))
-                continue
-            if p.kind == "governance":
-                if p.repo in repos:
-                    jobs.append(await _governance(service, user, p, agent=thread.agent))
-                continue
-            if p.kind == "change":
-                repo_by_lower = {r.lower(): r for r in repos}
-                matched = repo_by_lower.get(p.repo.strip().lower())
-                if matched and p.request.strip():
-                    if await service.profiles.active(matched) is None:
-                        notes.append(f"{matched} has no approved profile yet.")
-                    else:
-                        jobs.append(
-                            await start_change(
-                                service,
-                                user.login,
-                                matched,
-                                p.number or None,
-                                p.request,
-                                agent=thread.agent,
-                                draft=p.draft,
-                                thread_id=thread_id,
-                                source="chat",
-                            )
-                        )
-                continue
-            if p.kind == "configure":
-                change_id, problem = await _configure(service, user, p, repos)
-                if change_id:
-                    changes.append(change_id)
-                if problem:
-                    notes.append(problem)
-                continue
-            if p.kind == "assign":
-                note = await _chat_assign(service, user, p, repos)
-                if note:
-                    notes.append(note)
-                continue
-            if p.kind == "exclude_reviewer":
-                note = await _chat_exclude_reviewer(service, user, p, repos)
-                if note:
-                    notes.append(note)
-                continue
-            if p.kind == "run_ci":
-                p_ids, note = await _chat_run_ci(service, user, p, repos)
-                created += p_ids
-                if note:
-                    notes.append(note)
-                continue
-            if p.repo not in repos:
-                continue
-            created += await _propose(service, user, p, agent=thread.agent)
+        applied = await apply_chat_proposals(
+            service,
+            user,
+            thread_id,
+            answer,
+            repos,
+            agent=thread.agent,
+            removed=removed,
+        )
+        created = applied["created"]
+        changes = applied["changes"]
+        jobs = applied["jobs"]
+        requests = applied["requests"]
+        notes = applied["notes"]
         reply = "\n\n".join([answer.reply, *notes]) if notes else answer.reply
         message = ChatMessage(
             thread_id=thread_id,
@@ -2528,3 +2467,262 @@ async def _chat_run_ci(
             f"approve the card below to execute.{feishu_note}",
         )
     return [], f"CI scheduling action submitted for {matched}#{pr.number}.{feishu_note}"
+
+
+async def _chat_schedule_merge(
+    service: Any, user: User, p: ProposedAction, repos: list[str]
+) -> str:
+    """Schedule, unschedule, or reorder PRs on a repository's merge schedule."""
+    matched = _match_visible_repo(p.repo, repos)
+    if not matched:
+        return f"Permission denied: repository {p.repo!r} is not accessible."
+    acc = await access_of(service, user, matched)
+    if not acc.can(Grant.MERGE_SCHEDULE):
+        return (
+            f"Permission denied: scheduling merges in {matched} requires the "
+            "merge.schedule permission."
+        )
+    profile = await service.profiles.active(matched)
+    if profile is None:
+        return f"{matched} has no approved profile yet."
+
+    if p.merge_op == "reorder":
+        arms = ordered(await service.store.list_arms(matched))
+        by_number = {a.number: a for a in arms}
+        wanted = [n for n in dict.fromkeys(p.numbers) if n in by_number]
+        if not wanted:
+            return f"None of the specified PRs are currently scheduled in {matched}."
+        rest = [a.number for a in arms if a.number not in wanted]
+        base = min((position(a) for a in arms), default=0.0)
+        new_order = [*wanted, *rest]
+        for i, n in enumerate(new_order):
+            await service.store.save_arm(
+                by_number[n].model_copy(update={"position": base + i})
+            )
+        for n in new_order:
+            await service.bus.publish(
+                Event(kind=EventKind.MERGE_QUEUE, repo=matched, number=n)
+            )
+        await service.store.add_audit(
+            AuditEntry(
+                kind="merge",
+                repo=matched,
+                actor=user.login,
+                summary=f"chat reordered merge schedule: {', '.join('#' + str(n) for n in new_order)}",
+            )
+        )
+        return (
+            f"Reordered merge schedule for {matched}: "
+            + ", ".join(f"#{n}" for n in new_order)
+            + "."
+        )
+
+    if not p.number:
+        return "Specify a PR number to schedule or unschedule merge."
+
+    if p.merge_op == "unarm":
+        arm = await service.store.get_arm(matched, p.number)
+        if arm is None:
+            return f"{matched}#{p.number} is not currently on the merge schedule."
+        await service.store.delete_arm(matched, p.number)
+        await service.store.set_state(skip_key(matched, p.number), arm.sha)
+        await service.bus.publish(
+            Event(
+                kind=EventKind.MERGE_DISARMED,
+                repo=matched,
+                number=p.number,
+                payload={"by": user.login},
+            )
+        )
+        await service.store.add_audit(
+            AuditEntry(
+                kind="merge",
+                repo=matched,
+                actor=user.login,
+                summary=f"chat unscheduled merge for PR #{p.number}",
+            )
+        )
+        return f"Removed {matched}#{p.number} from the merge schedule."
+
+    # merge_op == "arm"
+    if not profile.merge.enabled:
+        return f"Merge scheduling is disabled in {matched}'s profile."
+    perm = await service.a.forge.get_permission(matched, user.login)
+    who = profile.merge.arming.who
+    if who != "codeowners" and not perm.at_least(Permission(who)):
+        return (
+            f"Permission denied: scheduling a merge in {matched} needs GitHub {who} "
+            f"access (you currently have {perm})."
+        )
+    if await service.store.get_arm(matched, p.number) is not None:
+        return f"{matched}#{p.number} is already on the merge schedule."
+    pr = await service.a.actuator_reader.get_pr(matched, p.number)
+    if pr is None or pr.state != PrState.OPEN:
+        return f"{matched}#{p.number} is not an open PR."
+    info = await service.a.forge.get_repo(matched)
+    back = holding_back(
+        await gate_of(service, profile, info, pr, None), ready_conditions(profile)
+    )
+    if back and not p.force:
+        reasons = "; ".join(_merge_item(i.name, i.detail) for i in back)
+        return (
+            f"{matched}#{p.number} is not ready to schedule yet ({reasons}). "
+            "Ask again with force if you want to schedule it anyway."
+        )
+    now = service.clock.now()
+    arm = MergeArm(
+        repo=matched,
+        number=p.number,
+        sha=pr.head_sha,
+        armed_by=user.login,
+        armed_at=now,
+        armer_permission=perm,
+        position=next_position(await service.store.list_arms(matched), now),
+        forced=bool(back),
+    )
+    await service.store.save_arm(arm)
+    await service.store.set_state(skip_key(matched, p.number), None)
+    await service.bus.publish(
+        Event(
+            kind=EventKind.MERGE_ARMED,
+            repo=matched,
+            number=p.number,
+            sha=pr.head_sha,
+            payload={"by": user.login, "armed_at": now.isoformat()},
+        )
+    )
+    await service.store.add_audit(
+        AuditEntry(
+            kind="merge",
+            repo=matched,
+            actor=user.login,
+            summary=f"chat scheduled merge for PR #{p.number}"
+            + (" (forced)" if back else ""),
+        )
+    )
+    suffix = " (forced; will merge once checks pass)" if back else ""
+    return f"Scheduled {matched}#{p.number} to merge as @{user.login}{suffix}."
+
+
+async def apply_chat_proposals(
+    service: Any,
+    user: User,
+    thread_id: str,
+    answer: ChatAnswer,
+    repos: list[str],
+    *,
+    agent: str | None = None,
+    removed: list[str] | tuple[str, ...] = (),
+) -> dict[str, list[Any]]:
+    """Apply all proposals returned by a chat turn (shared by Web chat and Feishu bot)."""
+    created: list[str] = []
+    changes: list[str] = []
+    jobs: list[str] = []
+    requests: list[ChatRequest] = []
+    notes: list[str] = []
+    if removed:
+        notes.append(
+            "I removed what looked like a credential from your message before "
+            "reading it. Set API keys in the key field on the Settings page: they "
+            "stay on the service host and never pass through a conversation."
+        )
+    for p in answer.proposals:
+        if p.kind == "improve":
+            if any(r.kind == "improve" for r in requests):
+                notes.append(
+                    "I asked for one change to the service's code at a time; "
+                    "the first request is below."
+                )
+                continue
+            job, note = await _improve_request(service, p, thread_id)
+            if job:
+                jobs.append(job)
+            elif not note:
+                requests.append(ChatRequest(kind="improve", text=p.request.strip()))
+            notes += [note] if note else []
+            continue
+        if p.kind == "add_repo":
+            try:
+                requests.append(ChatRequest(kind="add_repo", text=check_repo(p.repo)))
+            except ValueError as e:
+                notes.append(str(e))
+            continue
+        if p.kind == "lesson":
+            if p.repo in repos and p.lesson.strip():
+                changes.append(await save_lesson(service, user, p))
+            continue
+        if p.kind == "preference":
+            if p.lesson.strip():
+                await add_note(service.store, user.login, p.lesson, p.about)
+                notes.append(
+                    "Saved to your preferences (Settings → Agents → My "
+                    "preferences); the agents follow them for you."
+                )
+            continue
+        if p.kind == "evaluate":
+            if p.repo in repos:
+                notes.append(await _evaluate(service, user, p))
+            continue
+        if p.kind == "governance":
+            if p.repo in repos:
+                jobs.append(await _governance(service, user, p, agent=agent))
+            continue
+        if p.kind == "change":
+            repo_by_lower = {r.lower(): r for r in repos}
+            matched = repo_by_lower.get(p.repo.strip().lower())
+            if matched and p.request.strip():
+                if await service.profiles.active(matched) is None:
+                    notes.append(f"{matched} has no approved profile yet.")
+                else:
+                    jobs.append(
+                        await start_change(
+                            service,
+                            user.login,
+                            matched,
+                            p.number or None,
+                            p.request,
+                            agent=agent,
+                            draft=p.draft,
+                            thread_id=thread_id,
+                            source="chat",
+                        )
+                    )
+            continue
+        if p.kind == "configure":
+            change_id, problem = await _configure(service, user, p, repos)
+            if change_id:
+                changes.append(change_id)
+            if problem:
+                notes.append(problem)
+            continue
+        if p.kind == "assign":
+            note = await _chat_assign(service, user, p, repos)
+            if note:
+                notes.append(note)
+            continue
+        if p.kind == "exclude_reviewer":
+            note = await _chat_exclude_reviewer(service, user, p, repos)
+            if note:
+                notes.append(note)
+            continue
+        if p.kind == "run_ci":
+            p_ids, note = await _chat_run_ci(service, user, p, repos)
+            created += p_ids
+            if note:
+                notes.append(note)
+            continue
+        if p.kind == "schedule_merge":
+            note = await _chat_schedule_merge(service, user, p, repos)
+            if note:
+                notes.append(note)
+            continue
+        if p.repo not in repos:
+            continue
+        created += await _propose(service, user, p, agent=agent)
+    return {
+        "created": created,
+        "changes": changes,
+        "jobs": jobs,
+        "requests": requests,
+        "notes": notes,
+    }

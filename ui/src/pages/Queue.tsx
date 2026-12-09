@@ -5,7 +5,7 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api, type Me, type PrRow, type ReviewActivity, type ReviewStart } from "../api";
 import { useAgent } from "../agent";
-import { ErrorBox, Labels, PageHead, prPath, Quality, QUALITY_BANDS, qualityLabel, ReviewState, shownQuality, showsQuick, Tier, timeOf, useAct, When } from "../components";
+import { ElapsedAge, ErrorBox, Labels, PageHead, prPath, Quality, QUALITY_BANDS, qualityLabel, ReviewState, shownQuality, showsQuick, Tier, timeOf, useAct, When } from "../components";
 import { evaluationToast, priorityRank, prKey, qualityToast, REVIEW_ORDER, REVIEW_STATES, TIER_ORDER, usePrs, useReevaluate, useRepos, useScoreQuality, useSyncPrs } from "../data";
 import { RepoTabs, useRepoScope } from "../repoScope";
 import { useT } from "../i18n";
@@ -206,8 +206,22 @@ export default function QueuePage({ me }: { me: Me }) {
             <Link to={prPath(p.repo, p.number)} state={{ from: "prs" }} style={{ color: "var(--text)", fontWeight: 550 }}>
               {p.title}
             </Link>
+            {p.labels.length > 0 && <Labels labels={p.labels} max={2} />}
+          </span>
+          <div className="small muted queue-pr-meta">
+            <span>#{p.number}</span>
+            <span>·</span>
+            <Person login={p.author} />
+            {p.created_at && (
+              <>
+                <span>·</span>
+                <ElapsedAge at={p.created_at} />
+              </>
+            )}
+            {p.draft && <span>· {t("draft")}</span>}
             <ProjectBadge
               pr={p}
+              compact
               onClick={
                 p.mainline
                   ? () => list.toggleFacet("mainline", p.mainline!.mainline_title)
@@ -216,11 +230,6 @@ export default function QueuePage({ me }: { me: Me }) {
                     : undefined
               }
             />
-            {p.labels.length > 0 && <Labels labels={p.labels} max={2} />}
-          </span>
-          <div className="small muted">
-            #{p.number} · <Person login={p.author} />
-            {p.draft ? ` · ${t("draft")}` : ""}
           </div>
           {p.assignees.length > 0 && (
             <div className="small">

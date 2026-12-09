@@ -47,6 +47,7 @@ from . import (
     auth,
     chat,
     dispatch,
+    feishu_bot,
     forge_setup,
     governance,
     issues,
@@ -188,6 +189,7 @@ def create_app(
     app.include_router(taxonomy.build_router())
     app.include_router(mainlines.build_router())
     app.include_router(dispatch.build_router())
+    app.include_router(feishu_bot.build_router())
     if setup_steps is not None and on_host_change is not None:
 
         async def maintainer(request: Request) -> dict[str, Any]:

@@ -926,6 +926,119 @@ def compute_my_desk(
 # ---- Feishu Interactive Card builders ------------------------------------------------
 
 
+def build_digest_action_items(
+    *,
+    open_prs: Sequence[PrSnapshot],
+    courts: Mapping[int, PrCourtStatus],
+    pr_suggestions: Mapping[int, list[AssigneeSuggestion]],
+    workloads: Sequence[MemberWorkload] = (),
+    feishu_ids: Mapping[str, str] | None = None,
+    language: str = "zh",
+    max_actions: int = 5,
+    max_suggestions: int = 3,
+) -> tuple[list[str], list[str]]:
+    """Build concise, person-assigned daily action bullets and short suggestions.
+
+    Returns ``(action_items, suggestions)`` so the daily digest stays short,
+    scannable, and explicitly names who should act next.
+    """
+    zh = language.lower().startswith("zh")
+    fid_map = {k.lower(): v for k, v in (feishu_ids or {}).items() if v}
+
+    def _who(login: str) -> str:
+        oid = fid_map.get(login.lower(), "")
+        if oid.lower().startswith("ou_"):
+            return f'<at id="{oid}"></at> (@{login})'
+        return f"**@{login}**"
+
+    pr_by_num = {p.number: p for p in open_prs}
+    actions: list[tuple[int, float, str]] = []
+
+    for num, st in courts.items():
+        pr = pr_by_num.get(num)
+        if pr is None:
+            continue
+        short_title = pr.title[:48] + ("…" if len(pr.title) > 48 else "")
+        if st.court == "reviewer" and st.holders:
+            who_str = " / ".join(_who(h) for h in st.holders[:2])
+            icon = "🔴" if st.overdue else "👀"
+            wait = f"{int(st.waiting_hours)}h"
+            line = (
+                f"{icon} {who_str} 评审 **#{num}** {short_title}（已等 {wait}）"
+                if zh
+                else f"{icon} {who_str} review **#{num}** {short_title} ({wait})"
+            )
+            actions.append((0 if st.overdue else 2, -st.waiting_hours, line))
+        elif st.court == "merge":
+            holders = st.holders or [pr.author]
+            who_str = _who(holders[0])
+            line = (
+                f"✅ {who_str} 调度合入 **#{num}** {short_title}"
+                if zh
+                else f"✅ {who_str} merge **#{num}** {short_title}"
+            )
+            actions.append((1, -st.waiting_hours, line))
+        elif st.court == "ci":
+            holders = st.holders or [pr.author]
+            who_str = _who(holders[0])
+            line = (
+                f"🔧 {who_str} 处理 CI 阻塞 **#{num}** {short_title}"
+                if zh
+                else f"🔧 {who_str} fix CI on **#{num}** {short_title}"
+            )
+            actions.append((1 if st.overdue else 3, -st.waiting_hours, line))
+        elif st.court == "triage":
+            rec = pr_suggestions.get(num, [])
+            if rec:
+                rec_who = _who(rec[0].login)
+                line = (
+                    f"📌 **#{num}** 待分配 → 建议 {rec_who}（{short_title}）"
+                    if zh
+                    else f"📌 **#{num}** unstaffed → suggest {rec_who} ({short_title})"
+                )
+            else:
+                line = (
+                    f"📌 **#{num}** 待分诊认领（{short_title}）"
+                    if zh
+                    else f"📌 **#{num}** needs triage ({short_title})"
+                )
+            actions.append((2 if st.overdue else 4, -st.waiting_hours, line))
+
+    actions.sort(key=lambda x: (x[0], x[1]))
+    action_lines = [line for _, _, line in actions[:max_actions]]
+
+    suggestions: list[str] = []
+    overloaded = [w for w in workloads if w.status == "overloaded" and not w.is_ooo]
+    available = [
+        w
+        for w in workloads
+        if w.status == "available" and not w.is_ooo and not w.exclude_from_review
+    ]
+    if overloaded and available:
+        ov = overloaded[0]
+        av = available[0]
+        suggestions.append(
+            f"**@{ov.login}** 当前在审 {ov.active_reviews}/{ov.weekly_review_cap} 偏高，建议把部分待审 PR 分担给 **@{av.login}**（{av.active_reviews}/{av.weekly_review_cap}）。"
+            if zh
+            else f"**@{ov.login}** is overloaded ({ov.active_reviews}/{ov.weekly_review_cap}); consider rebalancing to **@{av.login}** ({av.active_reviews}/{av.weekly_review_cap})."
+        )
+    ready_cnt = sum(1 for st in courts.values() if st.court == "merge")
+    if ready_cnt > 0:
+        suggestions.append(
+            f"有 **{ready_cnt}** 个 PR 已就绪可合入，建议优先推进合入以减少分支冲突。"
+            if zh
+            else f"**{ready_cnt}** PR(s) are ready to merge; prioritize landing them first."
+        )
+    triage_cnt = sum(1 for st in courts.values() if st.court == "triage")
+    if triage_cnt >= 3:
+        suggestions.append(
+            f"当前有 **{triage_cnt}** 个待分诊 PR，可在机器人对话中直接回复「一键按推荐分配」或指定评审人。"
+            if zh
+            else f"**{triage_cnt}** PRs need triage; reply to the bot to assign reviewers quickly."
+        )
+    return action_lines, suggestions[:max_suggestions]
+
+
 def render_digest_markdown(
     repo: str,
     *,
@@ -934,10 +1047,12 @@ def render_digest_markdown(
     court_counts: Mapping[str, int],
     sla_alerts: Sequence[SlaAlert],
     gaps_count: int,
+    action_items: Sequence[str] = (),
+    suggestions: Sequence[str] = (),
     dashboard_url: str = "",
     language: str = "en",
 ) -> str:
-    """Render a clean Markdown digest shared between UI preview and Feishu card."""
+    """Render a concise, person-assigned Markdown digest shared between UI preview and Feishu card."""
     zh = language.lower().startswith("zh")
     total_open = max(focus_ratio.total_open, 1)
     aligned_pct = round(
@@ -945,13 +1060,9 @@ def render_digest_markdown(
     )
     if zh:
         lines: list[str] = [
-            f"**仓库：** `{repo}`",
+            f"**`{repo}`** · 主线聚焦 **{aligned_pct}%**（关键 {focus_ratio.critical_path} / 主线 {focus_ratio.on_track} / 非主线 {focus_ratio.off_track}）",
             (
-                f"**PR 主线聚焦度：** {aligned_pct}% 主线对齐 "
-                f"（关键路径 {focus_ratio.critical_path} · 主线内 {focus_ratio.on_track} · 非主线 {focus_ratio.off_track}）"
-            ),
-            (
-                f"**流转状态：** 待分诊 `{court_counts.get('triage', 0)}` · "
+                f"流转：待分诊 `{court_counts.get('triage', 0)}` · "
                 f"待评审 `{court_counts.get('reviewer', 0)}` · "
                 f"待作者 `{court_counts.get('author', 0)}` · "
                 f"CI 阻塞 `{court_counts.get('ci', 0)}` · "
@@ -960,53 +1071,73 @@ def render_digest_markdown(
         ]
     else:
         lines = [
-            f"**Repository:** `{repo}`",
+            f"**`{repo}`** · Focus **{aligned_pct}%** ({focus_ratio.critical_path} critical / {focus_ratio.on_track} on-track / {focus_ratio.off_track} off-track)",
             (
-                f"**PR Focus:** {aligned_pct}% aligned "
-                f"({focus_ratio.critical_path} critical · {focus_ratio.on_track} on-track · {focus_ratio.off_track} off-track)"
-            ),
-            (
-                f"**Pipeline:** Triage `{court_counts.get('triage', 0)}` · "
+                f"Pipeline: Triage `{court_counts.get('triage', 0)}` · "
                 f"Review `{court_counts.get('reviewer', 0)}` · "
                 f"Author `{court_counts.get('author', 0)}` · "
                 f"CI `{court_counts.get('ci', 0)}` · "
                 f"Merge `{court_counts.get('merge', 0)}`"
             ),
         ]
-    active = [s for s in summaries if s.status == "active"]
-    if active:
-        lines.append("\n**进行中的任务主线：**" if zh else "\n**Active Mainlines:**")
-        for s in active[:6]:
-            if zh:
-                gap_txt = f" · 缺口 {s.gap_count}" if s.gap_count else ""
-                lines.append(
-                    f"- **[{s.priority}] {s.title}**：已完成 {s.done_deliverables}/{s.total_deliverables} ({s.progress_pct}%) · 开放 PR {s.open_pr_count}{gap_txt}"
-                )
-            else:
-                gap_txt = f" · {s.gap_count} gaps" if s.gap_count else ""
-                lines.append(
-                    f"- **[{s.priority}] {s.title}**: {s.done_deliverables}/{s.total_deliverables} ({s.progress_pct}%) · {s.open_pr_count} open PRs{gap_txt}"
-                )
-    if sla_alerts:
+
+    if action_items:
+        lines.append(
+            "\n**今日优先行动（指定到人）：**"
+            if zh
+            else "\n**Today's Priority Actions (By Owner):**"
+        )
+        for item in list(action_items)[:5]:
+            lines.append(f"- {item}")
+    elif sla_alerts:
         lines.append(
             f"\n**SLA 预警 ({len(sla_alerts)})：**"
             if zh
             else f"\n**SLA Alerts ({len(sla_alerts)}):**"
         )
-        for al in sla_alerts[:5]:
+        for al in sla_alerts[:4]:
             badge = "🔴" if al.severity == "critical" else "🟡"
-            rec = f" → @{al.recommended_assignee}" if al.recommended_assignee else ""
-            lines.append(f"- {badge} {al.summary}{rec}")
-    elif gaps_count > 0:
-        lines.append(
-            f"\n**规划缺口：** {gaps_count} 项交付物尚未启动。"
-            if zh
-            else f"\n**Roadmap Gaps:** {gaps_count} unstarted deliverable(s)."
-        )
+            who = (
+                " ".join(f"**@{h}**" for h in al.holders[:2])
+                if al.holders
+                else (
+                    f"→ **@{al.recommended_assignee}**"
+                    if al.recommended_assignee
+                    else ""
+                )
+            )
+            lines.append(f"- {badge} {al.summary} {who}".strip())
     else:
         lines.append(
-            "\n✅ 当前无 SLA 超时告警。" if zh else "\n✅ No SLA breaches detected."
+            "\n✅ 当前无紧急阻塞项。" if zh else "\n✅ No urgent blockers right now."
         )
+
+    active = [s for s in summaries if s.status == "active"]
+    if active:
+        lines.append("\n**重点主线：**" if zh else "\n**Key Mainlines:**")
+        for s in active[:3]:
+            if zh:
+                gap_txt = f" · 缺口 {s.gap_count}" if s.gap_count else ""
+                lines.append(
+                    f"- [{s.priority}] **{s.title}** {s.progress_pct}%（{s.done_deliverables}/{s.total_deliverables} · PR {s.open_pr_count}{gap_txt}）"
+                )
+            else:
+                gap_txt = f" · {s.gap_count} gaps" if s.gap_count else ""
+                lines.append(
+                    f"- [{s.priority}] **{s.title}** {s.progress_pct}% ({s.done_deliverables}/{s.total_deliverables} · {s.open_pr_count} PRs{gap_txt})"
+                )
+
+    if suggestions:
+        lines.append("\n**今日建议：**" if zh else "\n**Suggestions:**")
+        for sug in list(suggestions)[:3]:
+            lines.append(f"- 💡 {sug}")
+    elif gaps_count > 0:
+        lines.append(
+            f"\n💡 尚有 **{gaps_count}** 项规划交付物未启动。"
+            if zh
+            else f"\n💡 **{gaps_count}** planned deliverable(s) not started yet."
+        )
+
     if dashboard_url:
         lines.append(
             f"\n[打开任务管理中心]({dashboard_url})"
@@ -1024,10 +1155,12 @@ def build_feishu_digest_card(
     court_counts: Mapping[str, int],
     sla_alerts: Sequence[SlaAlert],
     gaps_count: int,
+    action_items: Sequence[str] = (),
+    suggestions: Sequence[str] = (),
     dashboard_url: str = "",
     language: str = "en",
 ) -> dict[str, Any]:
-    """Build a Feishu Interactive Card for daily/weekly task center digest."""
+    """Build a concise, person-assigned Feishu Interactive Card for daily/weekly digest."""
     zh = language.lower().startswith("zh")
     has_crit = any(a.severity == "critical" for a in sla_alerts)
     template = "red" if has_crit else ("orange" if sla_alerts else "blue")
@@ -1038,10 +1171,12 @@ def build_feishu_digest_card(
         court_counts=court_counts,
         sla_alerts=sla_alerts,
         gaps_count=gaps_count,
+        action_items=action_items,
+        suggestions=suggestions,
         dashboard_url=dashboard_url,
         language=language,
     )
-    title = f"任务中心进展简报 · {repo}" if zh else f"Task Center Digest · {repo}"
+    title = f"每日进展简报 · {repo}" if zh else f"Daily Progress Digest · {repo}"
     return {
         "config": {"wide_screen_mode": True},
         "header": {
@@ -1172,67 +1307,82 @@ def build_feishu_personal_progress_card(
     login: str,
     desk: MyDeskView,
     merged_deliverables: Sequence[str] = (),
+    suggestions: Sequence[str] = (),
     dashboard_url: str = "",
     language: str = "zh",
 ) -> dict[str, Any]:
-    """Build a direct Feishu DM card with one member's active reviews, blockers, and progress."""
+    """Build a concise direct Feishu DM card with one member's reviews, blockers, and suggestions."""
     zh = language.lower().startswith("zh")
     if zh:
-        lines: list[str] = [f"**@{login}** 在 `{repo}` 的实时任务进展与待办："]
+        lines: list[str] = [f"**@{login}** 在 `{repo}` 的今日待办提醒："]
         if desk.blocking_others:
             lines.append(f"\n**待你审阅 ({len(desk.blocking_others)}):**")
-            for p in desk.blocking_others[:6]:
+            for p in desk.blocking_others[:5]:
                 overdue = " 🔴超时" if p.overdue else ""
                 lines.append(
-                    f"- PR #{p.number} {p.title[:65]}（已等 {int(p.waiting_hours)}h{overdue}）"
+                    f"- PR **#{p.number}** {p.title[:52]}（已等 {int(p.waiting_hours)}h{overdue}）"
                 )
-        if desk.my_prs_need_action:
-            lines.append(
-                f"\n**你的 PR 待处理 / CI 阻塞 ({len(desk.my_prs_need_action)}):**"
-            )
-            for p in desk.my_prs_need_action[:6]:
-                lines.append(f"- PR #{p.number} {p.title[:65]}（状态: {p.court}）")
         if desk.ready_to_land:
             lines.append(f"\n**就绪待合入 ({len(desk.ready_to_land)}):**")
-            for p in desk.ready_to_land[:4]:
-                lines.append(f"- ✅ PR #{p.number} {p.title[:65]}")
+            for p in desk.ready_to_land[:3]:
+                lines.append(f"- ✅ PR **#{p.number}** {p.title[:52]}")
+        if desk.my_prs_need_action:
+            lines.append(f"\n**你的 PR 待处理 ({len(desk.my_prs_need_action)}):**")
+            for p in desk.my_prs_need_action[:4]:
+                lines.append(f"- PR **#{p.number}** {p.title[:52]}（{p.court}）")
         if merged_deliverables:
-            lines.append("\n**名下已合入可结项任务:**")
-            for title in merged_deliverables[:5]:
+            lines.append("\n**名下已合入可结项:**")
+            for title in merged_deliverables[:3]:
                 lines.append(f"- 🎉 {title}")
+        if suggestions:
+            lines.append("\n**行动建议：**")
+            for s in list(suggestions)[:2]:
+                lines.append(f"- 💡 {s}")
         if len(lines) == 1:
             lines.append("\n✅ 当前名下无阻塞或待处理 PR。")
+        else:
+            lines.append(
+                "\n💬 可直接回复我操作：`帮我评审 #编号` / `把 #编号 改派给 @某人` / `把 #编号 加入合并队列`"
+            )
         if dashboard_url:
             lines.append(f"\n[前往项目管理中心]({dashboard_url})")
-        header_title = f"个人进展与待办提醒 · {repo}"
+        header_title = f"今日 Review 与待办提醒 · {repo}"
     else:
-        lines = [f"**@{login}** live progress & action items in `{repo}`:"]
+        lines = [f"**@{login}** daily action items in `{repo}`:"]
         if desk.blocking_others:
             lines.append(f"\n**Waiting on your review ({len(desk.blocking_others)}):**")
-            for p in desk.blocking_others[:6]:
+            for p in desk.blocking_others[:5]:
                 overdue = " 🔴overdue" if p.overdue else ""
                 lines.append(
-                    f"- PR #{p.number} {p.title[:65]} ({int(p.waiting_hours)}h{overdue})"
+                    f"- PR **#{p.number}** {p.title[:52]} ({int(p.waiting_hours)}h{overdue})"
                 )
+        if desk.ready_to_land:
+            lines.append(f"\n**Ready to merge ({len(desk.ready_to_land)}):**")
+            for p in desk.ready_to_land[:3]:
+                lines.append(f"- ✅ PR **#{p.number}** {p.title[:52]}")
         if desk.my_prs_need_action:
             lines.append(
                 f"\n**Your PRs needing action ({len(desk.my_prs_need_action)}):**"
             )
-            for p in desk.my_prs_need_action[:6]:
-                lines.append(f"- PR #{p.number} {p.title[:65]} ({p.court})")
-        if desk.ready_to_land:
-            lines.append(f"\n**Ready to merge ({len(desk.ready_to_land)}):**")
-            for p in desk.ready_to_land[:4]:
-                lines.append(f"- ✅ PR #{p.number} {p.title[:65]}")
+            for p in desk.my_prs_need_action[:4]:
+                lines.append(f"- PR **#{p.number}** {p.title[:52]} ({p.court})")
         if merged_deliverables:
             lines.append("\n**Merged deliverables ready to close:**")
-            for title in merged_deliverables[:5]:
+            for title in merged_deliverables[:3]:
                 lines.append(f"- 🎉 {title}")
+        if suggestions:
+            lines.append("\n**Suggestions:**")
+            for s in list(suggestions)[:2]:
+                lines.append(f"- 💡 {s}")
         if len(lines) == 1:
             lines.append("\n✅ No blocking PRs or overdue items right now.")
+        else:
+            lines.append(
+                "\n💬 Reply directly here: `review #N` / `reassign #N to @user` / `schedule merge #N`"
+            )
         if dashboard_url:
             lines.append(f"\n[Open Project Hub]({dashboard_url})")
-        header_title = f"Personal Progress & Reminders · {repo}"
+        header_title = f"Daily Review & Action Reminder · {repo}"
     has_urgent = any(p.overdue for p in desk.blocking_others) or any(
         p.court == "ci" for p in desk.my_prs_need_action
     )

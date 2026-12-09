@@ -22,10 +22,13 @@ from pydantic import BaseModel, Field
 
 from ..domain.agents import AgentTask, TaskKind
 from ..domain.dispatch import (
+    build_digest_action_items,
     build_feishu_digest_card,
+    build_feishu_personal_progress_card,
     category_reviewers_for,
     compute_dispatch_radar,
     compute_module_affinities,
+    compute_my_desk,
     compute_pr_court,
     compute_team_workload,
     recommend_assignees,
@@ -119,6 +122,7 @@ async def load_digest_config(store: Store, repo: str) -> dict[str, Any]:
             "chat_id": "",
             "cadence": "daily",
             "alert_on_sla": False,
+            "dm_reminders": True,
             "language": "zh",
             "reply_language": "auto",
             "last_sent_at": None,
@@ -131,6 +135,7 @@ async def load_digest_config(store: Store, repo: str) -> dict[str, Any]:
         "chat_id": str(raw.get("chat_id") or ""),
         "cadence": "weekly" if raw.get("cadence") == "weekly" else "daily",
         "alert_on_sla": bool(raw.get("alert_on_sla", False)),
+        "dm_reminders": bool(raw.get("dm_reminders", True)),
         "language": lang,
         "reply_language": reply_lang,
         "last_sent_at": raw.get("last_sent_at"),
@@ -568,6 +573,21 @@ class DispatchDigestTick(Playbook):
             if reconciled
             else 0
         )
+        feishu_ids = {
+            p.login: p.feishu_open_id
+            for p in dispatch_profiles
+            if (p.feishu_open_id or "").strip()
+        }
+        action_items, suggestions = build_digest_action_items(
+            open_prs=open_prs,
+            courts=courts,
+            pr_suggestions=pr_sugs,
+            workloads=workloads,
+            feishu_ids=feishu_ids,
+            language=lang,
+        )
+        base_url = str(getattr(ctx.service, "base_url", "") or "").rstrip("/")
+        dash_url = f"{base_url}/roadmap?repo={repo}&tab=dispatch" if base_url else ""
         card = build_feishu_digest_card(
             repo,
             focus_ratio=focus,
@@ -575,12 +595,113 @@ class DispatchDigestTick(Playbook):
             court_counts=court_counts,
             sla_alerts=alerts,
             gaps_count=gaps_count,
+            action_items=action_items,
+            suggestions=suggestions,
+            dashboard_url=dash_url,
             language=lang,
         )
         chat_id = str(cfg.get("chat_id") or "").strip() or None
         ok = await ctx.feishu.send_card(card, chat_id=chat_id)
-        if ok:
+
+        dms_sent = 0
+        if cfg.get("dm_reminders", True):
+            dms_sent = await send_personal_digest_dms(
+                ctx.feishu,
+                repo=repo,
+                open_prs=open_prs,
+                open_issues=open_issues,
+                pr_assignees=pr_assignees,
+                issue_assignees=issue_assignees,
+                courts=courts,
+                pr_evals=pr_evals,
+                issue_evals=issue_evals,
+                workloads=workloads,
+                dispatch_profiles=dispatch_profiles,
+                dashboard_url=dash_url,
+                language=lang,
+                now=now,
+            )
+
+        if ok or dms_sent:
             cfg["last_sent_at"] = now.isoformat()
             await save_digest_config(ctx.store, repo, cfg)
-            return PlaybookResult(result={"sent": repo})
+            return PlaybookResult(result={"sent": repo, "dms_sent": dms_sent})
         return PlaybookResult(result={"skipped": "card not sent"})
+
+
+async def send_personal_digest_dms(
+    feishu: Any,
+    *,
+    repo: str,
+    open_prs: list[Any],
+    open_issues: list[Any],
+    pr_assignees: list[Any],
+    issue_assignees: list[Any],
+    courts: dict[int, Any],
+    pr_evals: dict[int, Any],
+    issue_evals: dict[int, Any],
+    workloads: list[Any],
+    dispatch_profiles: list[Any],
+    dashboard_url: str = "",
+    language: str = "zh",
+    now: Any = None,
+) -> int:
+    """Proactively DM each bound, non-OOO member who has pending reviews, ready merges, or blockers."""
+    if feishu is None:
+        return 0
+    zh = language.lower().startswith("zh")
+    wl_by_low = {w.login.lower(): w for w in workloads}
+    sent = 0
+    for prof in dispatch_profiles:
+        target = (prof.feishu_open_id or "").strip()
+        if not target:
+            continue
+        w = wl_by_low.get(prof.login.lower())
+        if w is not None and w.is_ooo:
+            continue
+        desk = compute_my_desk(
+            login=prof.login,
+            open_prs=open_prs,
+            courts=courts,
+            pr_assignees=pr_assignees,
+            pr_evals=pr_evals,
+            pr_alignments={},
+            roadmap=None,
+            reconciliation=None,
+            open_issues=open_issues,
+            issue_assignees=issue_assignees,
+            issue_evals=issue_evals,
+            workloads=workloads,
+        )
+        if not (desk.blocking_others or desk.my_prs_need_action or desk.ready_to_land):
+            continue
+        tips: list[str] = []
+        overdue_revs = [p for p in desk.blocking_others if p.overdue]
+        if overdue_revs:
+            top = overdue_revs[0]
+            tips.append(
+                f"PR **#{top.number}** 已等待 {int(top.waiting_hours)}h 超时，建议今天最优先看（或直接回复我改派给其他同事）。"
+                if zh
+                else f"PR **#{top.number}** has waited {int(top.waiting_hours)}h (overdue); prioritize it first or reply to reassign."
+            )
+        if desk.ready_to_land:
+            top_m = desk.ready_to_land[0]
+            tips.append(
+                f"PR **#{top_m.number}** 已通过评审与 CI，回复「把 #{top_m.number} 加入合并队列」即可推进合入。"
+                if zh
+                else f"PR **#{top_m.number}** is ready to land; reply `schedule merge #{top_m.number}` to queue it."
+            )
+        card = build_feishu_personal_progress_card(
+            repo,
+            login=prof.login,
+            desk=desk,
+            suggestions=tips,
+            dashboard_url=dashboard_url,
+            language=language,
+        )
+        try:
+            if await feishu.send_user_card(target, card):
+                sent += 1
+        except Exception:
+            pass
+    return sent

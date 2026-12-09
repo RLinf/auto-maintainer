@@ -15,15 +15,18 @@ import {
   type DigestConfig,
   type MemberLoadStatus,
   type MemberWorkload,
+  type PrRow,
   type RepoDispatchView,
 } from "./api";
 import { useAgent } from "./agent";
-import { Empty, ErrorBox, issuePath, prPath, Section, Tier, useAct, When } from "./components";
+import { ElapsedAge, Empty, ErrorBox, issuePath, prPath, Quality, Section, Tier, useAct, When } from "./components";
+import { priorityRank, usePrs } from "./data";
 import { useT } from "./i18n";
 import { Icon } from "./icons";
-import { MainlineBadge, STAGE_LABEL, usePushFeishuFeedback } from "./mainlines";
+import { ProjectBadge, STAGE_LABEL, usePushFeishuFeedback } from "./mainlines";
 import { Markdown } from "./markdown";
 import { openJob } from "./openJob";
+import { ProgressInline } from "./progress";
 import { Skeleton, useToast } from "./ui";
 import { Person } from "./avatar";
 
@@ -199,8 +202,19 @@ export function DispatchTab({
   const [courtFilter, setCourtFilter] = useState<BallInCourt | null>(null);
   const [search, setSearch] = useState("");
   const [assignedView, setAssignedView] = useState<"list" | "person">("list");
+  const [assignedSort, setAssignedSort] = useState<"priority" | "ready" | "waiting" | "age" | "newest">("priority");
+  const [assigneeFilter, setAssigneeFilter] = useState<string>("");
+  const [overdueOnly, setOverdueOnly] = useState(false);
   const [showExcluded, setShowExcluded] = useState(false);
   const [pickerPr, setPickerPr] = useState<number | null>(null);
+  const allPrsQ = usePrs();
+  const prByNum = useMemo(() => {
+    const map = new Map<number, PrRow>();
+    for (const r of allPrsQ.data ?? []) {
+      if (r.repo === repo) map.set(r.number, r);
+    }
+    return map;
+  }, [allPrsQ.data, repo]);
 
   const assignAct = useAct(
     (payload: {
@@ -219,6 +233,17 @@ export function DispatchTab({
   const planAct = useAct(
     () => api.post<{ run: string; event: string }>(`/api/repos/${repo}/dispatch/plan`, {}),
     [["dispatch", repo], ["work"]],
+  );
+
+  const syncMembersAct = useAct(
+    (chat_id: string) =>
+      api.post<{
+        matched: { login: string; open_id: string; name: string; via: string }[];
+        already_bound: number;
+        unmatched: { open_id: string; name: string }[];
+        total_members: number;
+      }>(`/api/repos/${repo}/dispatch/feishu-sync-members`, { chat_id }),
+    [["dispatch", repo]],
   );
 
   const saveMember = useAct(
@@ -259,14 +284,38 @@ export function DispatchTab({
     });
   }, [data?.unstaffed_prs, courtFilter, needle]);
 
+  const assignedLoginOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of assignedPrs) {
+      for (const a of p.assignees) map.set(a.login.toLowerCase(), a.login);
+    }
+    return [...map.values()].sort((a, b) => a.localeCompare(b));
+  }, [assignedPrs]);
+
   const filteredAssigned = useMemo(() => {
-    return assignedPrs.filter((p) => {
+    const tierScore = (t?: string | null) => ({ P0: 4, P1: 3, P2: 2, P3: 1 }[t ?? ""] ?? 0);
+    const list = assignedPrs.filter((p) => {
       if (courtFilter && p.court !== courtFilter) return false;
+      if (overdueOnly && !p.overdue) return false;
+      if (assigneeFilter && !p.assignees.some((a) => a.login.toLowerCase() === assigneeFilter.toLowerCase())) return false;
       if (!needle) return true;
       const hay = `#${p.number} ${p.title} ${p.author} ${p.category_label ?? ""} ${p.mainline?.mainline_title ?? ""} ${p.assignees.map((a) => a.login).join(" ")}`.toLowerCase();
       return hay.includes(needle);
     });
-  }, [assignedPrs, courtFilter, needle]);
+    return [...list].sort((a, b) => {
+      const ra = prByNum.get(a.number);
+      const rb = prByNum.get(b.number);
+      if (assignedSort === "ready") {
+        return (rb?.progress?.completeness?.value ?? 0) - (ra?.progress?.completeness?.value ?? 0) || b.waiting_hours - a.waiting_hours;
+      }
+      if (assignedSort === "waiting") return b.waiting_hours - a.waiting_hours;
+      if (assignedSort === "age") return (b.age_hours ?? b.waiting_hours) - (a.age_hours ?? a.waiting_hours);
+      if (assignedSort === "newest") return b.number - a.number;
+      // priority (default, matches Home ranking)
+      if (ra && rb) return priorityRank(rb) - priorityRank(ra);
+      return tierScore(b.tier) - tierScore(a.tier) || b.waiting_hours - a.waiting_hours;
+    });
+  }, [assignedPrs, courtFilter, overdueOnly, assigneeFilter, needle, assignedSort, prByNum]);
 
   const groupedByPerson = useMemo(() => {
     const map = new Map<string, { login: string; items: { pr: AssignedPrItem; role: "owner" | "reviewer" }[] }>();
@@ -475,7 +524,7 @@ export function DispatchTab({
             );
           })}
         </div>
-        <label className="search" style={{ maxWidth: 520 }}>
+        <label className="search dispatch-search" style={{ maxWidth: 480 }}>
           <Icon name="search" size={14} />
           <input
             value={search}
@@ -634,109 +683,51 @@ export function DispatchTab({
         <ErrorBox error={planAct.error || assignAct.error} />
       </Section>
 
-      {/* Unstaffed PRs Triage Queue (top priority for PR Assignment) */}
-      <Section
-        title={`${t("Unstaffed PRs needing triage")} (${filteredUnstaffed.length}${filteredUnstaffed.length !== data.unstaffed_prs.length ? ` / ${data.unstaffed_prs.length}` : ""})`}
-        collapsible
-        storageKey={`am.dispatch.unstaffed.${repo}`}
-        aside={
-          data.can_assign &&
-          filteredUnstaffed.some((p) => p.suggestions.length > 0) && (
-            <button
-              type="button"
-              className="primary sm"
-              disabled={assignAct.isPending}
-              onClick={assignAllUnstaffed}
-            >
-              <Icon name="check" size={14} />
-              {t("Assign all by recommendation")}
-            </button>
-          )
-        }
-      >
-        {filteredUnstaffed.length === 0 ? (
-          <div className="small muted">
-            {courtFilter || search
-              ? t("No unstaffed PRs match the current filter.")
-              : t("Every non-draft open PR already has an owner or reviewer.")}
-          </div>
-        ) : (
-          <div className="list">
-            {filteredUnstaffed.map((p) => (
-              <div key={p.number} className="list-row dispatch-triage-row">
-                <Tier tier={p.tier} />
-                <div className="stack tax-grow" style={{ gap: 6 }}>
-                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                    <Link to={prPath(repo, p.number)} style={{ fontWeight: 550 }}>
-                      #{p.number} {p.title}
-                    </Link>
-                    {p.mainline && <MainlineBadge compact m={p.mainline} />}
-                    {p.category_label && <span className="pill">{p.category_label}</span>}
-                    <span className={`pill dispatch-court-pill court-${p.court}`}>{t(COURT_LABEL[p.court])}</span>
-                    {p.overdue && <span className="ml-alert-chip bad">{Math.round(p.waiting_hours)}h</span>}
-                  </div>
-                  <div className="small muted">
-                    @{p.author} · {Math.round(p.waiting_hours)}h {t("waiting")}
-                  </div>
-                  <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                    {p.suggestions.length > 0 && (
-                      <>
-                        <span className="small muted">{t("Recommended")}:</span>
-                        {p.suggestions.map((s) => (
-                          <button
-                            key={s.login}
-                            type="button"
-                            className="chip-btn"
-                            style={{ borderStyle: "solid", height: 26 }}
-                            disabled={assignAct.isPending || !data.can_assign}
-                            title={s.reason}
-                            onClick={() => dispatchOne("pr", p.number, s.login, "reviewer", s.reason)}
-                          >
-                            <Icon name="plus" size={11} />
-                            @{s.login}
-                            {s.alias && <span className="muted">({s.alias})</span>}
-                            <span className="muted">· {s.reason}</span>
-                          </button>
-                        ))}
-                      </>
-                    )}
-                    {data.can_assign && (
-                      <QuickAssignPicker
-                        members={assignableMembers}
-                        excludeLogins={[p.author]}
-                        disabled={assignAct.isPending}
-                        onPick={(login, role) => dispatchOne("pr", p.number, login, role, "")}
-                      />
-                    )}
-                    <button
-                      type="button"
-                      className="ghost sm"
-                      onClick={() => askAgentAboutPr(p.number, p.title)}
-                      title={t("Ask agent to assign, reassign, or schedule CI for this PR")}
-                    >
-                      <Icon name="sparkles" size={12} />
-                      {t("Tell agent")}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </Section>
-
-      {/* Assigned PRs Overview */}
+      {/* Assigned PRs Overview (shown FIRST, aligned with Home progress & sorting/filtering) */}
       <Section
         title={`${t("Assigned PRs")} (${filteredAssigned.length}${filteredAssigned.length !== assignedPrs.length ? ` / ${assignedPrs.length}` : ""})`}
         collapsible
         storageKey={`am.dispatch.assigned.${repo}`}
         aside={
           assignedPrs.length > 0 && (
-            <div className="row" style={{ gap: 4 }}>
+            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+              <select
+                className="dispatch-mini-select"
+                value={assigneeFilter}
+                aria-label={t("Filter by assignee")}
+                onChange={(e) => setAssigneeFilter(e.target.value)}
+              >
+                <option value="">{t("All assignees")}</option>
+                {assignedLoginOptions.map((login) => (
+                  <option key={login} value={login}>
+                    @{login}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="dispatch-mini-select"
+                value={assignedSort}
+                aria-label={t("Sort")}
+                onChange={(e) => setAssignedSort(e.target.value as typeof assignedSort)}
+              >
+                <option value="priority">{t("Priority")}</option>
+                <option value="ready">{t("Closest to ready")}</option>
+                <option value="waiting">{t("Longest waiting")}</option>
+                <option value="age">{t("Longest open")}</option>
+                <option value="newest">{t("Newest first")}</option>
+              </select>
+              <button
+                type="button"
+                className={`chip-btn${overdueOnly ? " on" : ""}`}
+                style={{ borderStyle: "solid", height: 26, fontSize: 12 }}
+                onClick={() => setOverdueOnly((v) => !v)}
+              >
+                {t("Overdue only")}
+              </button>
               <button
                 type="button"
                 className={`chip-btn${assignedView === "list" ? " on" : ""}`}
-                style={{ borderStyle: "solid", height: 26 }}
+                style={{ borderStyle: "solid", height: 26, fontSize: 12 }}
                 onClick={() => setAssignedView("list")}
               >
                 {t("By PR")}
@@ -744,7 +735,7 @@ export function DispatchTab({
               <button
                 type="button"
                 className={`chip-btn${assignedView === "person" ? " on" : ""}`}
-                style={{ borderStyle: "solid", height: 26 }}
+                style={{ borderStyle: "solid", height: 26, fontSize: 12 }}
                 onClick={() => setAssignedView("person")}
               >
                 {t("By assignee")}
@@ -755,7 +746,7 @@ export function DispatchTab({
       >
         {filteredAssigned.length === 0 ? (
           <div className="small muted">
-            {courtFilter || search
+            {courtFilter || search || assigneeFilter || overdueOnly
               ? t("No assigned PRs match the current filter.")
               : t("No open PRs have assigned owners or reviewers yet.")}
           </div>
@@ -774,34 +765,39 @@ export function DispatchTab({
                     {wl && <span className={`ml-stage load-${wl.status}`}>{t(LOAD_STATUS_LABEL[wl.status])}</span>}
                   </div>
                   <div className="stack" style={{ gap: 6 }}>
-                    {g.items.map(({ pr, role }) => (
-                      <div key={`${g.login}-${pr.number}-${role}`} className="row dispatch-person-pr-row" style={{ gap: 6, flexWrap: "wrap" }}>
-                        <Tier tier={pr.tier} />
-                        <Link to={prPath(repo, pr.number)} style={{ fontWeight: 520 }}>
-                          #{pr.number} {pr.title}
-                        </Link>
-                        <span className="pill">{role === "owner" ? t("Owner") : t("Reviewer")}</span>
-                        <span className={`pill dispatch-court-pill court-${pr.court}`}>{t(COURT_LABEL[pr.court])}</span>
-                        {pr.overdue && <span className="ml-alert-chip bad">{Math.round(pr.waiting_hours)}h</span>}
-                        <span className="spacer" />
-                        {data.can_assign && (
-                          <button
-                            type="button"
-                            className="ghost sm"
-                            disabled={unassignPrAct.isPending}
-                            title={t("Remove assignment")}
-                            onClick={() =>
-                              unassignPrAct.mutate(
-                                { number: pr.number, login: g.login, role },
-                                { onSuccess: () => toast({ title: `${t("Removed")} @${g.login}`, icon: "check" }) },
-                              )
-                            }
-                          >
-                            <Icon name="x" size={12} />
-                          </button>
-                        )}
-                      </div>
-                    ))}
+                    {g.items.map(({ pr, role }) => {
+                      const prRow = prByNum.get(pr.number);
+                      return (
+                        <div key={`${g.login}-${pr.number}-${role}`} className="row dispatch-person-pr-row" style={{ gap: 6, flexWrap: "wrap" }}>
+                          <Tier tier={pr.tier} />
+                          <Link to={prPath(repo, pr.number)} style={{ fontWeight: 520, color: "var(--text)" }}>
+                            #{pr.number} {pr.title}
+                          </Link>
+                          <span className="pill">{role === "owner" ? t("Owner") : t("Reviewer")}</span>
+                          <span className={`pill dispatch-court-pill court-${pr.court}`}>{t(COURT_LABEL[pr.court])}</span>
+                          {prRow && <ProgressInline p={prRow.progress} />}
+                          <ElapsedAge at={pr.created_at ?? prRow?.created_at} hours={pr.age_hours} />
+                          {pr.overdue && <span className="ml-alert-chip bad">{Math.round(pr.waiting_hours)}h</span>}
+                          <span className="spacer" />
+                          {data.can_assign && (
+                            <button
+                              type="button"
+                              className="ghost sm"
+                              disabled={unassignPrAct.isPending}
+                              title={t("Remove assignment")}
+                              onClick={() =>
+                                unassignPrAct.mutate(
+                                  { number: pr.number, login: g.login, role },
+                                  { onSuccess: () => toast({ title: `${t("Removed")} @${g.login}`, icon: "check" }) },
+                                )
+                              }
+                            >
+                              <Icon name="x" size={12} />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               );
@@ -811,22 +807,31 @@ export function DispatchTab({
           <div className="list">
             {filteredAssigned.map((p) => {
               const showPicker = pickerPr === p.number;
+              const prRow = prByNum.get(p.number);
               return (
-                <div key={p.number} className="list-row dispatch-triage-row">
+                <div key={p.number} className="list-row pr-row dispatch-triage-row">
                   <Tier tier={p.tier} />
-                  <div className="stack tax-grow" style={{ gap: 6 }}>
-                    <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                      <Link to={prPath(repo, p.number)} style={{ fontWeight: 550 }}>
-                        #{p.number} {p.title}
-                      </Link>
-                      {p.mainline && <MainlineBadge compact m={p.mainline} />}
-                      {p.category_label && <span className="pill">{p.category_label}</span>}
-                      <span className={`pill dispatch-court-pill court-${p.court}`}>{t(COURT_LABEL[p.court])}</span>
-                      {p.overdue && <span className="ml-alert-chip bad">{Math.round(p.waiting_hours)}h</span>}
+                  <div className="main stack" style={{ gap: 5 }}>
+                    <Link to={prPath(repo, p.number)} className="t" style={{ color: "var(--text)" }}>
+                      {p.title}
+                    </Link>
+                    <div className="meta home-pr-meta">
+                      <span>#{p.number}</span>
+                      <span>·</span>
+                      <Person login={p.author} />
+                      <span>·</span>
+                      <ElapsedAge at={p.created_at ?? prRow?.created_at} hours={p.age_hours} />
+                      <span>·</span>
+                      <span>
+                        {Math.round(p.waiting_hours)}h {t("waiting")}
+                      </span>
+                      {prRow ? (
+                        <ProjectBadge pr={prRow} compact />
+                      ) : p.mainline ? (
+                        <ProjectBadge pr={{ mainline: p.mainline, classification: null }} compact />
+                      ) : null}
                     </div>
                     <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                      <span className="small muted">@{p.author} · {Math.round(p.waiting_hours)}h</span>
-                      <span className="small muted">·</span>
                       {p.assignees.map((a) => (
                         <span key={`${a.login}-${a.role}`} className="pill dispatch-assignee-pill">
                           <Person login={a.login} />
@@ -875,8 +880,8 @@ export function DispatchTab({
                           <button
                             key={s.login}
                             type="button"
-                            className="chip-btn"
-                            style={{ borderStyle: "solid", height: 26 }}
+                            className="chip-btn dispatch-rec-chip"
+                            style={{ borderStyle: "solid" }}
                             disabled={assignAct.isPending}
                             title={s.reason}
                             onClick={() => {
@@ -900,12 +905,129 @@ export function DispatchTab({
                       </div>
                     )}
                   </div>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap", flexShrink: 0, alignItems: "center" }}>
+                    {prRow && <ProgressInline p={prRow.progress} />}
+                    {prRow && (prRow.quality || prRow.quick_quality) && (
+                      <Quality quality={prRow.quality} quick={prRow.quick_quality} head={prRow.head} compact />
+                    )}
+                    <span className={`pill dispatch-court-pill court-${p.court}`}>{t(COURT_LABEL[p.court])}</span>
+                    {p.overdue && <span className="ml-alert-chip bad">{Math.round(p.waiting_hours)}h</span>}
+                  </div>
                 </div>
               );
             })}
           </div>
         )}
         <ErrorBox error={unassignPrAct.error} />
+      </Section>
+
+      {/* Unstaffed PRs Triage Queue (shown SECOND after Assigned PRs) */}
+      <Section
+        title={`${t("Unstaffed PRs needing triage")} (${filteredUnstaffed.length}${filteredUnstaffed.length !== data.unstaffed_prs.length ? ` / ${data.unstaffed_prs.length}` : ""})`}
+        collapsible
+        storageKey={`am.dispatch.unstaffed.${repo}`}
+        aside={
+          data.can_assign &&
+          filteredUnstaffed.some((p) => p.suggestions.length > 0) && (
+            <button
+              type="button"
+              className="primary sm"
+              disabled={assignAct.isPending}
+              onClick={assignAllUnstaffed}
+            >
+              <Icon name="check" size={14} />
+              {t("Assign all by recommendation")}
+            </button>
+          )
+        }
+      >
+        {filteredUnstaffed.length === 0 ? (
+          <div className="small muted">
+            {courtFilter || search
+              ? t("No unstaffed PRs match the current filter.")
+              : t("Every non-draft open PR already has an owner or reviewer.")}
+          </div>
+        ) : (
+          <div className="list">
+            {filteredUnstaffed.map((p) => {
+              const prRow = prByNum.get(p.number);
+              return (
+                <div key={p.number} className="list-row pr-row dispatch-triage-row">
+                  <Tier tier={p.tier} />
+                  <div className="main stack" style={{ gap: 5 }}>
+                    <Link to={prPath(repo, p.number)} className="t" style={{ color: "var(--text)" }}>
+                      {p.title}
+                    </Link>
+                    <div className="meta home-pr-meta">
+                      <span>#{p.number}</span>
+                      <span>·</span>
+                      <Person login={p.author} />
+                      <span>·</span>
+                      <ElapsedAge at={p.created_at ?? prRow?.created_at} hours={p.age_hours} />
+                      <span>·</span>
+                      <span>
+                        {Math.round(p.waiting_hours)}h {t("waiting")}
+                      </span>
+                      {prRow ? (
+                        <ProjectBadge pr={prRow} compact />
+                      ) : p.mainline ? (
+                        <ProjectBadge pr={{ mainline: p.mainline, classification: null }} compact />
+                      ) : null}
+                    </div>
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                      {p.suggestions.length > 0 && (
+                        <>
+                          <span className="small muted">{t("Recommended")}:</span>
+                          {p.suggestions.map((s) => (
+                            <button
+                              key={s.login}
+                              type="button"
+                              className="chip-btn dispatch-rec-chip"
+                              style={{ borderStyle: "solid" }}
+                              disabled={assignAct.isPending || !data.can_assign}
+                              title={s.reason}
+                              onClick={() => dispatchOne("pr", p.number, s.login, "reviewer", s.reason)}
+                            >
+                              <Icon name="plus" size={11} />
+                              @{s.login}
+                              {s.alias && <span className="muted">({s.alias})</span>}
+                              <span className="muted">· {s.reason}</span>
+                            </button>
+                          ))}
+                        </>
+                      )}
+                      {data.can_assign && (
+                        <QuickAssignPicker
+                          members={assignableMembers}
+                          excludeLogins={[p.author]}
+                          disabled={assignAct.isPending}
+                          onPick={(login, role) => dispatchOne("pr", p.number, login, role, "")}
+                        />
+                      )}
+                      <button
+                        type="button"
+                        className="ghost sm"
+                        onClick={() => askAgentAboutPr(p.number, p.title)}
+                        title={t("Ask agent to assign, reassign, or schedule CI for this PR")}
+                      >
+                        <Icon name="sparkles" size={12} />
+                        {t("Tell agent")}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap", flexShrink: 0, alignItems: "center" }}>
+                    {prRow && <ProgressInline p={prRow.progress} />}
+                    {prRow && (prRow.quality || prRow.quick_quality) && (
+                      <Quality quality={prRow.quality} quick={prRow.quick_quality} head={prRow.head} compact />
+                    )}
+                    <span className={`pill dispatch-court-pill court-${p.court}`}>{t(COURT_LABEL[p.court])}</span>
+                    {p.overdue && <span className="ml-alert-chip bad">{Math.round(p.waiting_hours)}h</span>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </Section>
 
       {/* Team Capacity & OOO Roster */}
@@ -922,6 +1044,29 @@ export function DispatchTab({
                 onClick={() => setShowExcluded((v) => !v)}
               >
                 {showExcluded ? t("Hide excluded") : `${t("Show excluded")} (${excludedCount})`}
+              </button>
+            )}
+            {data.can_configure && data.feishu_configured && data.digest_config.chat_id && (
+              <button
+                type="button"
+                className="ghost sm"
+                disabled={syncMembersAct.isPending}
+                onClick={() =>
+                  syncMembersAct.mutate(data.digest_config.chat_id, {
+                    onSuccess: (res) =>
+                      toast({
+                        title:
+                          res.matched.length > 0
+                            ? `${t("Synced Feishu IDs")}: ${res.matched.map((m) => `@${m.login}`).join(", ")}`
+                            : t("No new Feishu members matched"),
+                        body: `${t("Already linked")}: ${res.already_bound} · ${t("Unmatched")}: ${res.unmatched.length}`,
+                        icon: res.matched.length > 0 ? "check" : "alert",
+                      }),
+                  })
+                }
+              >
+                <Icon name="refresh" size={13} />
+                {syncMembersAct.isPending ? t("Syncing…") : t("Sync Feishu group IDs")}
               </button>
             )}
             {data.feishu_configured && hasFeishuContacts && (
@@ -1052,7 +1197,7 @@ export function DispatchTab({
             })}
           </div>
         )}
-        <ErrorBox error={saveMember.error || feedbackAct.error} />
+        <ErrorBox error={saveMember.error || feedbackAct.error || syncMembersAct.error} />
       </Section>
 
       {/* Unowned P0/P1 Issues Queue */}
@@ -1313,6 +1458,7 @@ export function RadarDigestTab({
     chat_id: "",
     cadence: "daily",
     alert_on_sla: false,
+    dm_reminders: true,
     language: "zh",
     reply_language: "auto",
     last_sent_at: null,
@@ -1323,6 +1469,7 @@ export function RadarDigestTab({
     if (q.data?.digest_config && !syncedCfg) {
       setCfg({
         ...q.data.digest_config,
+        dm_reminders: q.data.digest_config.dm_reminders ?? true,
         language: q.data.digest_config.language ?? "zh",
         reply_language: q.data.digest_config.reply_language ?? "auto",
       });
@@ -1336,6 +1483,7 @@ export function RadarDigestTab({
       chat_id: string;
       cadence: "daily" | "weekly";
       alert_on_sla: boolean;
+      dm_reminders: boolean;
       language: "zh" | "en";
       reply_language: "auto" | "zh" | "en";
     }) => api.put(`/api/repos/${repo}/dispatch/digest-config`, payload),
@@ -1344,7 +1492,10 @@ export function RadarDigestTab({
 
   const sendCard = useAct(
     (payload: { kind: "digest" | "sla"; chat_id?: string | null }) =>
-      api.post<{ sent: boolean; items_count: number; detail?: string }>(`/api/repos/${repo}/dispatch/send-digest`, payload),
+      api.post<{ sent: boolean; dms_sent?: number; items_count: number; detail?: string }>(
+        `/api/repos/${repo}/dispatch/send-digest`,
+        payload,
+      ),
     [["dispatch", repo]],
   );
 
@@ -1478,8 +1629,11 @@ export function RadarDigestTab({
                   {
                     onSuccess: (res) =>
                       toast({
-                        title: res.sent ? t("Digest card sent to Feishu") : t("Feishu webhook/chat_id not configured"),
-                        icon: res.sent ? "check" : "alert",
+                        title:
+                          res.sent || (res.dms_sent ?? 0) > 0
+                            ? `${t("Digest card sent to Feishu")}${res.dms_sent ? ` · ${t("Personal DMs")}: ${res.dms_sent}` : ""}`
+                            : t("Feishu webhook/chat_id not configured"),
+                        icon: res.sent || (res.dms_sent ?? 0) > 0 ? "check" : "alert",
                       }),
                   },
                 )
@@ -1518,7 +1672,7 @@ export function RadarDigestTab({
             </div>
           )}
 
-          <div className="ml-editor-grid">
+          <div className="row" style={{ gap: 16, flexWrap: "wrap" }}>
             <label className="row small" style={{ gap: 6 }}>
               <input
                 type="checkbox"
@@ -1528,6 +1682,18 @@ export function RadarDigestTab({
               />
               {t("Enable scheduled Feishu digest")}
             </label>
+            <label className="row small" style={{ gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={cfg.dm_reminders ?? true}
+                disabled={!data.can_configure}
+                onChange={(e) => setCfg({ ...cfg, dm_reminders: e.target.checked })}
+              />
+              {t("Also DM personal review reminders & suggestions")}
+            </label>
+          </div>
+
+          <div className="dispatch-digest-grid">
             <label className="stack" style={{ gap: 4 }}>
               <span className="small muted">{t("Cadence")}</span>
               <select
@@ -1540,12 +1706,12 @@ export function RadarDigestTab({
               </select>
             </label>
             <label className="stack" style={{ gap: 4 }}>
-              <span className="small muted">{t("Feishu group chat_id (optional; defaults to Webhook)")}</span>
+              <span className="small muted">{t("Feishu group chat_id (optional)")}</span>
               <input
                 value={cfg.chat_id}
                 disabled={!data.can_configure}
                 onChange={(e) => setCfg({ ...cfg, chat_id: e.target.value })}
-                placeholder="oc_..."
+                placeholder="oc_... (default: Webhook)"
               />
             </label>
             <label className="stack" style={{ gap: 4 }}>
@@ -1586,6 +1752,7 @@ export function RadarDigestTab({
                       chat_id: cfg.chat_id,
                       cadence: cfg.cadence,
                       alert_on_sla: cfg.alert_on_sla,
+                      dm_reminders: cfg.dm_reminders ?? true,
                       language: cfg.language ?? "zh",
                       reply_language: cfg.reply_language ?? "auto",
                     },

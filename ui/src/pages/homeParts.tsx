@@ -6,7 +6,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api, type AgentJob, type Me, type PrRow, type RepoRow, type ReviewStart } from "../api";
 import { useAgent } from "../agent";
 import { agentName, AgentPicker, reviewToast, useAgentChoice } from "../agentPicker";
-import { ErrorBox, prPath, Quality, Tier, timeOf, useAct, When } from "../components";
+import { ElapsedAge, ErrorBox, prPath, Quality, Tier, timeOf, useAct, When } from "../components";
 import { priorityRank, prKey, REVIEW_STATES } from "../data";
 import { useT } from "../i18n";
 import { Icon } from "../icons";
@@ -598,14 +598,24 @@ function HomePrRow({
       <input type="checkbox" checked={checked} onChange={onToggle} />
       <Tier tier={p.tier} />
       <span className="main">
-        <span className="home-pr-title-row">
-          <Link to={prPath(p.repo, p.number)} state={{ from: "home" }} className="t" style={{ color: "var(--text)" }} onClick={(e) => e.stopPropagation()}>
-            {p.title}
-          </Link>
-          <ProjectBadge pr={p} onClick={ml || cls ? pickProject : undefined} />
-        </span>
-        <span className="meta">
-          #{p.number} · <Person login={p.author} /> · <When at={p.updated_at} />
+        <Link to={prPath(p.repo, p.number)} state={{ from: "home" }} className="t" style={{ color: "var(--text)" }} onClick={(e) => e.stopPropagation()}>
+          {p.title}
+        </Link>
+        <span className="meta home-pr-meta">
+          <span>#{p.number}</span>
+          <span>·</span>
+          <Person login={p.author} />
+          {p.created_at && (
+            <>
+              <span>·</span>
+              <ElapsedAge at={p.created_at} />
+            </>
+          )}
+          <span>·</span>
+          <When at={p.updated_at} />
+          {(ml || cls) && (
+            <ProjectBadge pr={p} compact onClick={ml || cls ? pickProject : undefined} />
+          )}
         </span>
         {p.assignees.length > 0 && (
           <span className="meta">

@@ -74,6 +74,7 @@ from auto_maintainer.web.chat import (
     _chat_exclude_reviewer,
     _chat_run_ci,
 )
+from auto_maintainer.web.feishu_bot import handle_feishu_message
 
 REPO = "acme/widget"
 NOW = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
@@ -345,7 +346,7 @@ def test_court_workload_recommendations_radar_mydesk_and_cards() -> None:
         gaps_count=1,
     )
     assert d_card["header"]["template"] == "red"
-    assert "Task Center Digest" in d_card["header"]["title"]["content"]
+    assert "Daily Progress Digest" in d_card["header"]["title"]["content"]
 
     s_card = build_feishu_sla_alert_card(REPO, alerts)
     assert "SLA Radar Alert" in s_card["header"]["title"]["content"]
@@ -647,7 +648,7 @@ async def test_dispatch_store_web_api_plan_and_feishu_digest(tmp_path: Path) -> 
             assert lang_res.json()["digest_config"]["language"] == "zh"
             assert lang_res.json()["digest_config"]["reply_language"] == "zh"
             view3 = await cm.get(f"/api/repos/{REPO}/dispatch")
-            assert "PR 主线聚焦度" in view3.json()["digest_preview"]
+            assert "主线聚焦" in view3.json()["digest_preview"]
     finally:
         await h.close()
 
@@ -747,7 +748,7 @@ def test_module_affinity_and_reviewer_exclusion_and_localized_cards() -> None:
         gaps_count=0,
         language="zh",
     )
-    assert "任务中心进展简报" in zh_digest["header"]["title"]["content"]
+    assert "每日进展简报" in zh_digest["header"]["title"]["content"]
     zh_assign = build_feishu_assignment_card(
         REPO,
         kind="pr",
@@ -871,5 +872,402 @@ async def test_chat_assign_exclude_and_run_ci_are_permission_gated(
             "CI" in str(c[1].get("header", {}).get("title", {}).get("content", ""))
             for c in h.feishu.sent_cards
         )
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_feishu_bot_webhook_challenge_identity_and_permissions(
+    tmp_path: Path,
+) -> None:
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "labels": {"roles": {"ci_gate": "run-ci"}},
+            "policy": {"label.ci_gate": {"level": "propose"}},
+        },
+    )
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.forge.set_permission(REPO, "viewer1", Permission.READ)
+        h.forge.set_permission(REPO, "reviewer1", Permission.WRITE)
+        h.feishu.app_configured = True
+        h.feishu.webhook_configured = True
+        await h.service.a.secrets.set(
+            "FEISHU_VERIFICATION_TOKEN", "verify_tok_123", "maria"
+        )
+
+        pr = _pr(88, "feat: feishu bot ci", author="contrib")
+        h.forge.prs[(REPO, 88)] = pr
+        await h.store.save_snapshot(pr)
+
+        # Bind maria & reviewer1 via open_id, viewer1 via Feishu email
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(
+                repo=REPO, login="reviewer1", feishu_open_id="ou_reviewer1"
+            )
+        )
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(
+                repo=REPO, login="viewer1", feishu_open_id="viewer1@company.com"
+            )
+        )
+        h.feishu.user_info["ou_viewer1"] = {
+            "open_id": "ou_viewer1",
+            "email": "viewer1@company.com",
+            "name": "Viewer One",
+        }
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            # Wrong token rejected with 403
+            bad = await client.post(
+                "/webhooks/feishu",
+                json={"type": "url_verification", "challenge": "abc", "token": "wrong"},
+            )
+            assert bad.status_code == 403
+
+            # Valid URL verification challenge succeeds without CSRF cookie
+            ok = await client.post(
+                "/webhooks/feishu",
+                json={
+                    "type": "url_verification",
+                    "challenge": "chal_xyz",
+                    "token": "verify_tok_123",
+                },
+            )
+            assert ok.status_code == 200
+            assert ok.json() == {"challenge": "chal_xyz"}
+
+        # 1. Unbound Feishu user gets guidance card and zero state changes
+        res_unbound = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_unbound",
+            chat_id="oc_grp",
+            sender_open_id="ou_stranger",
+            text="把 PR #88 分配给 @alice",
+        )
+        assert res_unbound["bound"] is False
+        assert h.feishu.replied_messages[-1][0] == "om_unbound"
+        assert await h.store.list_assignees(REPO, 88) == []
+
+        # Scripted chat response asking to assign PR #88 and run CI
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "reply": "好的，我来为你处理 PR #88。",
+                    "proposals": [
+                        {
+                            "kind": "assign",
+                            "repo": REPO,
+                            "number": 88,
+                            "logins": ["alice"],
+                            "assign_role": "reviewer",
+                        },
+                        {
+                            "kind": "run_ci",
+                            "repo": REPO,
+                            "number": 88,
+                            "notify_feishu": True,
+                        },
+                    ],
+                },
+            ),
+        )
+
+        # 2. Bound viewer1 (matched via email, Role.VIEWER) is blocked before agent runs
+        res_viewer = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_viewer",
+            chat_id="oc_grp",
+            sender_open_id="ou_viewer1",
+            text="把 PR #88 分配给 @alice 并调度 CI",
+        )
+        assert res_viewer["bound"] is True
+        assert res_viewer["ok"] is False
+        assert res_viewer["reason"] == "no discuss grant"
+        assert await h.store.list_assignees(REPO, 88) == []
+
+        # 3. Bound reviewer1 (Role.REVIEWER, has discuss but no pr.assign / merge.schedule)
+        #    can chat, yet is strictly refused on assign & run_ci
+        res_rev = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_reviewer",
+            chat_id="oc_grp",
+            sender_open_id="ou_reviewer1",
+            text="把 PR #88 分配给 @alice 并调度 CI",
+        )
+        assert res_rev["bound"] is True
+        assert res_rev["ok"] is True
+        assert await h.store.list_assignees(REPO, 88) == []
+        assert res_rev["proposals"] == []
+        assert any("Permission denied" in n for n in res_rev["notes"])
+
+        # 4. Bound maintainer maria succeeds: assigns PR #88, proposes CI, replies in Feishu
+        res_maint = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_maria",
+            chat_id="oc_grp",
+            sender_open_id="ou_maria",
+            text="@auto-maintainer 把 PR #88 分配给 @alice 并通知可以调度 CI",
+        )
+        assert res_maint["ok"] is True
+        assert res_maint["login"] == "maria"
+        assert len(res_maint["proposals"]) == 1
+        got = await h.store.list_assignees(REPO, 88)
+        assert len(got) == 1 and got[0].login == "alice"
+        assert h.feishu.replied_messages[-1][0] == "om_maria"
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_feishu_bot_full_parity_merge_schedule_binding_group_sync_and_dms(
+    tmp_path: Path,
+) -> None:
+    """Covers:
+    1. Feishu group member auto-sync (email prefix + unique display name)
+    2. First-chat secure GitHub self-binding via one-time link (prevents spoofing)
+    3. Full-parity multi-turn Feishu DM (schedule_merge + preference + configure + improve)
+    4. Permission enforcement on schedule_merge for non-privileged users
+    5. Concise person-assigned Daily Digest + proactive personal review DM reminders
+    """
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "merge": {"enabled": True, "arming": {"who": "write"}},
+        },
+    )
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.forge.set_permission(REPO, "alice", Permission.WRITE)
+        h.forge.set_permission(REPO, "bob", Permission.WRITE)
+        h.feishu.app_configured = True
+        h.feishu.webhook_configured = True
+        h.service.settings.base_url = "https://am.example.com"
+        h.service.settings.code_repo = REPO
+
+        pr = _pr(91, "feat: add merge schedule chat", author="contrib")
+        h.forge.prs[(REPO, 91)] = pr
+        await h.store.save_snapshot(pr)
+        await h.store.add_assignee(
+            PrAssignee(repo=REPO, number=91, login="alice", role="reviewer", by="maria")
+        )
+        await h.store.add_assignee(
+            PrAssignee(repo=REPO, number=91, login="bob", role="owner", by="maria")
+        )
+        await h.store.set_alias(
+            PersonAlias(login="bob", alias="Bob Lin", set_by="maria")
+        )
+
+        # Seed Feishu group members: alice matches via email prefix, bob via unique alias
+        h.feishu.chat_members["oc_team"] = [
+            {"open_id": "ou_alice", "name": "Alice Wang"},
+            {"open_id": "ou_bob", "name": "Bob Lin"},
+            {"open_id": "ou_unknown", "name": "External Guest"},
+        ]
+        h.feishu.user_info["ou_alice"] = {
+            "open_id": "ou_alice",
+            "email": "alice@company.com",
+            "name": "Alice Wang",
+        }
+        h.feishu.user_info["ou_bob"] = {
+            "open_id": "ou_bob",
+            "email": "bl@company.com",
+            "name": "Bob Lin",
+        }
+        h.feishu.user_info["ou_maria"] = {
+            "open_id": "ou_maria",
+            "email": "maria.dev@company.com",
+            "name": "Maria",
+        }
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+
+        # 1. Maintainer syncs Feishu group members; non-maintainer refused
+        async with _client(app, "alice") as c_alice:
+            deny = await c_alice.post(
+                f"/api/repos/{REPO}/dispatch/feishu-sync-members",
+                json={"chat_id": "oc_team"},
+            )
+            assert deny.status_code == 403
+
+        async with _client(app, "maria") as c_maria:
+            sync_r = await c_maria.post(
+                f"/api/repos/{REPO}/dispatch/feishu-sync-members",
+                json={"chat_id": "oc_team"},
+            )
+            assert sync_r.status_code == 200, sync_r.text
+            sdata = sync_r.json()
+            matched_logins = {m["login"] for m in sdata["matched"]}
+            assert matched_logins == {"alice", "bob"}
+            assert len(sdata["unmatched"]) == 1
+
+        # 2. First-chat self-binding for maria via Feishu DM
+        res_bind_ask = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_bind_1",
+            chat_id="oc_dm_maria",
+            sender_open_id="ou_maria",
+            text="绑定 maria",
+            chat_type="p2p",
+        )
+        assert res_bind_ask["bound"] is False
+        tok = res_bind_ask["bind_token"]
+        assert tok
+
+        # Unauthenticated POST cannot hijack binding
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as anon:
+            r_anon = await anon.post(f"/feishu/bind/{tok}")
+            assert r_anon.status_code == 401
+
+        # Signed-in maria views and confirms one-time bind link
+        async with _client(app, "maria") as c_maria:
+            page = await c_maria.get(f"/feishu/bind/{tok}")
+            assert page.status_code == 200
+            assert "@maria" in page.text
+            conf = await c_maria.post(f"/feishu/bind/{tok}")
+            assert conf.status_code == 200
+            assert "绑定成功" in conf.text
+            # One-time token is consumed
+            reuse = await c_maria.post(f"/feishu/bind/{tok}")
+            assert reuse.status_code == 410
+
+        assert any(dest == "ou_maria" for dest, _ in h.feishu.sent_user_cards)
+
+        # 3. Bound reviewer alice (no merge.schedule grant) is refused on schedule_merge
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "reply": "尝试调度 PR #91 合并。",
+                    "proposals": [
+                        {
+                            "kind": "schedule_merge",
+                            "repo": REPO,
+                            "number": 91,
+                            "merge_op": "arm",
+                            "force": True,
+                        }
+                    ],
+                },
+            ),
+        )
+        res_alice = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_alice_merge",
+            chat_id="oc_dm_alice",
+            sender_open_id="ou_alice",
+            text="把 PR #91 加入合并队列",
+            chat_type="p2p",
+        )
+        assert res_alice["ok"] is True
+        assert any("Permission denied" in n for n in res_alice["notes"])
+        assert await h.store.get_arm(REPO, 91) is None
+
+        # 4. Bound maintainer maria in 1-on-1 DM has full parity:
+        #    schedule_merge + preference + improve request persisted in a ChatThread
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "reply": "已为你把 #91 加入合并队列、记住偏好，并创建系统改进请求卡片。",
+                    "proposals": [
+                        {
+                            "kind": "schedule_merge",
+                            "repo": REPO,
+                            "number": 91,
+                            "merge_op": "arm",
+                            "force": True,
+                        },
+                        {
+                            "kind": "preference",
+                            "lesson": "回答时先给结论再展开细节",
+                            "about": "conversations",
+                        },
+                        {
+                            "kind": "improve",
+                            "request": "在首页增加按作者过滤 PR 的快捷按钮",
+                        },
+                    ],
+                },
+            ),
+        )
+        res_maria = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_maria_dm",
+            chat_id="oc_dm_maria",
+            sender_open_id="ou_maria",
+            text="把 PR #91 强制加入合并队列，记住回答先给结论，并提一个首页按作者筛选的改进",
+            chat_type="p2p",
+        )
+        assert res_maria["ok"] is True
+        assert res_maria["login"] == "maria"
+        assert res_maria["thread_id"] == "feishu_p2p_oc_dm_maria"
+        arm = await h.store.get_arm(REPO, 91)
+        assert arm is not None and arm.armed_by == "maria"
+        assert len(res_maria["requests"]) == 1
+        assert res_maria["requests"][0]["kind"] == "improve"
+        msgs = await h.store.list_messages(res_maria["thread_id"])
+        assert len(msgs) == 2 and msgs[1].requests[0].kind == "improve"
+        assert "/chat?thread=feishu_p2p_oc_dm_maria" in res_maria["reply"]
+
+        # 5. Concise person-assigned Daily Digest + proactive personal DM reminders
+        h.feishu.sent_cards.clear()
+        h.feishu.sent_user_cards.clear()
+        async with _client(app, "maria") as c_maria:
+            await c_maria.put(
+                f"/api/repos/{REPO}/dispatch/digest-config",
+                json={
+                    "enabled": True,
+                    "chat_id": "oc_team",
+                    "cadence": "daily",
+                    "alert_on_sla": False,
+                    "dm_reminders": True,
+                    "language": "zh",
+                    "reply_language": "auto",
+                },
+            )
+            send_r = await c_maria.post(
+                f"/api/repos/{REPO}/dispatch/send-digest",
+                json={"kind": "digest"},
+            )
+            assert send_r.status_code == 200, send_r.text
+            sres = send_r.json()
+            assert sres["sent"] is True
+            assert sres["dms_sent"] >= 1
+            digest_md = h.feishu.sent_cards[-1][1]["elements"][0]["content"]
+            assert "今日优先行动（指定到人）" in digest_md
+            assert "@alice" in digest_md
+            assert "#91" in digest_md
+            # Alice received proactive personal DM card with review reminder & quick reply hint
+            alice_dms = [
+                card for dest, card in h.feishu.sent_user_cards if dest == "ou_alice"
+            ]
+            assert len(alice_dms) == 1
+            dm_md = alice_dms[0]["elements"][0]["content"]
+            assert "#91" in dm_md
+            assert "直接回复我操作" in dm_md
     finally:
         await h.close()
