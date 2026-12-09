@@ -1420,6 +1420,15 @@ class SqliteStore:
         )
         return _many(ChatThread, await self._fetch(stmt))
 
+    async def list_group_threads(self, limit: int = 100) -> list[ChatThread]:
+        stmt = (
+            select(m.chat_threads.c.data)
+            .where(func.json_extract(m.chat_threads.c.data, "$.kind") == "group")
+            .order_by(m.chat_threads.c.created_at.desc())
+            .limit(limit)
+        )
+        return _many(ChatThread, await self._fetch(stmt))
+
     async def answering_threads(self) -> list[ChatThread]:
         rows = await self._fetch(
             select(m.chat_threads.c.data).where(

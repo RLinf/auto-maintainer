@@ -3883,6 +3883,17 @@ const zh: Record<string, string> = {
   "Could not render Mermaid diagram.": "无法渲染 Mermaid 图表。",
   "Feishu": "飞书",
   "Detected groups": "已识别飞书群",
+  "Group chat": "群聊",
+  "Group chats": "群聊",
+  "New group chat": "新建群聊",
+  "My conversations": "我的对话",
+  "Feishu two-way sync": "飞书双向同步",
+  "Shared context across members · every turn runs strictly under the current speaker's own permissions.": "多人共享上下文 · 每轮严格按当前发言人自己的权限执行。",
+  "Group member": "群成员",
+  "Ambient group chat": "群内讨论",
+  "Group chat name (e.g. RLinf Release Room)": "群聊名称（例如：RLinf 发布协同群）",
+  "Optional Feishu group chat_id (oc_...)": "可选：关联飞书群 chat_id（oc_...）",
+  "Create group": "创建群聊",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

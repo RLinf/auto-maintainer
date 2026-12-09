@@ -405,6 +405,7 @@ export function Conversation({
     queryKey: ["chat", "messages", threadId],
     queryFn: () => api.get<ChatMessage[]>(`/api/chat/threads/${threadId}/messages`),
     enabled: !!threadId,
+    refetchInterval: thread?.kind === "group" ? 5000 : false,
   });
   const proposals = useProposals();
   const byAction = new Map((proposals.data ?? []).map((p) => [p.action_id, p]));
@@ -593,6 +594,29 @@ export function Conversation({
   return (
     <>
       <div className="agent-body" ref={body}>
+        {thread?.kind === "group" && (
+          <div
+            className="row small muted"
+            style={{
+              gap: 8,
+              flexWrap: "wrap",
+              padding: "8px 10px",
+              borderRadius: 8,
+              background: "var(--surface-2, rgba(127,127,127,0.08))",
+              marginBottom: 8,
+            }}
+          >
+            <span className="pill">{t("Group chat")}</span>
+            {thread.feishu_chat_id && (
+              <span className="pill status-ok" title={thread.feishu_chat_id}>
+                {t("Feishu two-way sync")}
+              </span>
+            )}
+            <span>
+              {t("Shared context across members · every turn runs strictly under the current speaker's own permissions.")}
+            </span>
+          </div>
+        )}
         {!list.length && !showPending && (
           <div className="agent-welcome">
             <strong>{t("Ask about")} {context.label}</strong>
@@ -601,15 +625,38 @@ export function Conversation({
             </span>
           </div>
         )}
-        {list.map((m) => (
+        {list.map((m) => {
+          const speakerLabel =
+            m.role === "user" && (thread?.kind === "group" || m.author || m.author_name || m.passive)
+              ? [
+                  m.author ? `@${m.author}` : m.author_name || t("Group member"),
+                  m.source === "feishu" ? t("Feishu") : m.source === "web" ? "Web" : "",
+                  m.passive ? t("Ambient group chat") : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+              : undefined;
+          return (
           <Fragment key={m.id}>
             {m.error ? (
               <ErrorBox error={m.text} />
+            ) : m.passive ? (
+              <div
+                className="small muted"
+                style={{
+                  padding: "6px 10px",
+                  borderLeft: "2px solid var(--line, rgba(127,127,127,0.3))",
+                  margin: "2px 0",
+                }}
+              >
+                <div style={{ fontWeight: 520, marginBottom: 2 }}>{speakerLabel}</div>
+                <div style={{ whiteSpace: "pre-wrap" }}>{m.text}</div>
+              </div>
             ) : (
               <MessageBubble
                 role={m.role === "user" ? "user" : "assistant"}
                 text={m.text}
-                meta={m.role !== "user" && m.runtime ? agentName(m.runtime) : undefined}
+                meta={m.role === "user" ? speakerLabel : m.runtime ? agentName(m.runtime) : undefined}
               >
                 {m.role === "user" ? (
                   <>
@@ -645,7 +692,8 @@ export function Conversation({
               );
             })}
           </Fragment>
-        ))}
+          );
+        })}
         {showPending && pending && (
           <MessageBubble role="user" text={pending.message}>
             {pending.message}

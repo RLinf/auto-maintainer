@@ -682,17 +682,20 @@ async def test_feishu_group_strict_bot_mention_and_private_bind_dm(
         assert res["bound"] is False
         tok = res["bind_token"]
         # Private DM to ou_newbie carries the bind link
-        assert len(h.feishu.sent_user_cards) == 1
-        dm_dest, dm_card = h.feishu.sent_user_cards[0]
-        assert dm_dest == "ou_newbie"
-        assert f"/feishu/bind/{tok}" in json.dumps(dm_card, ensure_ascii=False)
-        # Group reply contains ZERO bind token or URL!
-        assert len(h.feishu.replied_messages) == 1
-        _, grp_card = h.feishu.replied_messages[0]
-        grp_json = json.dumps(grp_card, ensure_ascii=False)
-        assert tok not in grp_json
-        assert "/feishu/bind/" not in grp_json
-        assert "私聊" in grp_json
+        assert any(
+            dest == "ou_newbie"
+            and f"/feishu/bind/{tok}" in json.dumps(card, ensure_ascii=False)
+            for dest, card in h.feishu.sent_user_cards
+        )
+        # Group replies NEVER contain any bind token or /feishu/bind/ URL!
+        assert len(h.feishu.replied_messages) >= 1
+        for _, grp_card in h.feishu.replied_messages:
+            grp_json = json.dumps(grp_card, ensure_ascii=False)
+            assert tok not in grp_json
+            assert "/feishu/bind/" not in grp_json
+        assert "私聊" in json.dumps(
+            h.feishu.replied_messages[-1][1], ensure_ascii=False
+        )
     finally:
         await h.close()
 
@@ -822,5 +825,216 @@ async def test_feishu_chat_bind_identity_and_alias_service_maintainer_only(
         aliases = {a.login: a.alias for a in await h.store.list_aliases()}
         assert aliases["panhe"] == "潘鹤"
         assert aliases["YangKe1427"] == "杨轲"
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_shared_group_chat_system_with_strict_permission_isolation(
+    tmp_path: Path,
+) -> None:
+    """Real group chat system:
+    1. Unmentioned Feishu group messages are silently recorded (0 LLM calls, secrets redacted).
+    2. All group members share ONE group room thread (`feishu_grp_<chat_id>`), visible on Web.
+    3. Different speakers NEVER share/resume each other's CLI session and NEVER inherit
+       permissions from the room creator or previous speaker.
+    4. Group ChatRequests track `requested_by`, so another non-owner cannot approve them.
+    5. Web replies in a Feishu-linked group room mirror back to the Feishu group."""
+    import asyncio
+    import json
+
+    h = await Harness.create(tmp_path)
+    try:
+        code_repo = "acme/auto-maintainer"
+        h.service.settings.owner = "maria"
+        h.service.settings.code_repo = code_repo
+        h.service.settings.base_url = "https://am.example.com"
+        h.forge.set_permission(code_repo, "maria", Permission.ADMIN)
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.forge.set_permission(REPO, "alice", Permission.WRITE)
+        h.forge.set_permission(REPO, "bob", Permission.WRITE)
+        h.feishu.app_configured = True
+        h.feishu.bot_open_id = "ou_am_bot"
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="alice", feishu_open_id="ou_alice")
+        )
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="bob", feishu_open_id="ou_bob")
+        )
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+
+        # 1. Silent passive group message from alice (no @bot) -> 0 LLM calls, 0 replies,
+        # stored passively with secrets redacted.
+        seen_tasks: list[Any] = []
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: (
+                seen_tasks.append(task),
+                AgentResult(
+                    runtime="fake",
+                    ok=True,
+                    session_id=f"sess_{task.requested_by}",
+                    structured={"reply": f"回复 @{task.requested_by}"},
+                ),
+            )[1],
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            wh = await client.post(
+                "/webhooks/feishu",
+                json={
+                    "header": {
+                        "event_id": "evt_passive_1",
+                        "event_type": "im.message.receive_v1",
+                    },
+                    "event": {
+                        "sender": {
+                            "sender_type": "user",
+                            "sender_id": {"open_id": "ou_alice"},
+                        },
+                        "message": {
+                            "message_id": "om_passive_1",
+                            "chat_id": "oc_shared_team",
+                            "chat_type": "group",
+                            "message_type": "text",
+                            "content": json.dumps(
+                                {
+                                    "text": "大家讨论下 v0.2 发布计划，别泄露 ghp_abcdefghijklmnopqrstuvwxyz1234567890"
+                                }
+                            ),
+                            "mentions": [],
+                        },
+                    },
+                },
+            )
+            assert wh.status_code == 200
+            assert wh.json().get("ignored") == "group message without bot mention"
+        await asyncio.sleep(0.05)
+        assert seen_tasks == []
+        assert h.feishu.replied_messages == []
+
+        tid = "feishu_grp_oc_shared_team"
+        msgs0 = await h.store.list_messages(tid)
+        assert len(msgs0) == 1
+        assert msgs0[0].passive is True
+        assert msgs0[0].author == "alice"
+        assert "v0.2 发布计划" in msgs0[0].text
+        assert "ghp_abcdefghijklmnopqrstuvwxyz1234567890" not in msgs0[0].text
+
+        # 2. maria (service owner) @s bot in the SAME group -> sees alice's passive context!
+        r_maria = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_grp_maria",
+            chat_id="oc_shared_team",
+            sender_open_id="ou_maria",
+            text="结合刚才讨论帮我总结下",
+            chat_type="group",
+        )
+        assert r_maria["ok"] is True
+        assert r_maria["thread_id"] == tid
+        assert len(seen_tasks) == 1
+        assert seen_tasks[-1].requested_by == "maria"
+        assert "[group chat - @alice]:" in seen_tasks[-1].prompt
+        assert "v0.2 发布计划" in seen_tasks[-1].prompt
+
+        # 3. bob (non-service-maintainer) speaks next in the SAME shared group room!
+        # Must share context, NEVER resume maria's CLI session, and be denied bind_feishu!
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: (
+                seen_tasks.append(task),
+                AgentResult(
+                    runtime="fake",
+                    ok=True,
+                    session_id="sess_bob",
+                    structured={
+                        "reply": "好的，尝试处理。",
+                        "proposals": [
+                            {
+                                "kind": "bind_feishu",
+                                "logins": ["victim"],
+                                "feishu_name": "某人",
+                                "feishu_open_id": "ou_victim",
+                            },
+                            {
+                                "kind": "improve",
+                                "request": "Bob 的改进提议",
+                            },
+                        ],
+                    },
+                ),
+            )[1],
+        )
+        r_bob = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_grp_bob",
+            chat_id="oc_shared_team",
+            sender_open_id="ou_bob",
+            text="帮我绑定一下某人，再提个改进",
+            chat_type="group",
+        )
+        assert r_bob["ok"] is True
+        assert r_bob["thread_id"] == tid
+        bob_task = seen_tasks[-1]
+        assert bob_task.requested_by == "bob"
+        assert bob_task.resume_session is None  # NEVER resumes maria's CLI session!
+        assert "user (@maria):" in bob_task.prompt  # Shared group context preserved!
+        assert any("Permission denied" in n for n in r_bob.get("notes", []))
+        assert len(r_bob["requests"]) == 1
+        bob_req_id = r_bob["requests"][0]["id"]
+        assert r_bob["requests"][0]["requested_by"] == "bob"
+
+        # 4. Third user alice (non-owner) CANNOT approve bob's improve request card!
+        async with _client(app, "alice") as c_alice:
+            deny_approve = await c_alice.post(
+                f"/api/chat/threads/{tid}/requests/{bob_req_id}/approve"
+            )
+            assert deny_approve.status_code in (403, 404)
+
+            # Both alice and maria can see the shared group room on Web /api/chat/threads!
+            tlist = await c_alice.get("/api/chat/threads")
+            assert tlist.status_code == 200
+            assert any(th["id"] == tid and th["kind"] == "group" for th in tlist.json())
+            mlist = await c_alice.get(f"/api/chat/threads/{tid}/messages")
+            assert mlist.status_code == 200
+            assert len(mlist.json()) >= 5
+
+        # 5. Web message in Feishu-linked group room mirrors the reply back to Feishu group!
+        h.feishu.sent_cards.clear()
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: (
+                seen_tasks.append(task),
+                AgentResult(
+                    runtime="fake",
+                    ok=True,
+                    structured={"reply": "网页端群聊已同步回飞书群！"},
+                ),
+            )[1],
+        )
+        async with _client(app, "maria") as c_maria:
+            post_web = await c_maria.post(
+                f"/api/chat/threads/{tid}/messages",
+                json={"text": "从网页群聊同步一条进展"},
+            )
+            assert post_web.status_code == 200, post_web.text
+        # Wait briefly for background _run_turn to finish and mirror to Feishu
+        for _ in range(40):
+            if h.feishu.sent_cards:
+                break
+            await asyncio.sleep(0.05)
+        assert len(h.feishu.sent_cards) == 1
+        mirrored_cid, mirrored_card = h.feishu.sent_cards[0]
+        assert mirrored_cid == "oc_shared_team"
+        assert "网页端群聊已同步回飞书群" in json.dumps(
+            mirrored_card, ensure_ascii=False
+        )
+        assert "@maria" in json.dumps(mirrored_card, ensure_ascii=False)
     finally:
         await h.close()

@@ -1762,6 +1762,10 @@ export interface AuditEntry {
 export interface ChatThread {
   id: string;
   owner: string;
+  kind?: "direct" | "group";
+  feishu_chat_id?: string | null;
+  last_speaker?: string | null;
+  members?: string[];
   title: string;
   repo: string | null;
   runtime: string | null;
@@ -1787,6 +1791,9 @@ export interface ChatMessage {
   text: string;
   /** Who wrote a user message, in a conversation several people share. */
   author?: string | null;
+  author_name?: string | null;
+  source?: "web" | "feishu" | null;
+  passive?: boolean;
   /** Files attached to a user message. */
   attachments?: ChatAttachment[];
   proposals: string[];

@@ -317,6 +317,19 @@ class CiObservation(BaseModel):
 
 class ChatThread(BaseModel):
     owner: str
+    kind: Literal["direct", "group"] = "direct"
+    """``direct`` is private to ``owner``; ``group`` is a shared multi-user room
+    where every turn runs strictly under the current speaker's own permissions."""
+    feishu_chat_id: str | None = None
+    """When linked to a Feishu group (``oc_...``), Feishu group messages share this
+    room and Web replies mirror back to that Feishu group."""
+    last_speaker: str | None = None
+    """Login of whoever ran the previous agent turn in this thread; group rooms only
+    resume a CLI session when the same speaker speaks again, preventing cross-user
+    session/data leakage."""
+    members: list[str] = Field(default_factory=list)
+    """Optional explicit member allowlist for a group room; empty means anyone with
+    access to ``repo`` (or any served repo when ``repo`` is unset) may participate."""
     title: str = ""
     repo: str | None = None
     number: int | None = None
@@ -359,6 +372,9 @@ class ChatRequest(BaseModel):
     kind: Literal["improve", "add_repo"]
     text: str
     """The request for ``improve``; the ``owner/name`` for ``add_repo``."""
+    requested_by: str | None = None
+    """Login of the speaker who proposed this request (for group rooms where multiple
+    people share one thread)."""
     state: Literal["pending", "approved", "declined"] = "pending"
     decided_by: str | None = None
     job: str | None = None
@@ -386,6 +402,13 @@ class ChatMessage(BaseModel):
     text: str
     author: str | None = None
     """Who wrote a ``user`` message, in a conversation several people share."""
+    author_name: str | None = None
+    """Optional display name for a ``user`` message (e.g., Feishu member name)."""
+    source: Literal["web", "feishu"] | None = None
+    """Where the message originated (Web dashboard or Feishu)."""
+    passive: bool = False
+    """True for unmentioned Feishu group messages recorded silently as ambient
+    shared context without invoking an agent."""
     attachments: list[ChatAttachment] = Field(default_factory=list)
     """Files attached to a ``user`` message."""
     proposals: list[str] = Field(default_factory=list)
