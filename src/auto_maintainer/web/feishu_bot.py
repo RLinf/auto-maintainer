@@ -1958,7 +1958,7 @@ async def handle_feishu_message(
                 "exclude_reviewer (exclude/re-enable members in review recommendations — maintainer-gated), "
                 "bind_feishu (service owner/admin ONLY: bind a Feishu member to a GitHub login across all active repos and auto-save their Chinese/display name as a PersonAlias; pass logins=['<gh>'], feishu_name='<name>', and feishu_open_id='ou_...' from the mentioned users list when @mentioned; emit one proposal per person for batch requests), "
                 "run_ci (schedule/start CI on an open PR and optionally notify Feishu — proposes an approval card), "
-                "review / evaluate / change (code change or new PR via agent, never pushed without approval) / governance (edit People record), "
+                "review / fix_ci (fix failing CI checks on an open PR using the dedicated Fix CI workflow — produces a diff for the user to approve before pushing) / evaluate / change (code change or new PR via agent, never pushed without approval) / governance (edit People record), "
                 "configure (draft repository profile or service settings YAML diff for approval), "
                 "lesson (repository rule) / preference (personal note), "
                 "add_repo (onboard a repository — waits on a request card), "
@@ -2016,7 +2016,9 @@ async def handle_feishu_message(
                 untrusted(
                     "feishu.history",
                     "\n".join(
-                        _format_history_message(service, thread.id, m)
+                        _format_history_message(
+                            service, thread.id, m, is_group=is_group_thread
+                        )
                         for m in recent_history
                     ),
                     24_000,
@@ -2029,12 +2031,12 @@ async def handle_feishu_message(
         workdir = service.settings.scratch_dir / "feishu-chat" / thread.id
         workdir.mkdir(parents=True, exist_ok=True)
         run_id = new_id("feishu")
-        route, resume = await turn_route(service, user.login, thread, base_route)
         # Group security invariant: NEVER resume a CLI session across different speakers
         same_speaker = (not is_group_thread) or (
             bool(thread.last_speaker)
             and thread.last_speaker.lower() == user.login.lower()
         )
+        route, resume = await turn_route(service, user.login, thread, base_route)
         effective_resume = resume if (thread.session and same_speaker) else None
         token, door_env = await open_door(door, user.login)
         try:

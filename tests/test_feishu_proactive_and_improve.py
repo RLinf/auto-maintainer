@@ -1338,3 +1338,126 @@ async def test_feishu_bot_reads_feishu_docs_via_prefetch_and_records_door(
             door.revoke(tok)
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_proposal_coerces_string_numbers_starts_fix_ci_and_unstick_group(
+    tmp_path: Path,
+) -> None:
+    """ProposedAction coerces string numbers (MiniMax quirk), starts kind=fix_ci
+    from Feishu chat, and group/Feishu rooms recover from stale fallback runtimes."""
+    from auto_maintainer.domain.profile import Route
+    from auto_maintainer.domain.snapshot import CheckRun
+    from auto_maintainer.web.chat import ChatAnswer, turn_route
+
+    # 1. Schema allows string or integer and coerces string numbers cleanly
+    ans = ChatAnswer.model_validate(
+        {
+            "reply": "ok",
+            "proposals": [
+                {
+                    "kind": "fix_ci",
+                    "repo": REPO,
+                    "number": "1916",
+                    "run_id": "999",
+                    "numbers": ["1916", "#2051"],
+                    "jobs": ["unit-tests"],
+                }
+            ],
+        }
+    )
+    assert ans.proposals[0].number == 1916
+    assert ans.proposals[0].run_id == 999
+    assert ans.proposals[0].numbers == [1916, 2051]
+
+    # 2. End-to-end Feishu chat -> kind=fix_ci with string "1916" starts fix_ci job
+    h = await Harness.create(tmp_path)
+    try:
+        h.service.settings.owner = "maria"
+        h.service.info.owner = "maria"
+        h.service.settings.base_url = "https://am.example.com"
+        h.service.info.base_url = "https://am.example.com"
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+        h.feishu.bot_open_id = "ou_bot"
+
+        pr = make_pr(
+            REPO,
+            1916,
+            title="feat(cli): add unified CLI",
+            author="maria",
+            checks=[
+                CheckRun(
+                    id=501,
+                    name="unit-tests",
+                    status="completed",
+                    conclusion="failure",
+                    summary="test failed",
+                )
+            ],
+        )
+        h.forge.prs[(REPO, 1916)] = pr
+        await h.store.save_snapshot(pr)
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "reply": "好的，正在为 #1916 启动 Fix CI。",
+                    "proposals": [
+                        {
+                            "kind": "fix_ci",
+                            "repo": REPO,
+                            "number": "1916",
+                            "jobs": ["unit-tests"],
+                        }
+                    ],
+                },
+            ),
+        )
+        res = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_fix_ci_1",
+            chat_id="oc_group_fixci",
+            sender_open_id="ou_maria",
+            text="修复1916的ci",
+            chat_type="group",
+        )
+        assert res["ok"] is True
+        assert len(res["jobs"]) == 1
+        assert any("Started Fix CI" in n for n in res["notes"])
+
+        # 3. Perpetual group room drops stale fallback runtime when speaker changes
+        #    or preferred agent is healthy again
+        from auto_maintainer.domain.records import ChatThread
+
+        grp_thread = ChatThread(
+            id="feishu_grp_oc_test",
+            owner="maria",
+            kind="group",
+            feishu_chat_id="oc_test",
+            runtime="claude-code",
+            session="sess_stale_minimax",
+            last_speaker="maria",
+        )
+        base_route = Route(primary="antigravity", fallback=["claude-code"])
+        # Different speaker never inherits previous speaker's fallback runtime
+        r_bob, res_bob = await turn_route(h.service, "bob", grp_thread, base_route)
+        assert r_bob.primary == "antigravity"
+        assert res_bob is None
+        # Same speaker in a perpetual Feishu/group room also recovers to preferred
+        # ready agent instead of staying stuck on a temporary fallback runtime
+        r_maria, res_maria = await turn_route(
+            h.service, "maria", grp_thread, base_route
+        )
+        assert r_maria.primary == "antigravity"
+        assert res_maria is None
+    finally:
+        await h.close()

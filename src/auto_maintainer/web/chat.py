@@ -37,7 +37,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ..domain.access import Grant
 from ..domain.actions import (
@@ -124,6 +124,7 @@ from ..domain.settings import (
 )
 from ..domain.snapshot import PrState
 from ..playbooks.ci_automation import load_prior_failure
+from ..playbooks.ci_doctor import failing_checks
 from ..playbooks.dispatch_plan import load_digest_config
 from ..playbooks.person_notes import (
     add_note,
@@ -322,7 +323,9 @@ def _human_size(size: int) -> str:
     return f"{size / (1024 * 1024):.1f} MB"
 
 
-def _format_history_message(service: Any, thread_id: str, m: ChatMessage) -> str:
+def _format_history_message(
+    service: Any, thread_id: str, m: ChatMessage, *, is_group: bool = False
+) -> str:
     """Format one message for the prompt's history block, listing any attached files."""
     if m.role == "user":
         who = (
@@ -334,7 +337,7 @@ def _format_history_message(service: Any, thread_id: str, m: ChatMessage) -> str
         )
         if m.passive:
             prefix = f"[group chat - {who or 'member'}]"
-        elif who:
+        elif is_group and who:
             prefix = f"user ({who})"
         else:
             prefix = "user"
@@ -653,7 +656,6 @@ async def turn_route(
     when the user switched agents. Under automatic routing, an established session
     remains sticky on ``thread.runtime`` while that runtime is ready, even if another
     agent's circuit breaker has cooled down."""
-    del login
     if thread.agent:
         effective = thread.agent
         check_agent(service, effective)
@@ -666,6 +668,24 @@ async def turn_route(
         return route.model_copy(
             update={"primary": effective, "fallback": [], "model": model}
         ), resume
+    # Group rooms never inherit a previous speaker's CLI session or fallback runtime.
+    if thread.kind == "group":
+        same_speaker = bool(thread.last_speaker) and (
+            thread.last_speaker.lower() == (login or "").lower()
+        )
+        if not same_speaker:
+            return route, None
+    # In perpetual rooms (group chats or Feishu threads without a "New Thread" button),
+    # if the speaker's preferred agent is healthy again, switch back instead of staying
+    # permanently stuck on a temporary fallback runtime.
+    if (
+        (thread.kind == "group" or thread.id.startswith("feishu_"))
+        and thread.runtime
+        and thread.session
+    ):
+        preferred = await service.runs_on_for(route, login, str(TaskKind.CHAT))
+        if preferred and preferred != thread.runtime and service.agent_ready(preferred):
+            return route, None
     resume = thread.session
     if not resume or not thread.runtime or not service.agent_ready(thread.runtime):
         return route, None
@@ -757,6 +777,23 @@ def keep_session(thread: ChatThread, result: AgentResult) -> None:
     thread.runtime = result.runtime
 
 
+def _coerce_opt_int(val: Any) -> int | None:
+    """Coerce integer fields that some model gateways (e.g. MiniMax) emit as strings."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip().lstrip("#").strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError as exc:
+            raise ValueError(f"expected integer, got {val!r}") from exc
+    raise ValueError(f"expected integer, got {val!r}")
+
+
 class ProposedAction(BaseModel):
     kind: Literal[
         "label",
@@ -767,6 +804,7 @@ class ProposedAction(BaseModel):
         "close",
         "review",
         "change",
+        "fix_ci",
         "evaluate",
         "lesson",
         "preference",
@@ -784,7 +822,7 @@ class ProposedAction(BaseModel):
         default="",
         description="The repository (owner/name); empty for kind=improve. For kind=add_repo, the repository to onboard.",
     )
-    number: int | None = Field(
+    number: int | str | None = Field(
         default=None,
         description="The PR (or issue, for kind=comment); for kind=evaluate, empty means every open PR of the "
         "repository; for kind=change, empty opens a new PR against the repository's "
@@ -807,8 +845,12 @@ class ProposedAction(BaseModel):
         "changed.",
     )
     labels: list[str] = Field(default_factory=list)
-    run_id: int | None = None
+    run_id: int | str | None = None
     logins: list[str] = Field(default_factory=list)
+    jobs: list[str] = Field(
+        default_factory=list,
+        description="For kind=fix_ci: optional failing CI check/job names to fix; empty fixes all failing checks at head.",
+    )
     body: str = Field(
         default="",
         description="For kind=comment and kind=nudge: the comment. For kind=close: "
@@ -889,7 +931,7 @@ class ProposedAction(BaseModel):
         default=False,
         description="For kind=schedule_merge (arm): schedule even if the PR does not meet all ready conditions yet.",
     )
-    numbers: list[int] = Field(
+    numbers: list[int | str] = Field(
         default_factory=list,
         description="For kind=schedule_merge (reorder): desired order of scheduled PR numbers.",
     )
@@ -901,6 +943,21 @@ class ProposedAction(BaseModel):
         default="",
         description="For kind=bind_feishu: Feishu display / Chinese name (e.g. '潘鹤') to save as a PersonAlias and/or look up in the Feishu group member list.",
     )
+
+    @field_validator("number", "run_id", mode="after")
+    @classmethod
+    def _validate_opt_int(cls, v: Any) -> int | None:
+        return _coerce_opt_int(v)
+
+    @field_validator("numbers", mode="after")
+    @classmethod
+    def _validate_numbers(cls, v: list[Any]) -> list[int]:
+        out: list[int] = []
+        for item in v or []:
+            parsed = _coerce_opt_int(item)
+            if parsed is not None:
+                out.append(parsed)
+        return out
 
 
 class ChatAnswer(BaseModel):
@@ -1628,7 +1685,7 @@ async def _run_turn(
                 "assign (change PR or issue assignees: add/remove/replace owner or reviewer) and exclude_reviewer (exclude or re-enable members in review recommendations) execute at once when the user has permission (otherwise they are refused with an explanation); "
                 "run_ci (schedule/start CI on a PR: adds the ci_gate label such as run-ci, reruns failed jobs, or proposes approving held fork runs, and can notify Feishu that CI is ready) checks that the user has permission (pr.assign, merge.schedule, or maintainer) before proposing the action card; "
                 "schedule_merge (add a PR to the merge schedule with merge_op='arm', remove with 'unarm', or reorder with 'reorder' and `numbers`; set force=true when explicitly asked to schedule before all checks pass) executes at once when the user has merge.schedule permission and meets the repository's GitHub permission rule (otherwise refused with an explanation); "
-                "review and evaluate (score a PR's priority again, or every open PR's when number is empty, with "
+                "review, fix_ci (fix failing CI checks on an open PR using the dedicated Fix CI workflow; produces a diff for the user to push — pass `repo`, `number`, optional `jobs` and `request` note), and evaluate (score a PR's priority again, or every open PR's when number is empty, with "
                 "the repository's lessons as they are now) start at once; "
                 "change starts at once too: when the person asks for a change to a PR's code, "
                 "or to open a new PR or draft PR on a managed repository, propose kind=change "
@@ -1692,7 +1749,9 @@ async def _run_turn(
                 untrusted(
                     "chat.history",
                     "\n".join(
-                        _format_history_message(service, thread_id, m)
+                        _format_history_message(
+                            service, thread_id, m, is_group=is_group
+                        )
                         for m in recent_history
                     ),
                     30_000,
@@ -3209,6 +3268,62 @@ async def _chat_schedule_merge(
     return f"Scheduled {matched}#{p.number} to merge as @{user.login}{suffix}."
 
 
+async def _chat_fix_ci(
+    service: Service,
+    user: User,
+    p: ProposedAction,
+    repos: list[str],
+    *,
+    agent: str | None = None,
+    thread_id: str | None = None,
+) -> tuple[str | None, str]:
+    """Start the dedicated ``fix_ci`` playbook for an open PR with failing CI."""
+    repo_by_lower = {r.lower(): r for r in repos}
+    matched = repo_by_lower.get(p.repo.strip().lower())
+    if not matched or not isinstance(p.number, int):
+        return (
+            None,
+            "Could not start Fix CI: specify a valid managed repository and PR number.",
+        )
+    acc = await access_of(service, user, matched)
+    if not acc.can(Grant.FIX):
+        return (
+            None,
+            f"Permission denied: your role in {matched} cannot have agents fix CI.",
+        )
+    profile = await service.profiles.active(matched)
+    if profile is None:
+        return None, f"{matched} has no approved profile yet."
+    pr = await service.a.forge.get_pr(matched, p.number)
+    if pr is None or pr.state != PrState.OPEN:
+        return None, f"{matched}#{p.number} is not open."
+    failed = failing_checks(pr, profile)
+    if not failed:
+        return None, f"No CI job failed at {matched}#{p.number}'s head."
+    failing_names = {c.name for c in failed}
+    chosen = [j for j in dict.fromkeys(p.jobs) if j in failing_names]
+    ev = Event(
+        kind=EventKind.DASHBOARD_COMMAND,
+        repo=matched,
+        number=p.number,
+        payload={
+            "command": "fix_ci",
+            "by": user.login,
+            **({"jobs": chosen} if chosen else {}),
+            **({"agent": agent} if agent else {}),
+            **({"note": p.request.strip()} if p.request.strip() else {}),
+            **({"thread_id": thread_id} if thread_id else {}),
+        },
+        source="chat",
+    )
+    await service.bus.publish(ev)
+    job_label = ", ".join(chosen) if chosen else f"{len(failed)} failing check(s)"
+    return (
+        ev.id,
+        f"Started Fix CI on {matched}#{p.number} ({job_label}); a diff will be drafted for you to review before pushing.",
+    )
+
+
 async def _chat_bind_feishu(
     service: Any,
     user: User,
@@ -3433,6 +3548,15 @@ async def apply_chat_proposals(
         if p.kind == "governance":
             if p.repo in repos:
                 jobs.append(await _governance(service, user, p, agent=agent))
+            continue
+        if p.kind == "fix_ci":
+            job_id, note = await _chat_fix_ci(
+                service, user, p, repos, agent=agent, thread_id=thread_id
+            )
+            if job_id:
+                jobs.append(job_id)
+            if note:
+                notes.append(note)
             continue
         if p.kind == "change":
             repo_by_lower = {r.lower(): r for r in repos}
