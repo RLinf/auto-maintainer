@@ -764,3 +764,44 @@ async def test_a_persons_default_picks_the_agent_and_its_account() -> None:
     people.chosen.pop("maria")
     plain = await router.run(_task(requested_by="maria"), route, Verdict)
     assert plain.runtime == "b", "no choice: her own agents first, as before"
+
+
+async def test_reset_breakers_clears_output_and_runtime_breakers_on_sign_in() -> None:
+    """Signing into a new agent account (or reconfiguring a runtime) clears both
+    runtime breakers and per-task output/timeout breakers immediately."""
+    from datetime import timedelta
+
+    from auto_maintainer.agents.router import BreakerState
+
+    a = _own("a", [])
+    router, _ = _router(a)
+    until = router.clock.now() + timedelta(minutes=30)
+
+    # Open both service breakers (runtime + output) and a personal breaker
+    router.breakers["a"] = BreakerState(open_until=until, reason="quota")
+    router.output_breakers[("a", "chat")] = BreakerState(
+        open_until=until, reason="invalid output twice in a row", invalid_streak=2
+    )
+    router.output_breakers[("a@maria", "chat")] = BreakerState(
+        open_until=until, reason="invalid output twice in a row", invalid_streak=2
+    )
+    router.signed_out.add("a")
+
+    # Service sign-in clears service runtime + output breakers & signed_out,
+    # while leaving personal breakers untouched.
+    router.reset_breakers("a")
+    assert "a" not in router.breakers
+    assert ("a", "chat") not in router.output_breakers
+    assert "a" not in router.signed_out
+    assert ("a@maria", "chat") in router.output_breakers
+
+    # Personal sign-in clears only that user's breakers.
+    router.reset_breakers("a", account="Maria")
+    assert ("a@maria", "chat") not in router.output_breakers
+
+    # reconfigure() on a changed runtime clears output_breakers too.
+    router.output_breakers[("a", "review")] = BreakerState(
+        open_until=until, reason="invalid output twice in a row", invalid_streak=2
+    )
+    router.reconfigure({"a": _own("a", [])})
+    assert ("a", "review") not in router.output_breakers

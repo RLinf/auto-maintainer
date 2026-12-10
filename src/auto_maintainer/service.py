@@ -1811,8 +1811,12 @@ class Service:
                 await wait()
         self.forget_signed_in(name, account)
         state = getattr(process, "state", None)
-        if account is None and state is not None and state.state == "done":
-            await self.check_sign_ins()
+        if state is not None and state.state == "done":
+            reset = getattr(self.a.agents, "reset_breakers", None)
+            if callable(reset):
+                reset(name, account=account)
+            if account is None:
+                await self.check_sign_ins()
         self.tell_dashboards(EventKind.SERVICE_CHANGED)
 
     def forget_signed_in(self, name: str, account: str | None) -> None:

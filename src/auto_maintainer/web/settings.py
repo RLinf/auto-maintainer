@@ -679,6 +679,9 @@ def build_router() -> APIRouter:
             AuditEntry(kind="config", actor=user.login, summary=f"set secret {name}")
         )
         await service.reload_settings()
+        reset = getattr(service.a.agents, "reset_breakers", None)
+        if callable(reset):
+            reset()
         infos = await service.a.secrets.describe([name])
         info = next((s for s in infos if s.name == name), None)
         if info is None:
@@ -700,6 +703,9 @@ def build_router() -> APIRouter:
             )
         )
         await service.reload_settings()
+        reset = getattr(service.a.agents, "reset_breakers", None)
+        if callable(reset):
+            reset()
         return {"name": name, "deleted": True}
 
     @r.put("/agents/{name}/permissions")
@@ -1192,6 +1198,9 @@ def build_router() -> APIRouter:
             )
         if yaml.safe_load(draft) == yaml.safe_load(text or "{}"):
             await service.reload_settings()
+            reset = getattr(service.a.agents, "reset_breakers", None)
+            if callable(reset):
+                reset()
             return {
                 "change": None,
                 "approved": True,

@@ -288,6 +288,33 @@ class AgentRouter:
             if hasattr(runtime, "questions"):
                 runtime.questions = questions  # type: ignore[attr-defined]
 
+    def reset_breakers(
+        self, name: str | None = None, *, account: str | None = None
+    ) -> None:
+        """Clear open circuit breakers (both runtime and per-task output/timeout
+        breakers) after a fresh sign-in or credential/provider update so the new
+        account is usable immediately instead of waiting out the cool-down."""
+        if name is not None:
+            key = f"{name}@{account.lower()}" if account else name
+            self.breakers.pop(key, None)
+            for ob_key in [k for k in self.output_breakers if k[0] == key]:
+                self.output_breakers.pop(ob_key, None)
+            if account is None:
+                self.signed_out.discard(name)
+            return
+        if account is not None:
+            suffix = f"@{account.lower()}"
+            for b_key in [k for k in self.breakers if k.endswith(suffix)]:
+                self.breakers.pop(b_key, None)
+            for ob_key in [k for k in self.output_breakers if k[0].endswith(suffix)]:
+                self.output_breakers.pop(ob_key, None)
+            return
+        for b_key in [k for k in self.breakers if "@" not in k]:
+            self.breakers.pop(b_key, None)
+        for ob_key in [k for k in self.output_breakers if "@" not in k[0]]:
+            self.output_breakers.pop(ob_key, None)
+        self.signed_out.clear()
+
     def reconfigure(
         self,
         runtimes: Mapping[str, AgentRuntime],
@@ -299,8 +326,15 @@ class AgentRouter:
         self.runtimes = dict(runtimes)
         self.signed_out -= changed
         self.budgets = dict(budgets or {})
-        for name in changed | (set(self.breakers) - set(runtimes)):
+        stale = changed | (set(self.breakers) - set(runtimes))
+        for name in stale:
             self.breakers.pop(name, None)
+        for ob_key in [
+            k
+            for k in self.output_breakers
+            if k[0] in changed or ("@" not in k[0] and k[0] not in runtimes)
+        ]:
+            self.output_breakers.pop(ob_key, None)
         self._bind_inbox()
         if self.questions is not None:
             self.bind_questions(self.questions)

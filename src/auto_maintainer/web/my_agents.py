@@ -323,6 +323,9 @@ def build_router() -> APIRouter:
             options=kept.options if kept else {},
         )
         await people.put(user.login, setup)
+        reset = getattr(service.a.agents, "reset_breakers", None)
+        if callable(reset):
+            reset(name, account=user.login)
         return await _agent_row(service, user, name)
 
     @r.put("/me/agents/{name}/options")
@@ -385,6 +388,9 @@ def build_router() -> APIRouter:
             raise HTTPException(422, str(e)) from e
         if body.key:
             await people.set_provider_key(user.login, provider_id, body.key.strip())
+        reset = getattr(service.a.agents, "reset_breakers", None)
+        if callable(reset):
+            reset(account=user.login)
         return {"providers": await _providers(service, user)}
 
     @r.delete("/me/providers/{provider_id}")
