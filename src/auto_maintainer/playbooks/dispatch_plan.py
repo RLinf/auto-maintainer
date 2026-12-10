@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -176,6 +177,36 @@ async def load_digest_config(store: Store, repo: str) -> dict[str, Any]:
         "reply_language": reply_lang,
         "last_sent_at": raw.get("last_sent_at"),
     }
+
+
+async def resolve_feishu_group_target(
+    store: Store,
+    repo: str,
+    feishu_status: Mapping[str, Any],
+    *,
+    cfg: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return the Feishu group ``chat_id`` to post to, ``""`` to use the custom
+    webhook, or ``None`` when no group destination is configured."""
+    dcfg = cfg if cfg is not None else await load_digest_config(store, repo)
+    explicit = str(dcfg.get("chat_id") or "").strip()
+    if explicit:
+        return explicit
+    if feishu_status.get("app_configured"):
+        known = await store.get_state("feishu_known_chats")
+        if isinstance(known, list):
+            cids = list(
+                dict.fromkeys(
+                    str(item.get("chat_id") or "").strip()
+                    for item in known
+                    if isinstance(item, dict) and str(item.get("chat_id") or "").strip()
+                )
+            )
+            if len(cids) == 1:
+                return cids[0]
+    if feishu_status.get("webhook_configured"):
+        return ""
+    return None
 
 
 async def save_digest_config(store: Store, repo: str, cfg: dict[str, Any]) -> None:

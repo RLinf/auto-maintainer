@@ -44,8 +44,11 @@ from ..domain.ports import Store
 from ..domain.records import JobStatus
 from ..domain.secrets import redact_secrets
 from .base import Playbook, PlaybookContext, PlaybookResult
+from .dispatch_plan import load_digest_config, resolve_feishu_group_target
 
 log = logging.getLogger(__name__)
+
+_MERGE_PROBLEM_EVENTS = frozenset({"merge.failed", "merge.stalled", "merge.blocked"})
 
 _REVIEW_WORK_PLAYBOOKS = frozenset(
     {
@@ -204,7 +207,11 @@ class FeishuProactiveNotify(Playbook):
             return pb in _REVIEW_WORK_PLAYBOOKS or pb == "self_improve"
         if event.kind == EventKind.ACTION_EXECUTED:
             kind = str(event.payload.get("kind") or "")
-            return kind in (str(ActionKind.CODE_PR), str(ActionKind.PR_MERGE))
+            return kind in (
+                str(ActionKind.CODE_PR),
+                str(ActionKind.PR_MERGE),
+                str(ActionKind.NOTIFY),
+            )
         return event.kind in (
             EventKind.ACTION_FAILED,
             EventKind.QUESTION_ASKED,
@@ -568,6 +575,138 @@ class FeishuProactiveNotify(Playbook):
                 repo_hint=event.repo,
             )
             return PlaybookResult(result={"sent": sent})
+
+        if kind == str(ActionKind.NOTIFY):
+            if rec is None:
+                return PlaybookResult(result={"skipped": "notify action not found"})
+            nevent = str(rec.action.payload.get("event") or "").strip()
+            if nevent not in _MERGE_PROBLEM_EVENTS:
+                return PlaybookResult(result={"skipped": f"notify {nevent}"})
+            repo = rec.action.repo or event.repo or ""
+            number = (
+                rec.action.number if rec.action.number is not None else event.number
+            )
+            if not repo or number is None:
+                return PlaybookResult(result={"skipped": "notify missing pr"})
+            raw_text = str(rec.action.payload.get("text") or "").strip()
+            text, _ = redact_secrets(raw_text)
+            arm = await ctx.store.get_arm(repo, number)
+            snap = await ctx.store.get_snapshot(repo, number)
+            pr_title = snap.title if snap is not None else ""
+            pr_author = snap.author if snap is not None else ""
+            scheduler = arm.armed_by if arm is not None else ""
+
+            recipients = []
+            for who in (scheduler, pr_author):
+                if who and who not in recipients:
+                    recipients.append(who)
+            for a in await ctx.store.list_assignees(repo, number):
+                if a.role == "owner" and a.login not in recipients:
+                    recipients.append(a.login)
+
+            author_oid = (
+                (
+                    await resolve_user_feishu_target(
+                        ctx.store, pr_author, repo_hint=repo
+                    )
+                )[0]
+                if pr_author
+                else ""
+            )
+            sched_oid = (
+                (
+                    await resolve_user_feishu_target(
+                        ctx.store, scheduler, repo_hint=repo
+                    )
+                )[0]
+                if scheduler
+                else ""
+            )
+            pr_link = feishu_pr_url(base_url, repo, number) if base_url else ""
+            merge_link = f"{base_url}/merge" if base_url else ""
+            pr_ref = f"{repo}#{number}"
+            pr_md = f"[{pr_ref}]({pr_link})" if pr_link else f"**{pr_ref}**"
+
+            def _build_sched_issue(_lg: str, zh: bool) -> dict[str, Any]:
+                kind_zh = {
+                    "merge.failed": "调度执行失败（进入失败通道）",
+                    "merge.stalled": "调度 CI 停滞需介入",
+                    "merge.blocked": "调度合入受阻",
+                }.get(nevent, "调度运行异常")
+                kind_en = {
+                    "merge.failed": "Scheduled merge failed",
+                    "merge.stalled": "Scheduled CI stalled",
+                    "merge.blocked": "Scheduled merge blocked",
+                }.get(nevent, "Merge schedule issue")
+                people: list[str] = []
+                if pr_author:
+                    who = feishu_mention(author_oid, f"@{pr_author}")
+                    people.append(f"作者 {who}" if zh else f"Author {who}")
+                if scheduler and scheduler.lower() != pr_author.lower():
+                    who = feishu_mention(sched_oid, f"@{scheduler}")
+                    people.append(f"调度人 {who}" if zh else f"Scheduled by {who}")
+                who_line = (" · ".join(people) + "\n") if people else ""
+                if zh:
+                    md = (
+                        f"**{kind_zh}：** {pr_md}"
+                        + (f" — {pr_title[:80]}" if pr_title else "")
+                        + f"\n{who_line}**详情：** {text[:500]}"
+                    )
+                    return build_proactive_card(
+                        title=f"🚨 调度异常 · {pr_ref}",
+                        markdown=md,
+                        template="red" if nevent == "merge.failed" else "orange",
+                        link_url=pr_link or merge_link,
+                        link_label="查看 PR" if pr_link else "打开合并调度",
+                        secondary_url=merge_link if pr_link else "",
+                        secondary_label="合并调度队列" if pr_link else "",
+                    )
+                md = (
+                    f"**{kind_en}:** {pr_md}"
+                    + (f" — {pr_title[:80]}" if pr_title else "")
+                    + f"\n{who_line}**Details:** {text[:500]}"
+                )
+                return build_proactive_card(
+                    title=f"🚨 Merge Schedule Issue · {pr_ref}",
+                    markdown=md,
+                    template="red" if nevent == "merge.failed" else "orange",
+                    link_url=pr_link or merge_link,
+                    link_label="Open PR" if pr_link else "Open Merge Schedule",
+                    secondary_url=merge_link if pr_link else "",
+                    secondary_label="Merge Schedule" if pr_link else "",
+                )
+
+            sent = await _send_to_users(
+                ctx,
+                recipients,
+                "ci_alerts",
+                _build_sched_issue,
+                repo_hint=repo,
+            )
+            group_sent = False
+            st = await ctx.feishu.status()
+            dcfg = await load_digest_config(ctx.store, repo)
+            if dcfg.get("ci_dm_alerts", True) and dcfg.get("ci_group_alerts", True):
+                group_dest = await resolve_feishu_group_target(
+                    ctx.store, repo, st, cfg=dcfg
+                )
+                if group_dest is not None:
+                    zh_grp = str(dcfg.get("language") or "zh").lower().startswith("zh")
+                    try:
+                        group_sent = bool(
+                            await ctx.feishu.send_card(
+                                _build_sched_issue("", zh_grp),
+                                chat_id=group_dest or None,
+                            )
+                        )
+                    except Exception:
+                        log.warning(
+                            "Feishu group send for %s on %s failed",
+                            nevent,
+                            pr_ref,
+                            exc_info=True,
+                        )
+            return PlaybookResult(result={"sent": sent, "group_sent": group_sent})
 
         return PlaybookResult(result={"skipped": f"action {kind}"})
 

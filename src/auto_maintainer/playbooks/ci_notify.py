@@ -60,7 +60,7 @@ from ..domain.run_ci import ci_view
 from ..domain.snapshot import CheckRun, PrSnapshot, PrState
 from .base import Playbook, PlaybookContext, PlaybookResult, in_scope
 from .ci_automation import _approved_runs_at_head, auto_approve_action
-from .dispatch_plan import load_digest_config
+from .dispatch_plan import load_digest_config, resolve_feishu_group_target
 from .merge import gate_for
 
 log = logging.getLogger(__name__)
@@ -192,6 +192,25 @@ async def _send_dms(
     return sent_to
 
 
+async def _send_group_card(
+    ctx: PlaybookContext,
+    group_dest: str | None,
+    card: dict[str, object],
+) -> bool:
+    """Send ``card`` to the configured Feishu group chat (or webhook)."""
+    if group_dest is None or ctx.feishu is None:
+        return False
+    try:
+        return bool(await ctx.feishu.send_card(card, chat_id=group_dest or None))
+    except Exception:
+        log.warning(
+            "proactive CI Feishu group send (%s) failed",
+            group_dest or "webhook",
+            exc_info=True,
+        )
+        return False
+
+
 class CiNotify(Playbook):
     """Sends proactive Feishu DMs to maintainers when an open PR has actionable
     CI (ready for ``ci_gate`` or held fork workflow approval) or failing CI."""
@@ -231,7 +250,7 @@ class CiNotify(Playbook):
             return PlaybookResult(result={"skipped": "dev mode"})
 
         status = await ctx.feishu.status()
-        if not status.get("app_configured"):
+        if not status.get("app_configured") and not status.get("webhook_configured"):
             return PlaybookResult(result={"skipped": "feishu app not configured"})
 
         cfg = await load_digest_config(ctx.store, profile.repo)
@@ -250,9 +269,18 @@ class CiNotify(Playbook):
             )
 
         today_iso = ctx.clock.now().date().isoformat()
-        targets = await _maintainer_feishu_targets(ctx, profile, today_iso)
-        if not targets:
-            return PlaybookResult(result={"skipped": "no bound maintainers"})
+        targets = (
+            await _maintainer_feishu_targets(ctx, profile, today_iso)
+            if status.get("app_configured")
+            else []
+        )
+        group_dest = (
+            await resolve_feishu_group_target(ctx.store, profile.repo, status, cfg=cfg)
+            if cfg.get("ci_group_alerts", True)
+            else None
+        )
+        if not targets and group_dest is None:
+            return PlaybookResult(result={"skipped": "no bound maintainers or group"})
 
         lang = str(cfg.get("language") or "zh")
         base_url = str(ctx.service.base_url or "").rstrip("/")
@@ -281,6 +309,7 @@ class CiNotify(Playbook):
 
             sent_kinds: list[str] = []
             dms_sent = 0
+            group_sent = 0
 
             # 1. CI failure alert (only for scheduled PRs in the Merge Schedule)
             failed = (
@@ -298,9 +327,11 @@ class CiNotify(Playbook):
                         language=lang,
                     )
                     sent_to = await _send_dms(ctx, targets, card)
-                    if sent_to:
+                    sent_grp = await _send_group_card(ctx, group_dest, card)
+                    if sent_to or sent_grp:
                         state.failure_key = fkey
                         dms_sent += len(sent_to)
+                        group_sent += int(sent_grp)
                         sent_kinds.append("failed")
                         await ctx.store.add_audit(
                             AuditEntry(
@@ -309,13 +340,15 @@ class CiNotify(Playbook):
                                 number=pr.number,
                                 actor="service",
                                 summary=(
-                                    f"sent Feishu CI failure DM for #{pr.number} "
+                                    f"sent Feishu CI failure alert for #{pr.number} "
                                     f"({len(failed)} failed check(s)) to {len(sent_to)} maintainer(s)"
+                                    + (" + group" if sent_grp else "")
                                 ),
                                 data={
                                     "kind": "failed",
                                     "checks": [c.name for c in failed[:10]],
                                     "recipients": sent_to,
+                                    "group_sent": sent_grp,
                                 },
                             )
                         )
@@ -367,9 +400,11 @@ class CiNotify(Playbook):
                                     language=lang,
                                 )
                                 sent_to = await _send_dms(ctx, targets, card)
-                                if sent_to:
+                                sent_grp = await _send_group_card(ctx, group_dest, card)
+                                if sent_to or sent_grp:
                                     state.approval_key = akey
                                     dms_sent += len(sent_to)
+                                    group_sent += int(sent_grp)
                                     sent_kinds.append("approval")
                                     await ctx.store.add_audit(
                                         AuditEntry(
@@ -378,14 +413,16 @@ class CiNotify(Playbook):
                                             number=pr.number,
                                             actor="service",
                                             summary=(
-                                                f"sent Feishu held-CI approval DM for #{pr.number} "
+                                                f"sent Feishu held-CI approval alert for #{pr.number} "
                                                 f"({', '.join(workflows)}) to {len(sent_to)} maintainer(s)"
+                                                + (" + group" if sent_grp else "")
                                             ),
                                             data={
                                                 "kind": "approval",
                                                 "run_ids": run_ids,
                                                 "workflows": workflows,
                                                 "recipients": sent_to,
+                                                "group_sent": sent_grp,
                                             },
                                         )
                                     )
@@ -409,9 +446,11 @@ class CiNotify(Playbook):
                             language=lang,
                         )
                         sent_to = await _send_dms(ctx, targets, card)
-                        if sent_to:
+                        sent_grp = await _send_group_card(ctx, group_dest, card)
+                        if sent_to or sent_grp:
                             state.gated_notified = True
                             dms_sent += len(sent_to)
+                            group_sent += int(sent_grp)
                             sent_kinds.append("gated")
                             await ctx.store.add_audit(
                                 AuditEntry(
@@ -420,13 +459,15 @@ class CiNotify(Playbook):
                                     number=pr.number,
                                     actor="service",
                                     summary=(
-                                        f"sent Feishu actionable-CI DM for #{pr.number} "
+                                        f"sent Feishu actionable-CI alert for #{pr.number} "
                                         f"(ready for {gate_label}) to {len(sent_to)} maintainer(s)"
+                                        + (" + group" if sent_grp else "")
                                     ),
                                     data={
                                         "kind": "gated",
                                         "gate_label": gate_label,
                                         "recipients": sent_to,
+                                        "group_sent": sent_grp,
                                     },
                                 )
                             )
@@ -436,4 +477,6 @@ class CiNotify(Playbook):
             if state != before:
                 await save_ci_notify_state(ctx.store, pr.repo, pr.number, state)
 
-        return PlaybookResult(result={"sent": sent_kinds, "dms_sent": dms_sent})
+        return PlaybookResult(
+            result={"sent": sent_kinds, "dms_sent": dms_sent, "group_sent": group_sent}
+        )

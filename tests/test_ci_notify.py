@@ -1148,6 +1148,148 @@ async def test_ci_dm_alerts_toggle_standby_and_playbook_disable(tmp_path: Path) 
     finally:
         await h_standby.close()
 
+
+async def test_schedulable_and_scheduled_ci_alerts_also_post_to_feishu_group(
+    tmp_path: Path,
+) -> None:
+    """Schedulable PR alerts (`gated`), scheduled CI failures (`failed`), and
+    scheduled merge problems (`merge.failed`) are sent to the Feishu group chat
+    in addition to maintainer DMs."""
+    from auto_maintainer.domain.actions import ActionKind, NotifyPayload, make_action
+    from auto_maintainer.domain.records import ActionRecord, ActionStatus
+
+    h = await Harness.create(
+        tmp_path,
+        layer={"labels": {"roles": {"ci_gate": "run-ci"}}},
+    )
+    try:
+        await _bind_members(h)
+        h.service.settings.base_url = "https://am.example.com"
+        h.service.info.base_url = "https://am.example.com"
+        await h.service.store.set_state(
+            "feishu_known_chats",
+            [{"chat_id": "oc_team_group", "last_seen_at": T0.isoformat()}],
+        )
+
+        # 1. Schedulable PR ready for run-ci -> sent to BOTH DM and Feishu group!
+        pr_ready = make_pr(
+            number=501,
+            author="alice",
+            labels=[],
+            reviews=[
+                Review(
+                    id=1,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=T0,
+                )
+            ],
+            mergeable=Mergeable.MERGEABLE,
+            checks=[
+                CheckRun(
+                    id=10,
+                    name="ci-test-finish",
+                    status="completed",
+                    conclusion="success",
+                )
+            ],
+        )
+        h.forge.put_pr(pr_ready)
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.PR_REVIEW_SUBMITTED,
+                repo=REPO,
+                number=501,
+                sha=pr_ready.head_sha,
+            )
+        )
+        await h.settle()
+        assert len(h.feishu.sent_cards) == 1
+        assert h.feishu.sent_cards[0][0] == "oc_team_group"
+        assert (
+            "可调度 CI 提醒" in h.feishu.sent_cards[0][1]["header"]["title"]["content"]
+        )
+        assert "https://am.example.com/pr/acme/widget/501" in _card_md(
+            h.feishu.sent_cards[0][1]
+        )
+
+        # 2. Scheduled PR CI failure -> sent to BOTH DM and Feishu group!
+        pr_fail = make_pr(
+            number=502,
+            author="alice",
+            labels=["run-ci"],
+            checks=[
+                CheckRun(
+                    id=20,
+                    run_id=9001,
+                    name="pytest",
+                    workflow="Unit Tests",
+                    status="completed",
+                    conclusion="failure",
+                    summary="AssertionError: expected 1 == 2",
+                )
+            ],
+        )
+        h.forge.put_pr(pr_fail)
+        await h.service.store.save_arm(
+            MergeArm(
+                repo=REPO,
+                number=502,
+                sha=pr_fail.head_sha,
+                armed_by="maria",
+                armed_at=T0,
+                armer_permission=Permission.ADMIN,
+                auto=True,
+            )
+        )
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.CHECKS_COMPLETED,
+                repo=REPO,
+                number=502,
+                sha=pr_fail.head_sha,
+            )
+        )
+        await h.settle()
+        assert len(h.feishu.sent_cards) == 2
+        assert h.feishu.sent_cards[1][0] == "oc_team_group"
+        assert "CI 失败提醒" in h.feishu.sent_cards[1][1]["header"]["title"]["content"]
+
+        # 3. Scheduled merge problem (merge.failed notify action) -> sent to group & DM!
+        await h.service.store.save_snapshot(pr_fail)
+        act = make_action(
+            ActionKind.NOTIFY,
+            REPO,
+            NotifyPayload(
+                event="merge.failed",
+                text="acme/widget#502 (scheduled by maria): merge conflict in foo.py — @maria, please fix or intervene",
+            ),
+            number=502,
+            head_sha=pr_fail.head_sha,
+            discriminator="merge.failed:conflict",
+        )
+        await h.service.store.add_action(
+            ActionRecord(action=act, status=ActionStatus.EXECUTED)
+        )
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.ACTION_EXECUTED,
+                repo=REPO,
+                number=502,
+                payload={"action_id": act.id, "kind": str(ActionKind.NOTIFY)},
+            )
+        )
+        await h.settle()
+        assert len(h.feishu.sent_cards) == 3
+        cid, card = h.feishu.sent_cards[2]
+        assert cid == "oc_team_group"
+        assert "调度异常" in card["header"]["title"]["content"]
+        md = _card_md(card)
+        assert "https://am.example.com/pr/acme/widget/502" in md
+        assert "<at id=ou_maria></at>" in md
+    finally:
+        await h.close()
+
     # Unconfigured Feishu app creates no ci_notify jobs.
     h_unconf = await Harness.create(
         tmp_path / "unconfigured",
