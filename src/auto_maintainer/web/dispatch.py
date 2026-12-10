@@ -59,6 +59,7 @@ from ..playbooks.classify import resolve_taxonomy
 from ..playbooks.dispatch_plan import (
     load_digest_config,
     load_dispatch_plan,
+    load_scrum_tracked_prs,
     save_digest_config,
     send_personal_digest_dms,
 )
@@ -418,6 +419,8 @@ async def _gather_dispatch_state(
         for p in dispatch_profiles
         if (p.feishu_open_id or "").strip()
     }
+    base_url = str(getattr(service.settings, "base_url", "") or "").rstrip("/")
+    tracked_prs = await load_scrum_tracked_prs(service.store, repo, roadmap, open_prs)
     action_items, suggestions = build_digest_action_items(
         open_prs=open_prs,
         courts=courts,
@@ -425,6 +428,12 @@ async def _gather_dispatch_state(
         workloads=workloads,
         feishu_ids=feishu_ids,
         language=lang,
+        base_url=base_url,
+        repo=repo,
+        tracked_prs=tracked_prs,
+        pr_alignments=alignments,
+        pr_evals=pr_evals,
+        now=now,
     )
     digest_preview = render_digest_markdown(
         repo,

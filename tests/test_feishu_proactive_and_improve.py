@@ -1168,3 +1168,173 @@ async def test_feishu_bot_reply_enriches_am_links_and_mentions(tmp_path: Path) -
         assert "/prs/acme/widget/88" not in reply_md
     finally:
         await h.close()
+
+
+def test_digest_prioritizes_scrum_tracked_prs_over_stale() -> None:
+    """Digest core actions prioritize Scrum-tracked PRs and active mainline PRs,
+    while demoting long-stale PRs into a concise reminder instead of core items."""
+    from datetime import UTC, datetime, timedelta
+
+    from auto_maintainer.domain.dispatch import (
+        PrCourtStatus,
+        build_digest_action_items,
+    )
+    from auto_maintainer.domain.mainlines import (
+        FeishuFetchedDoc,
+        PrMainlineMatch,
+        extract_doc_tracked_pr_numbers,
+    )
+
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    pr_stale = make_pr(
+        REPO, 101, title="old abandoned PR", author="contrib"
+    ).model_copy(update={"updated_at": now - timedelta(days=30)})
+    pr_mainline = make_pr(
+        REPO, 102, title="active mainline PR", author="alice"
+    ).model_copy(update={"updated_at": now - timedelta(days=2)})
+    pr_scrum = make_pr(REPO, 103, title="Scrum P0 sprint PR", author="bob").model_copy(
+        update={"updated_at": now - timedelta(days=1)}
+    )
+
+    scrum_doc = FeishuFetchedDoc(
+        source_id="scrum",
+        title="RLinf Scrum",
+        kind="wiki",
+        revision="1",
+        markdown="本周重点追踪 https://github.com/acme/widget/pull/103 尽快评审合入",
+    )
+    tracked = extract_doc_tracked_pr_numbers(
+        [scrum_doc], repo=REPO, open_pr_numbers=[101, 102, 103]
+    )
+    assert tracked == {103}
+
+    courts = {
+        101: PrCourtStatus(
+            number=101,
+            court="reviewer",
+            holders=["maria"],
+            waiting_hours=720.0,
+            overdue=True,
+        ),
+        102: PrCourtStatus(
+            number=102,
+            court="reviewer",
+            holders=["alice"],
+            waiting_hours=48.0,
+            overdue=False,
+        ),
+        103: PrCourtStatus(
+            number=103,
+            court="reviewer",
+            holders=["maria"],
+            waiting_hours=24.0,
+            overdue=False,
+        ),
+    }
+    alignments = {
+        102: PrMainlineMatch(
+            repo=REPO, number=102, mainline_id="ml_1", alignment="on_track"
+        ),
+    }
+    actions, suggestions = build_digest_action_items(
+        open_prs=[pr_stale, pr_mainline, pr_scrum],
+        courts=courts,
+        pr_suggestions={},
+        feishu_ids={"maria": "ou_maria", "alice": "ou_alice"},
+        language="zh",
+        base_url="https://am.example.com",
+        repo=REPO,
+        tracked_prs=tracked,
+        pr_alignments=alignments,
+        now=now,
+    )
+    assert len(actions) == 2
+    assert "📋[Scrum]" in actions[0] and "#103" in actions[0]
+    assert "[主线]" in actions[1] and "#102" in actions[1]
+    # Stale PR #101 is NOT in core actions, but IS summarized in stale reminder
+    assert all("#101" not in a for a in actions)
+    assert any("长期未更新提醒" in s and "#101" in s for s in suggestions)
+
+
+@pytest.mark.asyncio
+async def test_feishu_bot_reads_feishu_docs_via_prefetch_and_records_door(
+    tmp_path: Path,
+) -> None:
+    """Feishu bot pre-fetches Feishu doc links pasted in chat and also exposes
+    read-only /api/feishu/doc and /api/feishu/docs through the am-read records door."""
+    import json
+    from urllib.parse import quote
+
+    from auto_maintainer.domain.mainlines import FeishuFetchedDoc
+
+    h = await Harness.create(tmp_path)
+    try:
+        h.service.settings.owner = "maria"
+        h.service.info.owner = "maria"
+        h.service.settings.base_url = "https://am.example.com"
+        h.service.info.base_url = "https://am.example.com"
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+        h.feishu.bot_open_id = "ou_bot"
+        doc_url = "https://infinigence.feishu.cn/docx/DocLive999"
+        h.feishu.docs["DocLive999"] = FeishuFetchedDoc(
+            source_id="live",
+            title="RLinf v0.5 Scrum",
+            kind="docx",
+            revision="42",
+            markdown="# 本周进展\n- PR #2051 待评审\n- 真机控制器联调完成",
+        )
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        seen_prompts: list[str] = []
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: (
+                seen_prompts.append(task.prompt),
+                AgentResult(
+                    runtime="fake",
+                    ok=True,
+                    structured={"reply": "已读取飞书文档 RLinf v0.5 Scrum！"},
+                ),
+            )[1],
+        )
+
+        # 1. Pasting a Feishu doc link in Feishu chat auto-fetches it into the agent prompt
+        res = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_doc_1",
+            chat_id="oc_dm_maria",
+            sender_open_id="ou_maria",
+            text=f"帮我总结一下这个飞书文档 {doc_url}",
+            chat_type="p2p",
+        )
+        assert res["ok"] is True
+        assert seen_prompts
+        assert "RLinf v0.5 Scrum" in seen_prompts[0]
+        assert "真机控制器联调完成" in seen_prompts[0]
+        assert "/api/feishu/doc" in seen_prompts[0]
+
+        # 2. am-read records door can also fetch any Feishu doc URL on demand
+        door = app.state.records
+        tok = await door.grant("maria")
+        try:
+            code, body = await door.read(
+                tok, f"/api/feishu/doc?url={quote(doc_url, safe='')}"
+            )
+            assert code == 200, body
+            payload = json.loads(body)
+            assert payload["ok"] is True
+            assert payload["title"] == "RLinf v0.5 Scrum"
+            assert "真机控制器联调完成" in payload["markdown"]
+
+            code_docs, body_docs = await door.read(tok, f"/api/feishu/docs?repo={REPO}")
+            assert code_docs == 200, body_docs
+            assert json.loads(body_docs)["repo"] == REPO
+        finally:
+            door.revoke(tok)
+    finally:
+        await h.close()

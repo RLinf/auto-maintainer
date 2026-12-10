@@ -46,8 +46,10 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
 from ..domain.actions import ActionKind
+from ..domain.mainlines import classify_feishu_error, parse_feishu_url
 from ..domain.secrets import redact_secrets
-from .api import require_view, service_of, shows_owner
+from ..playbooks.mainline_sync import DOC_CACHE_STATE, load_cached_doc
+from .api import require_view, service_of, shows_owner, visible_repos
 from .auth import SESSION_COOKIE, User, current_user
 
 log = logging.getLogger(__name__)
@@ -74,8 +76,10 @@ def reading_line(login: str) -> str:
         "have open: `am-read /api/<path>` prints what that path of the dashboard's API "
         "answers them, read-only (`am-read --index` lists every path; the service "
         "guide names the useful ones). Read what you need before you answer, as often "
-        "as you need. The page they have open says where to look first; it is not a "
-        "limit."
+        "as you need. You can also read Feishu documents via "
+        "`am-read '/api/feishu/docs?repo=<owner>/<repo>'` (configured Plan/Scrum/Assignment docs) "
+        "or `am-read '/api/feishu/doc?url=<feishu_url>'` (any Feishu Docx/Wiki/Bitable/Sheet URL). "
+        "The page they have open says where to look first; it is not a limit."
     )
 
 
@@ -246,6 +250,110 @@ def build_router() -> APIRouter:
         path = Path(request.app.state.log_path)
         lines = await asyncio.to_thread(_log_lines, path, text.strip())
         return {"lines": redact_secrets(lines)[0]}
+
+    @r.get("/feishu/docs")
+    async def feishu_repo_docs(
+        request: ApiRequest,
+        repo: str,
+        refresh: bool = False,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Configured Feishu planning/Scrum/assignment documents for ``repo`` (cached
+        or freshly fetched when ``refresh=true``)."""
+        service = service_of(request)
+        await require_view(service, user, repo)
+        roadmap = await service.knowledge.mainlines(repo)
+        sources = [s for s in (roadmap.sources if roadmap else []) if s.enabled]
+        if not sources:
+            return {"repo": repo, "docs": [], "note": "No enabled Feishu sources."}
+        feishu = service.a.feishu
+        app_ok = (
+            bool((await feishu.status()).get("app_configured")) if feishu else False
+        )
+        out: list[dict[str, Any]] = []
+        for src in sources:
+            doc = (
+                None if refresh else await load_cached_doc(service.store, repo, src.id)
+            )
+            err = ""
+            if doc is None and feishu is not None and app_ok:
+                ref = parse_feishu_url(src.url)
+                if ref is not None:
+                    try:
+                        doc = await feishu.fetch_doc(ref, source_id=src.id)
+                        await service.store.set_state(
+                            DOC_CACHE_STATE.format(repo=repo, source_id=src.id),
+                            doc.model_dump(mode="json"),
+                        )
+                    except Exception as exc:
+                        err = redact_secrets(str(exc))[0]
+            md = redact_secrets(doc.markdown)[0][:24_000] if doc is not None else ""
+            out.append(
+                {
+                    "source_id": src.id,
+                    "title": (doc.title if doc else src.title),
+                    "role": src.role,
+                    "signals": list(src.signals),
+                    "url": src.url,
+                    "kind": (doc.kind if doc else src.kind),
+                    "revision": (doc.revision if doc else src.last_revision),
+                    "fetched_at": (
+                        doc.fetched_at.isoformat() if (doc and doc.fetched_at) else None
+                    ),
+                    "markdown": md,
+                    **({"error": err} if err else {}),
+                }
+            )
+        return {"repo": repo, "docs": out}
+
+    @r.get("/feishu/doc")
+    async def feishu_fetch_url(
+        request: ApiRequest,
+        url: str,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Read a Feishu/Lark Docx, Wiki, Bitable, or Sheet URL on demand."""
+        service = service_of(request)
+        if not await visible_repos(service, user):
+            raise HTTPException(
+                403, "no visible managed repositories; cannot read Feishu documents"
+            )
+        ref = parse_feishu_url(url)
+        if ref is None:
+            raise HTTPException(
+                422,
+                "invalid Feishu URL: expected a feishu.cn/larkoffice.com docx, wiki, base, or sheets link",
+            )
+        feishu = service.a.feishu
+        if feishu is None:
+            return {"ok": False, "url": ref.url, "error": "Feishu is not configured"}
+        st = await feishu.status()
+        if not st.get("app_configured"):
+            return {
+                "ok": False,
+                "url": ref.url,
+                "error": "Feishu App ID / App Secret is not configured",
+            }
+        try:
+            doc = await feishu.fetch_doc(ref)
+        except Exception as exc:
+            err = redact_secrets(str(exc))[0]
+            return {
+                "ok": False,
+                "url": ref.url,
+                "kind": ref.kind,
+                "error": err,
+                "hint": classify_feishu_error(exc),
+            }
+        return {
+            "ok": True,
+            "url": ref.url,
+            "title": redact_secrets(doc.title)[0],
+            "kind": doc.kind,
+            "revision": doc.revision,
+            "records_count": len(doc.records),
+            "markdown": redact_secrets(doc.markdown)[0][:32_000],
+        }
 
     return r
 

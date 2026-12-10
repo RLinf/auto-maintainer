@@ -31,6 +31,7 @@ from ..domain.actions import (
 )
 from ..domain.dispatch import (
     MemberDispatchProfile,
+    build_digest_action_items,
     build_feishu_digest_card,
     build_feishu_personal_progress_card,
     category_reviewers_for,
@@ -75,7 +76,7 @@ from ..domain.review import ReviewState, classify_review_state
 from ..domain.run_ci import has_failing_ci
 from ..domain.secrets import redact_secrets
 from ..playbooks.classify import resolve_taxonomy
-from ..playbooks.dispatch_plan import load_digest_config
+from ..playbooks.dispatch_plan import load_digest_config, load_scrum_tracked_prs
 from ..playbooks.mainline_sync import (
     LAST_DOC_DIGEST_STATE,
     LAST_PLAN_DIGEST_STATE,
@@ -631,6 +632,28 @@ async def execute_feishu_feedback(
             if reconciled
             else FocusRatio(off_track=len(open_prs), total_open=len(open_prs))
         )
+        feishu_ids = {
+            p.login: p.feishu_open_id
+            for p in dispatch_profiles
+            if (p.feishu_open_id or "").strip()
+        }
+        tracked_prs = await load_scrum_tracked_prs(
+            service.store, repo, roadmap, open_prs
+        )
+        action_items, suggestions = build_digest_action_items(
+            open_prs=open_prs,
+            courts=courts,
+            pr_suggestions=pr_suggestions,
+            workloads=workloads,
+            feishu_ids=feishu_ids,
+            language=lang,
+            base_url=base_url,
+            repo=repo,
+            tracked_prs=tracked_prs,
+            pr_alignments=alignments,
+            pr_evals=pr_evals,
+            now=now,
+        )
         card = build_feishu_digest_card(
             repo,
             focus_ratio=fr,
@@ -638,6 +661,8 @@ async def execute_feishu_feedback(
             court_counts=court_counts,
             sla_alerts=sla_alerts,
             gaps_count=len(gaps),
+            action_items=action_items,
+            suggestions=suggestions,
             dashboard_url=dash_url,
             language=lang,
         )

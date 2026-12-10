@@ -40,14 +40,19 @@ from ..domain.feishu_prefs import (
     parse_feishu_user_prefs,
     pref_is_zh,
 )
-from ..domain.mainlines import FocusRatio, reconcile_roadmap
+from ..domain.mainlines import (
+    FocusRatio,
+    MainlineRoadmap,
+    extract_doc_tracked_pr_numbers,
+    reconcile_roadmap,
+)
 from ..domain.ports import Store
 from ..domain.profile import RepoProfile
 from ..domain.review import ReviewState, classify_review_state
 from ..domain.run_ci import has_failing_ci
 from .base import Playbook, PlaybookContext, PlaybookResult
 from .classify import resolve_taxonomy
-from .mainline_sync import load_alignments
+from .mainline_sync import load_alignments, load_cached_doc
 from .prompts import schema_hint, untrusted
 
 DISPATCH_PLAN_STATE = "dispatch_plan:{repo}"
@@ -118,6 +123,29 @@ class SprintDispatchPlanOutput(BaseModel):
 async def load_dispatch_plan(store: Store, repo: str) -> dict[str, Any] | None:
     raw = await store.get_state(DISPATCH_PLAN_STATE.format(repo=repo))
     return raw if isinstance(raw, dict) else None
+
+
+async def load_scrum_tracked_prs(
+    store: Store,
+    repo: str,
+    roadmap: MainlineRoadmap | None,
+    open_prs: list[Any],
+) -> set[int]:
+    """Load open PR numbers tracked in cached Scrum / assignment / planning Feishu docs."""
+    docs = []
+    if roadmap is not None:
+        for src in roadmap.sources:
+            if not src.enabled:
+                continue
+            doc = await load_cached_doc(store, repo, src.id)
+            if doc is not None:
+                docs.append(doc)
+    return extract_doc_tracked_pr_numbers(
+        docs,
+        repo=repo,
+        open_pr_numbers=[p.number for p in open_prs],
+        roadmap=roadmap,
+    )
 
 
 async def load_digest_config(store: Store, repo: str) -> dict[str, Any]:
@@ -587,6 +615,7 @@ class DispatchDigestTick(Playbook):
             if (p.feishu_open_id or "").strip()
         }
         base_url = str(getattr(ctx.service, "base_url", "") or "").rstrip("/")
+        tracked_prs = await load_scrum_tracked_prs(ctx.store, repo, roadmap, open_prs)
         action_items, suggestions = build_digest_action_items(
             open_prs=open_prs,
             courts=courts,
@@ -596,6 +625,10 @@ class DispatchDigestTick(Playbook):
             language=lang,
             base_url=base_url,
             repo=repo,
+            tracked_prs=tracked_prs,
+            pr_alignments=alignments,
+            pr_evals=pr_evals,
+            now=now,
         )
         dash_url = f"{base_url}/roadmap?repo={repo}&tab=dispatch" if base_url else ""
         card = build_feishu_digest_card(

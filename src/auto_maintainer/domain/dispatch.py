@@ -24,7 +24,7 @@ No I/O; imports only sibling ``domain`` modules.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal
 
@@ -944,15 +944,27 @@ def build_digest_action_items(
     max_suggestions: int = 3,
     base_url: str = "",
     repo: str = "",
+    tracked_prs: Collection[int] = (),
+    pr_alignments: Mapping[int, PrMainlineMatch] | None = None,
+    pr_evals: Mapping[int, Evaluation] | None = None,
+    now: datetime | None = None,
+    stale_days: int = 14,
 ) -> tuple[list[str], list[str]]:
     """Build concise, person-assigned daily action bullets and short suggestions.
 
-    Returns ``(action_items, suggestions)`` so the daily digest stays short,
-    scannable, and explicitly names who should act next.
+    Prioritizes PRs actively tracked in Scrum / planning docs first, followed by
+    active mainline PRs (``critical_path`` then ``on_track``) and other non-stale
+    PRs. Long-inactive stale PRs (> ``stale_days`` and not tracked in Scrum docs)
+    are demoted out of the core action list into a single concise reminder.
     """
     zh = language.lower().startswith("zh")
     fid_map = {k.lower(): v for k, v in (feishu_ids or {}).items() if v}
     b = (base_url or "").rstrip("/")
+    tracked_set = {int(n) for n in tracked_prs}
+    align_map = pr_alignments or {}
+    eval_map = pr_evals or {}
+    stale_hours = max(1, stale_days) * 24.0
+    tier_rank = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
 
     def _who(login: str) -> str:
         oid = fid_map.get(login.lower(), "")
@@ -966,64 +978,148 @@ def build_digest_action_items(
             return f"[#{num}]({b}/pr/{r}/{num})"
         return f"**#{num}**"
 
+    def _is_stale(pr: PrSnapshot, st: PrCourtStatus) -> bool:
+        if any("stale" in lbl.lower() for lbl in (pr.labels or [])):
+            return True
+        if now is not None and pr.updated_at is not None:
+            inactive_h = max(0.0, (now - pr.updated_at).total_seconds() / 3600.0)
+            return inactive_h >= stale_hours
+        return st.waiting_hours >= stale_hours
+
     pr_by_num = {p.number: p for p in open_prs}
-    actions: list[tuple[int, float, str]] = []
+    # Sort tuple: (priority_group, court_rank, eval_tier_rank, -capped_wait, -num, line)
+    active_actions: list[tuple[int, int, int, float, int, str]] = []
+    stale_fallback: list[tuple[int, int, int, float, int, str]] = []
+    stale_prs: list[tuple[float, PrSnapshot]] = []
 
     for num, st in courts.items():
         pr = pr_by_num.get(num)
         if pr is None:
             continue
+        is_tracked = num in tracked_set
+        match = align_map.get(num)
+        alignment = match.alignment if match is not None else "off_track"
+        ev = eval_map.get(num)
+        t_rank = tier_rank.get(ev.tier if ev else "", 4)
+        stale = (not is_tracked) and _is_stale(pr, st)
+
+        if is_tracked:
+            group = 0
+            tag = "📋[Scrum] "
+        elif alignment == "critical_path":
+            group = 1
+            tag = "🎯[关键路径] " if zh else "🎯[Critical] "
+        elif alignment == "on_track":
+            group = 2
+            tag = "[主线] " if zh else "[Mainline] "
+        else:
+            group = 3
+            tag = ""
+
         short_title = pr.title[:48] + ("…" if len(pr.title) > 48 else "")
         ref = _pr_ref(num, pr.repo)
-        if st.court == "reviewer" and st.holders:
-            who_str = " / ".join(_who(h) for h in st.holders[:2])
-            icon = "🔴" if st.overdue else "👀"
-            wait = f"{int(st.waiting_hours)}h"
-            line = (
-                f"{icon} {who_str} 评审 {ref} {short_title}（已等 {wait}）"
-                if zh
-                else f"{icon} {who_str} review {ref} {short_title} ({wait})"
-            )
-            actions.append((0 if st.overdue else 2, -st.waiting_hours, line))
-        elif st.court == "merge":
+        line = ""
+        court_rank = 4
+        if st.court == "merge":
             holders = st.holders or [pr.author]
             who_str = _who(holders[0])
             line = (
-                f"✅ {who_str} 调度合入 {ref} {short_title}"
+                f"✅ {tag}{who_str} 调度合入 {ref} {short_title}"
                 if zh
-                else f"✅ {who_str} merge {ref} {short_title}"
+                else f"✅ {tag}{who_str} merge {ref} {short_title}"
             )
-            actions.append((1, -st.waiting_hours, line))
+            court_rank = 0
+        elif st.court == "reviewer" and st.holders:
+            who_str = " / ".join(_who(h) for h in st.holders[:2])
+            icon = "🔴" if (st.overdue and not stale) else "👀"
+            wait = f"{int(st.waiting_hours)}h"
+            line = (
+                f"{icon} {tag}{who_str} 评审 {ref} {short_title}（已等 {wait}）"
+                if zh
+                else f"{icon} {tag}{who_str} review {ref} {short_title} ({wait})"
+            )
+            court_rank = 1
         elif st.court == "ci":
             holders = st.holders or [pr.author]
             who_str = _who(holders[0])
             line = (
-                f"🔧 {who_str} 处理 CI 阻塞 {ref} {short_title}"
+                f"🔧 {tag}{who_str} 处理 CI 阻塞 {ref} {short_title}"
                 if zh
-                else f"🔧 {who_str} fix CI on {ref} {short_title}"
+                else f"🔧 {tag}{who_str} fix CI on {ref} {short_title}"
             )
-            actions.append((1 if st.overdue else 3, -st.waiting_hours, line))
+            court_rank = 2
         elif st.court == "triage":
             rec = pr_suggestions.get(num, [])
             if rec:
                 rec_who = _who(rec[0].login)
                 line = (
-                    f"📌 {ref} 待分配 → 建议 {rec_who}（{short_title}）"
+                    f"📌 {tag}{ref} 待分配 → 建议 {rec_who}（{short_title}）"
                     if zh
-                    else f"📌 {ref} unstaffed → suggest {rec_who} ({short_title})"
+                    else f"📌 {tag}{ref} unstaffed → suggest {rec_who} ({short_title})"
                 )
             else:
                 line = (
-                    f"📌 {ref} 待分诊认领（{short_title}）"
+                    f"📌 {tag}{ref} 待分诊认领（{short_title}）"
                     if zh
-                    else f"📌 {ref} needs triage ({short_title})"
+                    else f"📌 {tag}{ref} needs triage ({short_title})"
                 )
-            actions.append((2 if st.overdue else 4, -st.waiting_hours, line))
+            court_rank = 3
+        elif st.court == "author" and is_tracked:
+            # Scrum-tracked PR waiting on author still deserves visibility in core actions
+            who_str = _who(pr.author)
+            line = (
+                f"✍️ {tag}{who_str} 跟进修改 {ref} {short_title}"
+                if zh
+                else f"✍️ {tag}{who_str} update {ref} {short_title}"
+            )
+            court_rank = 3
 
-    actions.sort(key=lambda x: (x[0], x[1]))
-    action_lines = [line for _, _, line in actions[:max_actions]]
+        if stale:
+            inactive_h = (
+                max(0.0, (now - pr.updated_at).total_seconds() / 3600.0)
+                if (now is not None and pr.updated_at is not None)
+                else st.waiting_hours
+            )
+            stale_prs.append((inactive_h, pr))
+            if line:
+                stale_fallback.append(
+                    (
+                        group,
+                        court_rank,
+                        t_rank,
+                        -min(st.waiting_hours, 168.0),
+                        -num,
+                        line,
+                    )
+                )
+        elif line:
+            active_actions.append(
+                (group, court_rank, t_rank, -min(st.waiting_hours, 168.0), -num, line)
+            )
+
+    active_actions.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
+    chosen = active_actions[:max_actions]
+    if not chosen and stale_fallback:
+        stale_fallback.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
+        chosen = stale_fallback[:max_actions]
+    action_lines = [row[5] for row in chosen]
 
     suggestions: list[str] = []
+    if stale_prs:
+        stale_prs.sort(key=lambda x: -x[0])
+        sample_refs = "、".join(_pr_ref(p.number, p.repo) for _, p in stale_prs[:3])
+        if not zh:
+            sample_refs = ", ".join(_pr_ref(p.number, p.repo) for _, p in stale_prs[:3])
+        more = (
+            f" 等共 **{len(stale_prs)}** 个"
+            if len(stale_prs) > 3
+            else f"（共 **{len(stale_prs)}** 个）"
+        )
+        suggestions.append(
+            f"⏳ 长期未更新提醒（>{stale_days} 天，非 Scrum 核心）：{sample_refs}{more}，建议确认关闭或推进。"
+            if zh
+            else f"⏳ Stale PR reminder (>{stale_days}d, non-Scrum): {sample_refs} ({len(stale_prs)} total) — consider closing or nudging."
+        )
     overloaded = [w for w in workloads if w.status == "overloaded" and not w.is_ooo]
     available = [
         w
@@ -1038,19 +1134,31 @@ def build_digest_action_items(
             if zh
             else f"{_who(ov.login)} is overloaded ({ov.active_reviews}/{ov.weekly_review_cap}); consider rebalancing to {_who(av.login)} ({av.active_reviews}/{av.weekly_review_cap})."
         )
-    ready_cnt = sum(1 for st in courts.values() if st.court == "merge")
+    ready_cnt = sum(
+        1
+        for num, st in courts.items()
+        if st.court == "merge"
+        and num in pr_by_num
+        and not _is_stale(pr_by_num[num], st)
+    )
     if ready_cnt > 0:
         suggestions.append(
-            f"有 **{ready_cnt}** 个 PR 已就绪可合入，建议优先推进合入以减少分支冲突。"
+            f"有 **{ready_cnt}** 个活跃 PR 已就绪可合入，建议优先推进合入以减少分支冲突。"
             if zh
-            else f"**{ready_cnt}** PR(s) are ready to merge; prioritize landing them first."
+            else f"**{ready_cnt}** active PR(s) are ready to merge; prioritize landing them first."
         )
-    triage_cnt = sum(1 for st in courts.values() if st.court == "triage")
+    triage_cnt = sum(
+        1
+        for num, st in courts.items()
+        if st.court == "triage"
+        and num in pr_by_num
+        and not _is_stale(pr_by_num[num], st)
+    )
     if triage_cnt >= 3:
         suggestions.append(
-            f"当前有 **{triage_cnt}** 个待分诊 PR，可在机器人对话中直接回复「一键按推荐分配」或指定评审人。"
+            f"当前有 **{triage_cnt}** 个活跃待分诊 PR，可在机器人对话中直接回复「一键按推荐分配」或指定评审人。"
             if zh
-            else f"**{triage_cnt}** PRs need triage; reply to the bot to assign reviewers quickly."
+            else f"**{triage_cnt}** active PRs need triage; reply to the bot to assign reviewers quickly."
         )
     return action_lines, suggestions[:max_suggestions]
 

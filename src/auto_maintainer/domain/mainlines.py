@@ -22,7 +22,7 @@ store their approved roadmap in the memory repo at ``roadmap/mainlines.yaml``.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlparse
@@ -163,6 +163,87 @@ def parse_feishu_url(url: str) -> FeishuDocRef | None:
         view_id=view_id or None,
         url=raw,
     )
+
+
+_ANY_HTTP_URL_RE = re.compile(r"https?://[^\s<>)\"'\]]+")
+
+
+def extract_feishu_urls(text: str, *, limit: int = 5) -> list[FeishuDocRef]:
+    """Extract distinct supported Feishu/Lark document URLs from free-form text."""
+    out: list[FeishuDocRef] = []
+    seen: set[tuple[str, str, str | None]] = set()
+    for m in _ANY_HTTP_URL_RE.finditer(text or ""):
+        candidate = m.group(0).rstrip(".,;:!?)。，；！？")
+        ref = parse_feishu_url(candidate)
+        if ref is None:
+            continue
+        sig = (ref.kind, ref.token, ref.table_id)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append(ref)
+        if len(out) >= limit:
+            break
+    return out
+
+
+_DOC_GH_PR_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)",
+    re.IGNORECASE,
+)
+_DOC_AM_PR_RE = re.compile(
+    r"/pr/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(\d+)\b",
+    re.IGNORECASE,
+)
+_DOC_NUM_REF_RE = re.compile(r"(?<![A-Za-z0-9_./&#])(?:PR\s*)?#(\d+)\b", re.IGNORECASE)
+
+
+def extract_doc_tracked_pr_numbers(
+    docs: Sequence[FeishuFetchedDoc],
+    *,
+    repo: str,
+    open_pr_numbers: Collection[int],
+    roadmap: MainlineRoadmap | None = None,
+) -> set[int]:
+    """Return open PR numbers explicitly tracked in Scrum / assignment / planning docs.
+
+    Intersects all extracted references with ``open_pr_numbers`` so dates, issue IDs,
+    or unrelated numbers never pollute the tracked PR set.
+    """
+    open_set = {int(n) for n in open_pr_numbers}
+    if not open_set:
+        return set()
+    repo_low = (repo or "").lower()
+    tracked: set[int] = set()
+
+    if roadmap is not None:
+        for ml in roadmap.mainlines:
+            if ml.status != "active":
+                continue
+            for d in ml.deliverables:
+                for n in d.linked_prs:
+                    if n in open_set:
+                        tracked.add(n)
+
+    for doc in docs:
+        md = doc.markdown or ""
+        if not md:
+            continue
+        for m in _DOC_GH_PR_RE.finditer(md):
+            if m.group(1).lower() == repo_low:
+                num = int(m.group(2))
+                if num in open_set:
+                    tracked.add(num)
+        for m in _DOC_AM_PR_RE.finditer(md):
+            if m.group(1).lower() == repo_low:
+                num = int(m.group(2))
+                if num in open_set:
+                    tracked.add(num)
+        for m in _DOC_NUM_REF_RE.finditer(md):
+            num = int(m.group(1))
+            if num in open_set:
+                tracked.add(num)
+    return tracked
 
 
 def infer_feishu_signals(

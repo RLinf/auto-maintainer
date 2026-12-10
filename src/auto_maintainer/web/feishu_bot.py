@@ -77,6 +77,7 @@ from .chat import (
     decide_chat_request,
     enrich_feishu_reply_md,
     keep_session,
+    prefetch_feishu_docs_block,
     run_chat_with_escalation,
     turn_route,
 )
@@ -416,13 +417,30 @@ def _extract_card_text(
             lines.append(f"**{node['title'].strip()}**")
         elif isinstance(node.get("title"), dict):
             _walk(node["title"])
-        for key in ("header", "text", "elements", "fields", "columns", "body", "extra"):
+        for key in (
+            "header",
+            "text",
+            "elements",
+            "fields",
+            "columns",
+            "body",
+            "extra",
+            "actions",
+            "multi_url",
+        ):
             if key in node and key != "title":
                 val = node[key]
                 if isinstance(val, str) and val.strip():
                     lines.append(val.strip())
                 else:
                     _walk(val)
+        for url_key in ("url", "href", "pc_url", "android_url", "ios_url"):
+            uval = node.get(url_key)
+            if isinstance(uval, str) and uval.strip().startswith(
+                ("http://", "https://")
+            ):
+                lines.append(uval.strip())
+                break
 
     _walk(obj)
     # Deduplicate consecutive identical lines while preserving order
@@ -1946,7 +1964,7 @@ async def handle_feishu_message(
                 "add_repo (onboard a repository — waits on a request card), "
                 "improve (change to auto-maintainer's own code — waits on a request card that the user can approve directly in Feishu by replying '批准'/'approve' or clicking the card button; multiple improve requests can be proposed and approved at once and execute sequentially), "
                 "or label / comment / rerun / request_reviewers / nudge / close. "
-                "Never invent data: use `am-read /api/...` to inspect PRs, dispatch, merge schedule, mainlines, CI, or settings when needed. "
+                "Never invent data: use `am-read /api/...` to inspect PRs, dispatch, merge schedule, mainlines, CI, settings, or Feishu docs (`am-read '/api/feishu/docs?repo=<owner>/<repo>'` for configured Scrum/Plan docs, or `am-read '/api/feishu/doc?url=<url>'` for any Feishu doc/wiki/bitable/sheet link). "
                 "Internal priority scores are private when posting to GitHub.",
                 "GROUP CHAT PERMISSION ISOLATION: This is a shared multi-user group room. "
                 f"The CURRENT speaker for this turn is @{user.login}. "
@@ -1979,6 +1997,9 @@ async def handle_feishu_message(
                 if failed_keys
                 else "",
                 reading_line(user.login),
+                await prefetch_feishu_docs_block(
+                    service, recent_user_text, allowed=bool(repos)
+                ),
                 notes_block(
                     await load_notes(service.store, user.login), "conversations"
                 )
