@@ -63,8 +63,10 @@ MAINLINE_DRAFT_STATE = "mainline_draft:{repo}"
 ALIGNMENTS_STATE = "mainline_alignments:{repo}"
 LAST_SYNC_STATE = "mainline_last_sync:{repo}"
 LAST_DOC_DIGEST_STATE = "mainline_last_doc_digest:{repo}"
+LAST_PLAN_DIGEST_STATE = "mainline_last_plan_digest:{repo}"
 
-SYNC_INTERVAL = timedelta(hours=1)
+SYNC_INTERVAL = timedelta(hours=6)
+SYNC_MARKER = "[AM-SYNC]"
 ALIGN_BATCH_SIZE = 30
 ACTIVE_STATUSES = (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING)
 
@@ -100,10 +102,21 @@ async def load_mainline_draft(store: Store, repo: str) -> dict[str, Any] | None:
     return raw if isinstance(raw, dict) and raw.get("roadmap") else None
 
 
+def _strip_am_sync_block(markdown: str) -> str:
+    """Drop any Auto-Maintainer managed ``[AM-SYNC]`` write-back section before hashing."""
+    lines: list[str] = []
+    for line in (markdown or "").splitlines():
+        if SYNC_MARKER in line:
+            break
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
 def _docs_fingerprint(docs: list[FeishuFetchedDoc]) -> str:
-    """Stable content digest across fetched Feishu docs, ignoring fetch timestamps."""
+    """Stable content digest across fetched Feishu docs, ignoring fetch timestamps
+    and Auto-Maintainer's own ``[AM-SYNC]`` write-back sections."""
     payload = [
-        (d.source_id, d.title.strip(), d.markdown.strip())
+        (d.source_id, d.title.strip(), _strip_am_sync_block(d.markdown))
         for d in sorted(docs, key=lambda item: item.source_id)
     ]
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -111,7 +124,12 @@ def _docs_fingerprint(docs: list[FeishuFetchedDoc]) -> str:
 
 
 def _roadmap_signature(roadmap: MainlineRoadmap | None) -> list[dict[str, Any]]:
-    """Normalized structural snapshot of mainlines & deliverables for change detection."""
+    """Normalized structural snapshot of mainlines & deliverables for draft detection.
+
+    Intentionally excludes volatile fields (LLM prose rewording in ``objective`` /
+    ``description``, dynamic ``doc_status``, and auto-linked PR/issue/topic IDs) so
+    background syncs only raise a pending draft on real planning changes.
+    """
     if roadmap is None:
         return []
     out: list[dict[str, Any]] = []
@@ -120,27 +138,19 @@ def _roadmap_signature(roadmap: MainlineRoadmap | None) -> list[dict[str, Any]]:
             {
                 "id": ml.id,
                 "title": ml.title.strip(),
-                "objective": ml.objective.strip(),
                 "priority": ml.priority,
                 "status": ml.status,
                 "owner": ml.owner or "",
                 "milestone": ml.milestone.strip(),
                 "target_date": ml.target_date or "",
-                "linked_categories": sorted(set(ml.linked_categories)),
-                "linked_tracking_issues": sorted(set(ml.linked_tracking_issues)),
                 "deliverables": [
                     {
                         "id": d.id,
                         "title": d.title.strip(),
-                        "description": d.description.strip(),
                         "owner": d.owner or "",
                         "owner_raw": d.owner_raw.strip(),
                         "critical_path": bool(d.critical_path),
                         "due_date": d.due_date or "",
-                        "doc_status": d.doc_status.strip(),
-                        "linked_prs": sorted(set(d.linked_prs)),
-                        "linked_issues": sorted(set(d.linked_issues)),
-                        "linked_topics": sorted(set(d.linked_topics)),
                     }
                     for d in ml.deliverables
                 ],
@@ -500,6 +510,9 @@ class MainlinePlaybook(Playbook):
 
         is_auto_scan = mode == "sync" and event.source == "scan"
         doc_digest = ""
+        plan_digest = ""
+        plan_changed = True
+        has_plan_sources = False
 
         if mode == "parse":
             raw_md = str(event.payload.get("markdown") or "").strip()
@@ -546,6 +559,12 @@ class MainlinePlaybook(Playbook):
                     or "could not fetch any Feishu document"
                 )
             doc_digest = _docs_fingerprint(fetched_docs)
+            plan_source_ids = {
+                s.id for s in sources if (not s.signals or "plan" in s.signals)
+            }
+            plan_docs = [d for d in fetched_docs if d.source_id in plan_source_ids]
+            has_plan_sources = bool(plan_docs)
+            plan_digest = _docs_fingerprint(plan_docs) if plan_docs else ""
             if is_auto_scan and current and current.mainlines:
                 prev_digest = await ctx.store.get_state(
                     LAST_DOC_DIGEST_STATE.format(repo=repo)
@@ -560,6 +579,15 @@ class MainlinePlaybook(Playbook):
                             "sources": len(fetched_docs),
                         }
                     )
+                prev_plan_digest = await ctx.store.get_state(
+                    LAST_PLAN_DIGEST_STATE.format(repo=repo)
+                )
+                if (
+                    has_plan_sources
+                    and isinstance(prev_plan_digest, str)
+                    and prev_plan_digest == plan_digest
+                ):
+                    plan_changed = False
 
         if ctx.report_step is not None:
             await ctx.report_step(
@@ -854,22 +882,31 @@ class MainlinePlaybook(Playbook):
             await ctx.store.set_state(
                 LAST_DOC_DIGEST_STATE.format(repo=repo), doc_digest
             )
+        if plan_digest:
+            await ctx.store.set_state(
+                LAST_PLAN_DIGEST_STATE.format(repo=repo), plan_digest
+            )
         await ctx.store.set_state(LAST_SYNC_STATE.format(repo=repo), now.isoformat())
 
-        if (
-            is_auto_scan
-            and current is not None
-            and current.mainlines
-            and _roadmap_signature(current) == _roadmap_signature(merged)
-        ):
-            return PlaybookResult(
-                result={
-                    "skipped": "roadmap unchanged",
-                    "sources": len(fetched_docs),
-                    "synced_assignments": synced_assignments,
-                    "errors": len(fetch_errors),
-                }
-            )
+        if is_auto_scan and current is not None and current.mainlines:
+            if has_plan_sources and not plan_changed:
+                return PlaybookResult(
+                    result={
+                        "skipped": "plan docs unchanged",
+                        "sources": len(fetched_docs),
+                        "synced_assignments": synced_assignments,
+                        "errors": len(fetch_errors),
+                    }
+                )
+            if _roadmap_signature(current) == _roadmap_signature(merged):
+                return PlaybookResult(
+                    result={
+                        "skipped": "roadmap unchanged",
+                        "sources": len(fetched_docs),
+                        "synced_assignments": synced_assignments,
+                        "errors": len(fetch_errors),
+                    }
+                )
 
         draft_payload = {
             "roadmap": merged.model_dump(mode="json"),
@@ -877,6 +914,8 @@ class MainlinePlaybook(Playbook):
             "source_titles": [d.title for d in fetched_docs],
             "fetch_errors": fetch_errors,
             "synced_assignments": synced_assignments,
+            "doc_digest": doc_digest,
+            "plan_digest": plan_digest,
             "generated_at": now.isoformat(),
         }
         await ctx.store.set_state(MAINLINE_DRAFT_STATE.format(repo=repo), draft_payload)
@@ -1069,6 +1108,7 @@ class MainlineScan(Playbook):
     """
 
     name = "mainline_scan"
+    pool = "io"
     triggers = ()
     tick_names = ("review_scan",)
 
@@ -1090,22 +1130,51 @@ class MainlineScan(Playbook):
         ):
             return PlaybookResult(result={"skipped": "mainline_sync already active"})
 
-        # 1. Sync Feishu sources every SYNC_INTERVAL when configured
+        # 1. Check Feishu sources every SYNC_INTERVAL; skip spawning mainline_sync
+        #    entirely when the fetched document content fingerprint is unchanged.
         enabled_sources = [s for s in roadmap.sources if s.enabled]
         if enabled_sources and ctx.feishu is not None:
             st = await ctx.feishu.status()
             if st.get("app_configured"):
+                now = ctx.clock.now()
                 raw_last = await ctx.store.get_state(LAST_SYNC_STATE.format(repo=repo))
                 due = True
                 if isinstance(raw_last, str):
                     try:
-                        due = (
-                            ctx.clock.now() - datetime.fromisoformat(raw_last)
-                            >= SYNC_INTERVAL
-                        )
+                        due = now - datetime.fromisoformat(raw_last) >= SYNC_INTERVAL
                     except ValueError:
                         due = True
                 if due:
+                    if roadmap.mainlines:
+                        fetched_docs: list[FeishuFetchedDoc] = []
+                        for src in enabled_sources:
+                            ref = parse_feishu_url(src.url)
+                            if ref is None:
+                                continue
+                            try:
+                                doc = await ctx.feishu.fetch_doc(ref, source_id=src.id)
+                                fetched_docs.append(doc)
+                                await ctx.store.set_state(
+                                    DOC_CACHE_STATE.format(repo=repo, source_id=src.id),
+                                    doc.model_dump(mode="json"),
+                                )
+                            except Exception:
+                                continue
+                        if fetched_docs:
+                            digest = _docs_fingerprint(fetched_docs)
+                            prev_digest = await ctx.store.get_state(
+                                LAST_DOC_DIGEST_STATE.format(repo=repo)
+                            )
+                            if isinstance(prev_digest, str) and prev_digest == digest:
+                                await ctx.store.set_state(
+                                    LAST_SYNC_STATE.format(repo=repo), now.isoformat()
+                                )
+                                return PlaybookResult(
+                                    result={
+                                        "skipped": "docs unchanged",
+                                        "sources": len(fetched_docs),
+                                    }
+                                )
                     return PlaybookResult(
                         events=[
                             Event(

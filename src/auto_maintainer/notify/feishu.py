@@ -468,7 +468,12 @@ class FeishuClient:
             markdown = docx_blocks_to_markdown(blocks)
         except Exception:
             raw = await self._get(f"/docx/v1/documents/{document_id}/raw_content")
-            markdown = str(raw.get("content") or "").strip()
+            raw_lines: list[str] = []
+            for line in str(raw.get("content") or "").splitlines():
+                if SYNC_MARKER in line:
+                    break
+                raw_lines.append(line)
+            markdown = "\n".join(raw_lines).strip()
 
         return FeishuFetchedDoc(
             source_id=source_id,

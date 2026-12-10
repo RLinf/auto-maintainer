@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -1377,5 +1377,79 @@ async def test_mainline_auto_scan_skips_unchanged_docs_and_identical_roadmap(
             draft = (await c.get(f"/api/repos/{REPO}/mainlines")).json()["draft"]
             assert draft is not None
             assert len(draft["roadmap"]["mainlines"][0]["deliverables"]) == 2
+
+            # 4. Discarding the draft locks in its digest; a subsequent scan with
+            #    unchanged content (or only [AM-SYNC] write-back timestamp churn)
+            #    spawns ZERO mainline_sync jobs and creates NO new draft!
+            disc = await c.delete(f"/api/repos/{REPO}/mainlines/draft")
+            assert disc.status_code == 200
+            assert (await c.get(f"/api/repos/{REPO}/mainlines")).json()["draft"] is None
+
+            h.feishu.docs["DocDedup123"] = FeishuFetchedDoc(
+                source_id="src_q2",
+                title="Q2 Plan",
+                kind="docx",
+                revision="4",
+                markdown=(
+                    "# Real Hardware\n- Arm driver v2\n- Hand driver v3\n\n"
+                    "## [AM-SYNC] 实时进展\n更新时间: 2026-12-10 08:00:00 UTC"
+                ),
+            )
+            from auto_maintainer.playbooks.mainline_sync import (
+                LAST_SYNC_STATE,
+                SYNC_INTERVAL,
+            )
+
+            # Pretend SYNC_INTERVAL elapsed so MainlineScan checks Feishu docs
+            old_ts = (h.clock.now() - SYNC_INTERVAL - timedelta(minutes=5)).isoformat()
+            await h.store.set_state(LAST_SYNC_STATE.format(repo=REPO), old_ts)
+            sync_jobs_before = len(
+                await h.store.list_jobs(repo=REPO, playbooks=["mainline_sync"])
+            )
+            await h.emit(
+                Event(
+                    kind=EventKind.SCHEDULE_TICK,
+                    repo=REPO,
+                    payload={"name": "review_scan"},
+                    source="schedule",
+                )
+            )
+            sync_jobs_after = len(
+                await h.store.list_jobs(repo=REPO, playbooks=["mainline_sync"])
+            )
+            assert sync_jobs_after == sync_jobs_before
+            assert llm_calls == 3
+            assert (await c.get(f"/api/repos/{REPO}/mainlines")).json()["draft"] is None
+
+            # 5. Adding a Scrum-only source and editing ONLY the Scrum doc must NOT
+            #    create a mainline planning draft when the Plan doc is unchanged!
+            scrum_url = "https://org.feishu.cn/docx/DocScrum456"
+            h.feishu.docs["DocScrum456"] = FeishuFetchedDoc(
+                source_id="src_scrum",
+                title="Daily Scrum",
+                kind="docx",
+                revision="1",
+                markdown="## Daily standup\n- Alice working on PR #10",
+            )
+            add_scrum = await c.post(
+                f"/api/repos/{REPO}/mainlines/sources",
+                json={
+                    "title": "Daily Scrum",
+                    "url": scrum_url,
+                    "role": "scrum",
+                    "signals": ["scrum"],
+                    "sync_now": False,
+                },
+            )
+            assert add_scrum.status_code == 200
+            await h.emit(
+                Event(
+                    kind=EventKind.MAINLINE_SYNC,
+                    repo=REPO,
+                    payload={"mode": "sync"},
+                    source="scan",
+                )
+            )
+            assert (await c.get(f"/api/repos/{REPO}/mainlines")).json()["draft"] is None
     finally:
         await h.close()

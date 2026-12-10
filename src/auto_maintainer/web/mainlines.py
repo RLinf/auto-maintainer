@@ -77,6 +77,9 @@ from ..domain.secrets import redact_secrets
 from ..playbooks.classify import resolve_taxonomy
 from ..playbooks.dispatch_plan import load_digest_config
 from ..playbooks.mainline_sync import (
+    LAST_DOC_DIGEST_STATE,
+    LAST_PLAN_DIGEST_STATE,
+    LAST_SYNC_STATE,
     MAINLINE_DRAFT_STATE,
     load_alignments,
     load_cached_doc,
@@ -1518,6 +1521,17 @@ def build_router() -> APIRouter:
             f"Apply synced task mainlines for {repo}",
         )
         if applied:
+            if isinstance(draft.get("doc_digest"), str) and draft["doc_digest"]:
+                await service.store.set_state(
+                    LAST_DOC_DIGEST_STATE.format(repo=repo), draft["doc_digest"]
+                )
+            if isinstance(draft.get("plan_digest"), str) and draft["plan_digest"]:
+                await service.store.set_state(
+                    LAST_PLAN_DIGEST_STATE.format(repo=repo), draft["plan_digest"]
+                )
+            await service.store.set_state(
+                LAST_SYNC_STATE.format(repo=repo), service.a.clock.now().isoformat()
+            )
             await service.store.set_state(MAINLINE_DRAFT_STATE.format(repo=repo), None)
         return {
             "applied": applied,
@@ -1533,6 +1547,19 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        draft = await load_mainline_draft(service.store, repo)
+        if isinstance(draft, dict):
+            if isinstance(draft.get("doc_digest"), str) and draft["doc_digest"]:
+                await service.store.set_state(
+                    LAST_DOC_DIGEST_STATE.format(repo=repo), draft["doc_digest"]
+                )
+            if isinstance(draft.get("plan_digest"), str) and draft["plan_digest"]:
+                await service.store.set_state(
+                    LAST_PLAN_DIGEST_STATE.format(repo=repo), draft["plan_digest"]
+                )
+            await service.store.set_state(
+                LAST_SYNC_STATE.format(repo=repo), service.a.clock.now().isoformat()
+            )
         await service.store.set_state(MAINLINE_DRAFT_STATE.format(repo=repo), None)
         return {"discarded": True}
 
