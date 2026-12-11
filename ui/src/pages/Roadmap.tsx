@@ -36,6 +36,12 @@ import {
 import { DispatchTab, useRepoDispatch } from "../dispatch";
 import { openJob } from "../openJob";
 import { RepoTabs, useRepoScope } from "../repoScope";
+import {
+  MainlineProgressDrawer,
+  MainlineTimelineStrip,
+  ScrumBoardTab,
+  useRepoScrum,
+} from "../scrum";
 import { CATEGORY_COLORS } from "../taxonomy";
 import { Skeleton, Tabs, useTab, useToast } from "../ui";
 import { Person } from "../avatar";
@@ -91,14 +97,18 @@ export default function RoadmapPage() {
   const repos = useRepos();
   const names = (repos.data ?? []).map((r) => r.repo).sort((a, b) => a.localeCompare(b));
   const [scope, setScope] = useRepoScope(names);
+  const [scrumDate, setScrumDate] = useState<string>("");
   const q = useRepoMainlines(scope);
+  const sq = useRepoScrum(scope, scrumDate || undefined);
   const dq = useRepoDispatch(scope);
   const data = q.data;
 
   const unstaffedBadge = (dq.data?.unstaffed_prs.length ?? 0) + (dq.data?.unowned_issues.length ?? 0);
+  const scrumCount = sq.data?.day.entries.length ?? 0;
   const planCount = (data?.roadmap?.mainlines.length ?? 0) + (data?.emergent_tasks?.length ?? 0);
   const tabs = [
-    { id: "mainlines", label: t("Plan & Scrum"), count: planCount },
+    { id: "scrum", label: t("Daily Scrum & PRs"), count: scrumCount },
+    { id: "mainlines", label: t("Mainlines & Timeline"), count: planCount },
     { id: "dispatch", label: t("PR Assignment"), count: unstaffedBadge },
     { id: "feishu", label: t("Feishu & Planning"), count: data?.roadmap?.sources.length ?? 0 },
   ];
@@ -113,9 +123,9 @@ export default function RoadmapPage() {
     <div className="stack" style={{ gap: 16 }}>
       <PageHead
         title={t("Task mainlines")}
-        sub={t("Unified project hub: connect any Feishu Plan / Scrum / PR Assignment docs (or run automatically from GitHub), reconcile live progress, and feed updates back to Feishu docs and members.")}
+        sub={t("Scrum & roadmap workspace: manage focus PRs and daily project updates synced with Feishu Scrum docs, and track strategic mainlines & timelines.")}
       />
-      <RepoTabs names={names} scope={scope} onPick={setScope} />
+      <RepoTabs names={names} scope={scope} onPick={(next) => { setScope(next); setScrumDate(""); }} />
       {scope && <MainlineSyncProgress repo={scope} />}
 
       {!scope ? (
@@ -129,6 +139,16 @@ export default function RoadmapPage() {
       ) : data ? (
         <>
           <Tabs tabs={tabs} active={tab} onChange={setTab} />
+          {tab === "scrum" && (
+            <ScrumBoardTab
+              repo={scope}
+              mainlinesData={data}
+              scrumQuery={sq}
+              selectedDate={scrumDate}
+              onSelectDate={setScrumDate}
+              onSwitchTab={setTab}
+            />
+          )}
           {tab === "mainlines" && (
             <MainlinesTab repo={scope} data={data} onSwitchTab={setTab} onOpenFeishuGuide={openFeishuGuide} />
           )}
@@ -533,6 +553,18 @@ function MainlinesTab({
         <GapsTab repo={repo} data={data} />
       ) : (
         <>
+      {/* Mainline Timeline Strip */}
+      {viewFilter === "all" && mainlines.length > 0 && !editing && (
+        <MainlineTimelineStrip
+          mainlines={mainlines}
+          summaries={data.summaries}
+          onSelectMainline={(id) => {
+            setExpandedPersist((prev) => ({ ...prev, [id]: true }));
+            document.getElementById(`ml-card-${id}`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }}
+        />
+      )}
+
       {/* Mainline Cards */}
       {mainlines.length === 0 && !editing ? (
         <section className="card stack" style={{ gap: 14 }}>
@@ -614,10 +646,11 @@ function MainlinesTab({
             const isOpen = expanded[ml.id] ?? true;
             const totalDeliv = ml.deliverables.length;
             const doneDeliv = sum?.done_deliverables ?? 0;
-            const pct = totalDeliv > 0 ? Math.round((doneDeliv / totalDeliv) * 100) : 0;
+            const computedPct = totalDeliv > 0 ? Math.round((doneDeliv / totalDeliv) * 100) : ml.status === "completed" ? 100 : 0;
+            const pct = sum?.progress_pct ?? computedPct;
 
             return (
-              <section key={ml.id} className={`card ml-card cat-${ml.color}`}>
+              <section id={`ml-card-${ml.id}`} key={ml.id} className={`card ml-card cat-${ml.color}`}>
                 <div className="ml-card-head">
                   <button
                     type="button"
@@ -634,7 +667,11 @@ function MainlinesTab({
                       <strong style={{ fontSize: 15 }}>{ml.title}</strong>
                       {ml.status !== "active" && <span className="pill status-idle">{t(ml.status)}</span>}
                       {ml.milestone && <span className="pill">{ml.milestone}</span>}
-                      {ml.target_date && <span className="small muted">{ml.target_date}</span>}
+                      {(ml.start_date || ml.target_date) && (
+                        <span className="small muted num">
+                          {ml.start_date || "?"} → {ml.target_date || "?"}
+                        </span>
+                      )}
                       {ml.pinned && (
                         <span className="small muted" title={t("Pinned: preserved during Feishu sync")}>
                           · {t("pinned")}
@@ -664,11 +701,13 @@ function MainlinesTab({
                   </div>
                 </div>
 
-                {totalDeliv > 0 && (
+                {(totalDeliv > 0 || ml.progress_override != null) && (
                   <div className="ml-progress-track">
                     <div className={`ml-progress-fill cat-bg-${ml.color}`} style={{ width: `${pct}%` }} />
                   </div>
                 )}
+
+                <MainlineProgressDrawer repo={repo} ml={ml} computedPct={computedPct} />
 
                 {isOpen && (
                   <div className="ml-deliverables">
@@ -889,7 +928,23 @@ function MainlineEditor({
             <input
               value={ml.milestone}
               onChange={(e) => setMl({ ...ml, milestone: e.target.value })}
-              placeholder="v0.2 / Q2"
+              placeholder="v0.5 / Q2"
+            />
+          </label>
+          <label className="stack" style={{ gap: 4 }}>
+            <span className="small muted">{t("Start date")}</span>
+            <input
+              type="date"
+              value={ml.start_date ?? ""}
+              onChange={(e) => setMl({ ...ml, start_date: e.target.value || null })}
+            />
+          </label>
+          <label className="stack" style={{ gap: 4 }}>
+            <span className="small muted">{t("Target date")}</span>
+            <input
+              type="date"
+              value={ml.target_date ?? ""}
+              onChange={(e) => setMl({ ...ml, target_date: e.target.value || null })}
             />
           </label>
         </div>

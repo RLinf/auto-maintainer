@@ -1,0 +1,1789 @@
+// Daily Scrum & Focus PR Board + Release Banner + Mainline Timeline & Progress Drawer.
+// Mirrors the team's Feishu Scrum workflow (# Release, # PR, # YYYY.MM.DD) with
+// inline editing and safe, section-targeted Feishu write-back (manual by default,
+// with optional 5-second auto-sync toggle and revision conflict detection).
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  api,
+  type Mainline,
+  type MainlineMilestone,
+  type MainlineSummary,
+  type ReleaseInfo,
+  type RepoMainlinesView,
+  type ScrumBoardView,
+  type ScrumDay,
+  type ScrumEntry,
+  type ScrumEntryKind,
+  type ScrumFocusPr,
+  type ScrumPushResult,
+  type ScrumTrackedPr,
+} from "./api";
+import { Person } from "./avatar";
+import { ErrorBox, prPath, Section, useAct, When } from "./components";
+import { useT } from "./i18n";
+import { Icon } from "./icons";
+import { Skeleton, useToast } from "./ui";
+
+export function useRepoScrum(repo: string | null, date?: string) {
+  return useQuery({
+    queryKey: ["scrum", repo, date ?? ""],
+    queryFn: () =>
+      api.get<ScrumBoardView>(
+        `/api/repos/${repo}/scrum${date ? `?date=${encodeURIComponent(date)}` : ""}`,
+      ),
+    enabled: !!repo,
+    refetchInterval: 30_000,
+  });
+}
+
+function fmtAge(hours: number): string {
+  if (hours < 24) return `${Math.max(1, Math.round(hours))}h`;
+  return `${Math.round(hours / 24)}d`;
+}
+
+function daysUntil(isoDate?: string | null): number | null {
+  if (!isoDate) return null;
+  const parsed = Date.parse(`${isoDate}T00:00:00Z`);
+  if (Number.isNaN(parsed)) return null;
+  const todayUtc = Date.UTC(
+    new Date().getUTCFullYear(),
+    new Date().getUTCMonth(),
+    new Date().getUTCDate(),
+  );
+  return Math.round((parsed - todayUtc) / 86_400_000);
+}
+
+function extractPrNumbersFromText(text: string): number[] {
+  const out: number[] = [];
+  const seen = new Set<number>();
+  const re = /(?:#|\/pull\/)(\d{1,7})\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const n = Number(m[1]);
+    if (n > 0 && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
+  }
+  return out;
+}
+
+function makeLocalId(prefix: string): string {
+  return `${prefix}_${Math.random().toString(36).slice(2, 9)}`;
+}
+
+// ---- Top Release Banner ------------------------------------------------------------------------
+
+export function ReleaseBanner({
+  repo,
+  scrum,
+  summaries,
+  onSyncTrigger,
+}: {
+  repo: string;
+  scrum: ScrumBoardView;
+  summaries: MainlineSummary[];
+  onSyncTrigger?: (section: "release") => void;
+}) {
+  const t = useT();
+  const toast = useToast();
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState<ReleaseInfo>(scrum.release);
+  const [msText, setMsText] = useState((scrum.release.milestones ?? []).join("\n"));
+
+  useEffect(() => {
+    if (!editing) {
+      setForm(scrum.release);
+      setMsText((scrum.release.milestones ?? []).join("\n"));
+    }
+  }, [scrum.release, editing]);
+
+  const saveRelease = useAct(
+    (release: ReleaseInfo) =>
+      api.put<{ ok: boolean; release: ReleaseInfo }>(`/api/repos/${repo}/scrum/release`, { release }),
+    [["scrum", repo]],
+  );
+
+  const active = summaries.filter((s) => s.status !== "paused");
+  const totalD = active.reduce((acc, s) => acc + s.total_deliverables, 0);
+  const doneD = active.reduce((acc, s) => acc + s.done_deliverables, 0);
+  const overallPct =
+    active.length > 0
+      ? Math.round(active.reduce((acc, s) => acc + s.progress_pct, 0) / active.length)
+      : 0;
+  const relDays = daysUntil(scrum.release.release_date);
+  const freezeDays = daysUntil(scrum.release.code_freeze_date);
+  const hasInfo = !!(
+    scrum.release.version ||
+    scrum.release.theme ||
+    scrum.release.release_manager ||
+    scrum.release.release_date ||
+    scrum.release.code_freeze_date ||
+    scrum.release.milestones.length
+  );
+
+  const handleSave = () => {
+    const clean: ReleaseInfo = {
+      version: form.version.trim(),
+      theme: form.theme.trim(),
+      release_manager: form.release_manager.trim().replace(/^@/, ""),
+      code_freeze_date: form.code_freeze_date?.trim() || null,
+      release_date: form.release_date?.trim() || null,
+      milestones: msText
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 12),
+    };
+    saveRelease.mutate(clean, {
+      onSuccess: () => {
+        setEditing(false);
+        toast({ title: t("Release info saved"), icon: "check" });
+        onSyncTrigger?.("release");
+      },
+    });
+  };
+
+  if (editing) {
+    return (
+      <section className="card scrum-release-banner stack" style={{ gap: 10 }}>
+        <div className="row" style={{ gap: 8, justifyContent: "space-between" }}>
+          <strong>{t("Edit Release & Milestones")}</strong>
+          <div className="row" style={{ gap: 6 }}>
+            <button type="button" className="primary sm" disabled={saveRelease.isPending} onClick={handleSave}>
+              <Icon name="check" size={13} />
+              {saveRelease.isPending ? t("Saving…") : t("Save")}
+            </button>
+            <button type="button" className="ghost sm" onClick={() => setEditing(false)}>
+              {t("Cancel")}
+            </button>
+          </div>
+        </div>
+        <div className="ml-editor-grid">
+          <label className="stack" style={{ gap: 3 }}>
+            <span className="small muted">{t("Version")}</span>
+            <input
+              value={form.version}
+              onChange={(e) => setForm({ ...form, version: e.target.value })}
+              placeholder="v0.5"
+            />
+          </label>
+          <label className="stack" style={{ gap: 3 }}>
+            <span className="small muted">{t("Release Manager")}</span>
+            <input
+              value={form.release_manager}
+              onChange={(e) => setForm({ ...form, release_manager: e.target.value })}
+              placeholder="github_login"
+            />
+          </label>
+          <label className="stack" style={{ gap: 3 }}>
+            <span className="small muted">{t("Code Freeze")}</span>
+            <input
+              type="date"
+              value={form.code_freeze_date ?? ""}
+              onChange={(e) => setForm({ ...form, code_freeze_date: e.target.value || null })}
+            />
+          </label>
+          <label className="stack" style={{ gap: 3 }}>
+            <span className="small muted">{t("Release Date")}</span>
+            <input
+              type="date"
+              value={form.release_date ?? ""}
+              onChange={(e) => setForm({ ...form, release_date: e.target.value || null })}
+            />
+          </label>
+        </div>
+        <label className="stack" style={{ gap: 3 }}>
+          <span className="small muted">{t("Release Theme")}</span>
+          <input
+            value={form.theme}
+            onChange={(e) => setForm({ ...form, theme: e.target.value })}
+            placeholder={t("e.g. Embodied Agentic RL & Multi-Robot Support")}
+          />
+        </label>
+        <label className="stack" style={{ gap: 3 }}>
+          <span className="small muted">{t("Key Milestones (one per line)")}</span>
+          <textarea
+            rows={2}
+            value={msText}
+            onChange={(e) => setMsText(e.target.value)}
+            placeholder={t("e.g. 2027-01-20 Feature complete")}
+          />
+        </label>
+        <ErrorBox error={saveRelease.error} />
+      </section>
+    );
+  }
+
+  return (
+    <section className="card scrum-release-banner">
+      <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+        <span className="pill status-ok" style={{ fontWeight: 600 }}>
+          <Icon name="compass" size={12} />
+          {scrum.release.version || t("Release")}
+        </span>
+        <div className="stack tax-grow" style={{ gap: 2, minWidth: 200 }}>
+          <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <strong>{scrum.release.theme || (hasInfo ? t("Active release") : t("Set release theme & milestones"))}</strong>
+            {scrum.release.release_manager && (
+              <span className="small muted row" style={{ gap: 4 }}>
+                <span>RM:</span>
+                <Person login={scrum.release.release_manager} />
+              </span>
+            )}
+          </div>
+          <div className="row small muted" style={{ gap: 10, flexWrap: "wrap" }}>
+            {scrum.release.code_freeze_date && (
+              <span>
+                Code Freeze: <strong>{scrum.release.code_freeze_date}</strong>
+                {freezeDays !== null && ` (${freezeDays >= 0 ? `T-${freezeDays}d` : `${Math.abs(freezeDays)}d ago`})`}
+              </span>
+            )}
+            {scrum.release.release_date && (
+              <span>
+                Release: <strong>{scrum.release.release_date}</strong>
+                {relDays !== null && ` (${relDays >= 0 ? `T-${relDays}d` : `${Math.abs(relDays)}d ago`})`}
+              </span>
+            )}
+            {active.length > 0 && (
+              <span>
+                {t("Overall progress")}: <strong>{overallPct}%</strong>
+                {totalD > 0 ? ` (${doneD}/${totalD})` : ""}
+              </span>
+            )}
+          </div>
+        </div>
+        {scrum.can_edit && (
+          <button type="button" className="ghost sm" onClick={() => setEditing(true)}>
+            <Icon name="pencil" size={13} />
+            {t("Edit release")}
+          </button>
+        )}
+      </div>
+      {scrum.release.milestones.length > 0 && (
+        <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+          {scrum.release.milestones.map((ms, i) => (
+            <span key={i} className="pill small">
+              🏁 {ms}
+            </span>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+// ---- Tab 1: Daily Scrum & Focus PR Workspace ---------------------------------------------------
+
+export function ScrumBoardTab({
+  repo,
+  mainlinesData,
+  scrumQuery,
+  selectedDate,
+  onSelectDate,
+  onSwitchTab,
+}: {
+  repo: string;
+  mainlinesData: RepoMainlinesView;
+  scrumQuery: ReturnType<typeof useRepoScrum>;
+  selectedDate: string;
+  onSelectDate: (d: string) => void;
+  onSwitchTab: (tab: string) => void;
+}) {
+  const t = useT();
+  const toast = useToast();
+  const qc = useQueryClient();
+  const data = scrumQuery.data;
+  const mainlines = mainlinesData.roadmap?.mainlines ?? [];
+
+  // Local editable state for the selected Scrum day
+  const [dayDraft, setDayDraft] = useState<ScrumDay | null>(null);
+  const [feishuDirty, setFeishuDirty] = useState(false);
+  const [conflictInfo, setConflictInfo] = useState<ScrumPushResult | null>(null);
+  const [prFilter, setPrFilter] = useState<"all" | "tracked" | "review" | "ci" | "merge">("all");
+  const [mlFilter, setMlFilter] = useState<string>("all");
+  const [addPrNum, setAddPrNum] = useState<string>("");
+  const [editingNotePr, setEditingNotePr] = useState<number | null>(null);
+  const [noteDraft, setNoteDraft] = useState<string>("");
+
+  // Quick-add entry form state
+  const [newMainlineId, setNewMainlineId] = useState<string>("");
+  const [newSubtopic, setNewSubtopic] = useState<string>("");
+  const [newKind, setNewKind] = useState<ScrumEntryKind>("progress");
+  const [newText, setNewText] = useState<string>("");
+  const [newOwner, setNewOwner] = useState<string>("");
+
+  // Inline edit state for an existing ScrumEntry
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
+  const [editEntryDraft, setEditEntryDraft] = useState<ScrumEntry | null>(null);
+
+  // Collapsible groups persisted in localStorage
+  const collapseKey = `am.scrum.groups.${repo}`;
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem(collapseKey);
+      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const toggleGroup = (key: string) =>
+    setCollapsed((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      try {
+        localStorage.setItem(collapseKey, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+
+  // Sync server day into local state when date or server version changes
+  const lastServerStamp = useRef<string>("");
+  useEffect(() => {
+    if (!data?.day) return;
+    const stamp = `${data.selected_date}:${data.day.updated_at ?? ""}:${data.day.entries.length}`;
+    if (stamp !== lastServerStamp.current) {
+      lastServerStamp.current = stamp;
+      setDayDraft(data.day);
+    }
+  }, [data?.day, data?.selected_date]);
+
+  const saveDay = useAct(
+    (payload: { date: string; summary: string; entries: ScrumEntry[] }) =>
+      api.put<{ ok: boolean; day: ScrumDay }>(
+        `/api/repos/${repo}/scrum/day/${encodeURIComponent(payload.date)}`,
+        { summary: payload.summary, entries: payload.entries },
+      ),
+    [["scrum", repo]],
+  );
+
+  const generateDraft = useAct(
+    (date: string) =>
+      api.post<{ ok: boolean; added: number; day: ScrumDay }>(
+        `/api/repos/${repo}/scrum/day/${encodeURIComponent(date)}/generate-draft`,
+        {},
+      ),
+    [["scrum", repo]],
+  );
+
+  const saveTrackedPrs = useAct(
+    (tracked_prs: ScrumTrackedPr[]) =>
+      api.put<{ ok: boolean; tracked_prs: ScrumTrackedPr[] }>(
+        `/api/repos/${repo}/scrum/tracked-prs`,
+        { tracked_prs },
+      ),
+    [["scrum", repo]],
+  );
+
+  const saveSettings = useAct(
+    (body: { auto_sync_feishu?: boolean; scrum_source_id?: string | null }) =>
+      api.put<{ ok: boolean; auto_sync_feishu: boolean; scrum_source_id: string | null }>(
+        `/api/repos/${repo}/scrum/prefs`,
+        body,
+      ),
+    [["scrum", repo]],
+  );
+
+  const pullFeishu = useAct(
+    (body: { source_id?: string | null; overwrite_date?: string | null }) =>
+      api.post<{ ok: boolean; source_title: string; days_imported: string[]; prs_found: number }>(
+        `/api/repos/${repo}/scrum/feishu/pull`,
+        body,
+      ),
+    [["scrum", repo], ["mainlines", repo]],
+  );
+
+  const pushFeishu = useAct(
+    (body: {
+      source_id?: string | null;
+      date?: string | null;
+      include_release?: boolean;
+      include_pr?: boolean;
+      include_day?: boolean;
+      force?: boolean;
+    }) => api.post<ScrumPushResult>(`/api/repos/${repo}/scrum/feishu/push`, body),
+    [["scrum", repo]],
+  );
+
+  const promoteToMainline = useAct(
+    (payload: { mainlineId: string; summary: string; date: string; pr_numbers: number[] }) =>
+      api.post<{ applied: boolean; reason: string }>(
+        `/api/repos/${repo}/mainlines/${encodeURIComponent(payload.mainlineId)}/progress`,
+        { summary: payload.summary, date: payload.date, pr_numbers: payload.pr_numbers },
+      ),
+    [["mainlines", repo]],
+  );
+
+  // Debounced 5s auto-sync timer (only active when user explicitly enabled auto_sync_feishu!)
+  const autoTimer = useRef<number | null>(null);
+  const scheduleAutoPush = (dateStr: string) => {
+    setFeishuDirty(true);
+    if (!data?.auto_sync_feishu || !data?.scrum_source || !data?.feishu_app_configured) return;
+    if (autoTimer.current !== null) window.clearTimeout(autoTimer.current);
+    autoTimer.current = window.setTimeout(() => {
+      autoTimer.current = null;
+      pushFeishu.mutate(
+        {
+          source_id: data.scrum_source?.id ?? null,
+          date: dateStr,
+          include_release: true,
+          include_pr: true,
+          include_day: true,
+          force: false,
+        },
+        {
+          onSuccess: (res) => {
+            if (res.conflict) {
+              setConflictInfo(res);
+              toast({
+                title: t("Feishu document was modified externally"),
+                body: t("Pull latest or force overwrite this section."),
+                icon: "alert",
+              });
+            } else if (res.ok) {
+              setFeishuDirty(false);
+              setConflictInfo(null);
+            }
+          },
+        },
+      );
+    }, 5000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (autoTimer.current !== null) window.clearTimeout(autoTimer.current);
+    };
+  }, []);
+
+  if (scrumQuery.isLoading && !data) {
+    return (
+      <div className="card">
+        <Skeleton rows={6} />
+      </div>
+    );
+  }
+  if (scrumQuery.error) {
+    return <ErrorBox error={scrumQuery.error} />;
+  }
+  if (!data) return null;
+
+  const activeDay = dayDraft ?? data.day;
+  const activeDate = selectedDate || data.selected_date;
+
+  const persistDay = (next: ScrumDay, toastMsg?: string) => {
+    setDayDraft(next);
+    saveDay.mutate(
+      { date: next.date, summary: next.summary, entries: next.entries },
+      {
+        onSuccess: (res) => {
+          lastServerStamp.current = `${res.day.date}:${res.day.updated_at ?? ""}:${res.day.entries.length}`;
+          setDayDraft(res.day);
+          if (toastMsg) toast({ title: toastMsg, icon: "check" });
+          scheduleAutoPush(next.date);
+        },
+      },
+    );
+  };
+
+  const handleManualPush = (force = false) => {
+    if (autoTimer.current !== null) {
+      window.clearTimeout(autoTimer.current);
+      autoTimer.current = null;
+    }
+    pushFeishu.mutate(
+      {
+        source_id: data.scrum_source?.id ?? null,
+        date: activeDate,
+        include_release: true,
+        include_pr: true,
+        include_day: true,
+        force,
+      },
+      {
+        onSuccess: (res) => {
+          if (res.conflict) {
+            setConflictInfo(res);
+            toast({
+              title: t("Feishu doc changed by someone else"),
+              body: t("Choose Pull latest or Force overwrite."),
+              icon: "alert",
+            });
+          } else if (res.ok) {
+            setFeishuDirty(false);
+            setConflictInfo(null);
+            toast({
+              title: t("Synced to Feishu Scrum doc"),
+              body: `${res.source_title ?? ""} (${(res.updated_sections ?? []).join(", ")})`,
+              icon: "check",
+            });
+          } else {
+            toast({
+              title: t("Feishu sync failed"),
+              body: res.reason || t("Unknown error"),
+              icon: "alert",
+            });
+          }
+        },
+      },
+    );
+  };
+
+  const handlePull = (overwriteCurrentDate = false) => {
+    pullFeishu.mutate(
+      {
+        source_id: data.scrum_source?.id ?? null,
+        overwrite_date: overwriteCurrentDate ? activeDate : null,
+      },
+      {
+        onSuccess: (res) => {
+          setConflictInfo(null);
+          setFeishuDirty(false);
+          lastServerStamp.current = "";
+          qc.invalidateQueries({ queryKey: ["scrum", repo] });
+          toast({
+            title: t("Pulled latest from Feishu"),
+            body: `${res.source_title} · ${res.days_imported.length} ${t("days")} · ${res.prs_found} PRs`,
+            icon: "check",
+          });
+        },
+      },
+    );
+  };
+
+  // Focus PR operations
+  const togglePinPr = (prNum: number, currentlyTracked: boolean) => {
+    const next = currentlyTracked
+      ? data.tracked_prs.filter((tp) => tp.number !== prNum)
+      : [{ number: prNum, note: "", priority_tag: "", pinned: true }, ...data.tracked_prs];
+    saveTrackedPrs.mutate(next, {
+      onSuccess: () => scheduleAutoPush(activeDate),
+    });
+  };
+
+  const savePrNote = (prNum: number) => {
+    const exists = data.tracked_prs.some((tp) => tp.number === prNum);
+    const next = exists
+      ? data.tracked_prs.map((tp) => (tp.number === prNum ? { ...tp, note: noteDraft.trim() } : tp))
+      : [{ number: prNum, note: noteDraft.trim(), priority_tag: "", pinned: true }, ...data.tracked_prs];
+    setEditingNotePr(null);
+    saveTrackedPrs.mutate(next, {
+      onSuccess: () => scheduleAutoPush(activeDate),
+    });
+  };
+
+  const handleAddTrackedPr = () => {
+    const num = Number(addPrNum.replace(/^#/, "").trim());
+    if (!num) return;
+    if (!data.tracked_prs.some((tp) => tp.number === num)) {
+      saveTrackedPrs.mutate([{ number: num, note: "", priority_tag: "", pinned: true }, ...data.tracked_prs], {
+        onSuccess: () => {
+          setAddPrNum("");
+          scheduleAutoPush(activeDate);
+        },
+      });
+    } else {
+      setAddPrNum("");
+    }
+  };
+
+  // Scrum entry operations
+  const handleAddEntry = (overrideMlId?: string) => {
+    const txt = newText.trim();
+    if (!txt) return;
+    const mlId = (overrideMlId ?? newMainlineId) || null;
+    const ml = mainlines.find((m) => m.id === mlId);
+    const prs = extractPrNumbersFromText(txt);
+    const owners = newOwner.trim() ? [newOwner.trim().replace(/^@/, "")] : [];
+    const entry: ScrumEntry = {
+      id: makeLocalId("sc"),
+      mainline_id: ml ? ml.id : null,
+      mainline_title: ml ? ml.title : "",
+      subtopic: newSubtopic.trim(),
+      text: txt,
+      kind: newKind,
+      done: false,
+      owners,
+      pr_numbers: prs,
+    };
+    setNewText("");
+    setNewSubtopic("");
+    persistDay({ ...activeDay, entries: [...activeDay.entries, entry] }, t("Scrum entry added"));
+  };
+
+  const toggleTodoDone = (entryId: string) => {
+    const nextEntries = activeDay.entries.map((e) =>
+      e.id === entryId ? { ...e, done: !e.done } : e,
+    );
+    persistDay({ ...activeDay, entries: nextEntries });
+  };
+
+  const deleteEntry = (entryId: string) => {
+    persistDay({
+      ...activeDay,
+      entries: activeDay.entries.filter((e) => e.id !== entryId),
+    });
+  };
+
+  const moveEntry = (entryId: string, dir: -1 | 1) => {
+    const idx = activeDay.entries.findIndex((e) => e.id === entryId);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= activeDay.entries.length) return;
+    const copy = [...activeDay.entries];
+    const [item] = copy.splice(idx, 1);
+    copy.splice(target, 0, item);
+    persistDay({ ...activeDay, entries: copy });
+  };
+
+  const commitEditEntry = () => {
+    if (!editEntryDraft || !editEntryDraft.text.trim()) return;
+    const ml = mainlines.find((m) => m.id === editEntryDraft.mainline_id);
+    const mergedPrs = Array.from(
+      new Set([...editEntryDraft.pr_numbers, ...extractPrNumbersFromText(editEntryDraft.text)]),
+    );
+    const clean: ScrumEntry = {
+      ...editEntryDraft,
+      mainline_title: ml ? ml.title : editEntryDraft.mainline_title,
+      text: editEntryDraft.text.trim(),
+      subtopic: editEntryDraft.subtopic.trim(),
+      pr_numbers: mergedPrs,
+    };
+    setEditingEntryId(null);
+    setEditEntryDraft(null);
+    persistDay(
+      {
+        ...activeDay,
+        entries: activeDay.entries.map((e) => (e.id === clean.id ? clean : e)),
+      },
+      t("Entry updated"),
+    );
+  };
+
+  // Filtered focus PRs
+  const filteredPrs = useMemo(() => {
+    return data.focus_prs.filter((p) => {
+      if (mlFilter !== "all") {
+        if (mlFilter === "unlinked" && p.mainline !== null) return false;
+        if (mlFilter !== "unlinked" && p.mainline?.mainline_id !== mlFilter) return false;
+      }
+      if (prFilter === "tracked") return p.tracked;
+      if (prFilter === "review")
+        return ["new_review", "followup_review", "approved_new_commits"].includes(p.review_state);
+      if (prFilter === "ci") return p.ci_state === "failed" || p.merge_phase === "failed";
+      if (prFilter === "merge") return p.armed;
+      return true;
+    });
+  }, [data.focus_prs, prFilter, mlFilter]);
+
+  // Group Scrum entries by mainline (preserving roadmap order first)
+  const groupedEntries = useMemo(() => {
+    const mlOrder = new Map(mainlines.map((m, i) => [m.id, i]));
+    const map = new Map<string, { key: string; title: string; ml: Mainline | null; items: ScrumEntry[] }>();
+    for (const e of activeDay.entries) {
+      const ml = e.mainline_id ? mainlines.find((m) => m.id === e.mainline_id) ?? null : null;
+      const key = ml ? `ml:${ml.id}` : e.mainline_title ? `custom:${e.mainline_title.toLowerCase()}` : "general";
+      const title = ml ? ml.title : e.mainline_title || t("General updates");
+      const bucket = map.get(key) ?? { key, title, ml, items: [] };
+      bucket.items.push(e);
+      map.set(key, bucket);
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      const oa = a.ml ? mlOrder.get(a.ml.id) ?? 999 : a.key === "general" ? 2000 : 1000;
+      const ob = b.ml ? mlOrder.get(b.ml.id) ?? 999 : b.key === "general" ? 2000 : 1000;
+      return oa - ob || a.title.localeCompare(b.title);
+    });
+  }, [activeDay.entries, mainlines, t]);
+
+  const todoTotal = activeDay.entries.filter((e) => e.kind === "todo").length;
+  const todoDone = activeDay.entries.filter((e) => e.kind === "todo" && e.done).length;
+  const blockerCount = activeDay.entries.filter((e) => e.kind === "blocker").length;
+
+  return (
+    <div className="stack" style={{ gap: 14 }}>
+      {/* Top Release Banner */}
+      <ReleaseBanner
+        repo={repo}
+        scrum={data}
+        summaries={mainlinesData.summaries}
+        onSyncTrigger={() => scheduleAutoPush(activeDate)}
+      />
+
+      {/* Scrum Sync & Date Bar */}
+      <section className="card stack" style={{ gap: 10 }}>
+        <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <Icon name="clock" size={14} />
+            <input
+              type="date"
+              className="scrum-date-input"
+              value={activeDate}
+              onChange={(e) => e.target.value && onSelectDate(e.target.value)}
+            />
+            {data.available_dates.slice(0, 6).map((d) => (
+              <button
+                key={d}
+                type="button"
+                className={`chip-btn${d === activeDate ? " on" : ""}`}
+                style={{ borderStyle: "solid", height: 26, fontSize: 12 }}
+                onClick={() => onSelectDate(d)}
+              >
+                {d === data.today ? `${t("Today")} (${d.slice(5)})` : d.slice(5)}
+              </button>
+            ))}
+          </div>
+
+          <div className="row right" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {data.can_edit && (
+              <button
+                type="button"
+                className="sm"
+                disabled={generateDraft.isPending}
+                onClick={() =>
+                  generateDraft.mutate(activeDate, {
+                    onSuccess: (res) => {
+                      lastServerStamp.current = "";
+                      setDayDraft(res.day);
+                      toast({
+                        title:
+                          res.added > 0
+                            ? `${t("Draft generated")} (+${res.added})`
+                            : t("No new items to add to today's draft"),
+                        icon: "sparkles",
+                      });
+                      if (res.added > 0) scheduleAutoPush(activeDate);
+                    },
+                  })
+                }
+              >
+                <Icon name="sparkles" size={13} />
+                {generateDraft.isPending ? t("Generating…") : t("Generate draft")}
+              </button>
+            )}
+
+            {data.scrum_source && data.feishu_app_configured ? (
+              <>
+                <button
+                  type="button"
+                  className="sm"
+                  disabled={pullFeishu.isPending}
+                  onClick={() => handlePull(false)}
+                  title={`${t("Pull latest from")} ${data.scrum_source.title}`}
+                >
+                  <Icon name="download" size={13} />
+                  {pullFeishu.isPending ? t("Pulling…") : t("Pull Feishu")}
+                </button>
+                {data.can_edit && (
+                  <button
+                    type="button"
+                    className={`sm ${feishuDirty ? "primary" : ""}`}
+                    disabled={pushFeishu.isPending}
+                    onClick={() => handleManualPush(false)}
+                  >
+                    <Icon name="upload" size={13} />
+                    {pushFeishu.isPending
+                      ? t("Syncing…")
+                      : feishuDirty
+                        ? t("Write back to Feishu *")
+                        : t("Write back to Feishu")}
+                  </button>
+                )}
+              </>
+            ) : (
+              <button type="button" className="ghost sm" onClick={() => onSwitchTab("feishu")}>
+                <Icon name="file" size={13} />
+                {t("Connect Feishu Scrum doc")}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Feishu Sync Status & Auto-Sync Toggle Row */}
+        {data.scrum_source && (
+          <div className="row small muted scrum-sync-meta" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+            <span className="row" style={{ gap: 4 }}>
+              <Icon name="file" size={12} />
+              <a href={data.scrum_source.url} target="_blank" rel="noreferrer">
+                {data.scrum_source.title}
+              </a>
+            </span>
+            {data.scrum_sources.length > 1 && data.can_edit && (
+              <select
+                className="scrum-inline-select"
+                value={data.scrum_source.id}
+                onChange={(e) => saveSettings.mutate({ scrum_source_id: e.target.value })}
+              >
+                {data.scrum_sources.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.title}
+                  </option>
+                ))}
+              </select>
+            )}
+            <span>
+              {data.last_synced_at ? (
+                <>
+                  {t("Last synced")}: <When at={data.last_synced_at} />
+                  {feishuDirty ? ` · ${t("Unsynced local edits")}` : ""}
+                </>
+              ) : (
+                t("Not written back yet")
+              )}
+            </span>
+            {data.can_edit && (
+              <label className="row right" style={{ gap: 5, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={data.auto_sync_feishu}
+                  onChange={(e) => saveSettings.mutate({ auto_sync_feishu: e.target.checked })}
+                />
+                <span>{t("Auto write-back to Feishu (5s)")}</span>
+              </label>
+            )}
+          </div>
+        )}
+
+        {/* Optimistic Revision Conflict Banner */}
+        {conflictInfo && (
+          <div className="scrum-conflict-banner row" style={{ gap: 10, flexWrap: "wrap" }}>
+            <Icon name="alert" size={15} />
+            <div className="stack tax-grow" style={{ gap: 2 }}>
+              <strong>{t("Feishu document was updated by someone else")}</strong>
+              <span className="small muted">
+                {t("Pull latest first to avoid overwriting teammates' edits, or force overwrite today's section.")}
+                {conflictInfo.current_revision ? ` (rev ${conflictInfo.expected_revision ?? "?"} → ${conflictInfo.current_revision})` : ""}
+              </span>
+            </div>
+            <button type="button" className="sm" onClick={() => handlePull(true)}>
+              <Icon name="download" size={13} />
+              {t("Pull latest & refresh")}
+            </button>
+            <button type="button" className="primary sm" onClick={() => handleManualPush(true)}>
+              {t("Force overwrite section")}
+            </button>
+            <button type="button" className="ghost sm" onClick={() => setConflictInfo(null)}>
+              <Icon name="x" size={13} />
+            </button>
+          </div>
+        )}
+
+        <ErrorBox error={saveDay.error || pushFeishu.error || pullFeishu.error || generateDraft.error} />
+      </section>
+
+      {/* Section A: Focus PR Standup Board (# PR) */}
+      <Section
+        title={`${t("Focus PRs")} (${filteredPrs.length}/${data.focus_prs.length})`}
+        hint={t("Synced with the # PR section of your Scrum doc. Pin PRs, add standup notes, and track CI/review progress.")}
+        collapsible
+        storageKey={`am.scrum.prs.${repo}`}
+        aside={
+          data.can_edit ? (
+            <div className="row" style={{ gap: 6 }}>
+              <input
+                list={`scrum-open-prs-${repo}`}
+                className="scrum-pr-picker"
+                value={addPrNum}
+                onChange={(e) => setAddPrNum(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && handleAddTrackedPr()}
+                placeholder={t("Pin PR #...")}
+              />
+              <datalist id={`scrum-open-prs-${repo}`}>
+                {data.open_prs_picker.slice(0, 60).map((p) => (
+                  <option key={p.number} value={String(p.number)}>
+                    #{p.number} {p.title.slice(0, 60)} (@{p.author})
+                  </option>
+                ))}
+              </datalist>
+              <button type="button" className="sm" onClick={handleAddTrackedPr}>
+                <Icon name="plus" size={13} />
+                {t("Pin")}
+              </button>
+            </div>
+          ) : undefined
+        }
+      >
+        <div className="row" style={{ gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+          {(
+            [
+              ["all", t("All")],
+              ["tracked", t("Pinned")],
+              ["review", t("Needs review")],
+              ["ci", t("CI issues")],
+              ["merge", t("Merge queue")],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`chip-btn${prFilter === id ? " on" : ""}`}
+              style={{ borderStyle: "solid", height: 26, fontSize: 12 }}
+              onClick={() => setPrFilter(id)}
+            >
+              {label}
+            </button>
+          ))}
+          {mainlines.length > 0 && (
+            <select
+              className="scrum-inline-select right"
+              value={mlFilter}
+              onChange={(e) => setMlFilter(e.target.value)}
+            >
+              <option value="all">{t("All mainlines")}</option>
+              {mainlines.map((m) => (
+                <option key={m.id} value={m.id}>
+                  [{m.priority}] {m.title}
+                </option>
+              ))}
+              <option value="unlinked">{t("Unlinked")}</option>
+            </select>
+          )}
+        </div>
+
+        {filteredPrs.length === 0 ? (
+          <div className="small muted" style={{ padding: "8px 0" }}>
+            {t("No matching focus PRs yet. Pin any open PR above or align PRs to a mainline.")}
+          </div>
+        ) : (
+          <div className="scrum-pr-list">
+            {filteredPrs.map((pr) => (
+              <ScrumPrRow
+                key={pr.number}
+                repo={repo}
+                pr={pr}
+                canEdit={data.can_edit}
+                isEditingNote={editingNotePr === pr.number}
+                noteDraft={noteDraft}
+                onStartEditNote={() => {
+                  setEditingNotePr(pr.number);
+                  setNoteDraft(pr.note || "");
+                }}
+                onChangeNote={setNoteDraft}
+                onSaveNote={() => savePrNote(pr.number)}
+                onCancelNote={() => setEditingNotePr(null)}
+                onTogglePin={() => togglePinPr(pr.number, pr.tracked)}
+              />
+            ))}
+          </div>
+        )}
+      </Section>
+
+      {/* Section B: Daily Scrum Progress Editor (# YYYY.MM.DD) */}
+      <Section
+        title={`${t("Daily Scrum")} · ${activeDate}`}
+        hint={`${activeDay.entries.length} ${t("items")}${todoTotal ? ` · TODO ${todoDone}/${todoTotal}` : ""}${blockerCount ? ` · 🔴 ${blockerCount} ${t("blockers")}` : ""}`}
+      >
+        {/* Daily Headline */}
+        {data.can_edit && (
+          <div className="row" style={{ gap: 8, marginBottom: 12 }}>
+            <input
+              className="tax-grow"
+              value={activeDay.summary}
+              onChange={(e) => setDayDraft({ ...activeDay, summary: e.target.value })}
+              onBlur={() => {
+                if (activeDay.summary !== data.day.summary) persistDay(activeDay);
+              }}
+              placeholder={t("Optional daily summary / standup highlight…")}
+            />
+          </div>
+        )}
+
+        {/* Quick Add Entry Bar */}
+        {data.can_edit && (
+          <div className="scrum-add-bar">
+            <select
+              value={newMainlineId}
+              onChange={(e) => setNewMainlineId(e.target.value)}
+              style={{ maxWidth: 210 }}
+            >
+              <option value="">{t("General / no mainline")}</option>
+              {mainlines.map((m) => (
+                <option key={m.id} value={m.id}>
+                  [{m.priority}] {m.title}
+                </option>
+              ))}
+            </select>
+            <select
+              value={newKind}
+              onChange={(e) => setNewKind(e.target.value as ScrumEntryKind)}
+              style={{ width: 96 }}
+            >
+              <option value="progress">{t("Progress")}</option>
+              <option value="todo">TODO</option>
+              <option value="blocker">{t("Blocker")}</option>
+              <option value="milestone">{t("Milestone")}</option>
+            </select>
+            <input
+              value={newSubtopic}
+              onChange={(e) => setNewSubtopic(e.target.value)}
+              placeholder={t("Subtopic (optional)")}
+              style={{ width: 150 }}
+            />
+            <input
+              className="tax-grow"
+              value={newText}
+              onChange={(e) => setNewText(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && handleAddEntry()}
+              placeholder={t("Write today's progress, metrics, or TODO (type #1234 to auto-link PR)…")}
+            />
+            <input
+              list={`scrum-members-${repo}`}
+              value={newOwner}
+              onChange={(e) => setNewOwner(e.target.value)}
+              placeholder="@owner"
+              style={{ width: 120 }}
+            />
+            <datalist id={`scrum-members-${repo}`}>
+              {data.members.map((m) => (
+                <option key={m.login} value={m.login}>
+                  {m.name ? `${m.login} (${m.name})` : m.login}
+                </option>
+              ))}
+            </datalist>
+            <button type="button" className="primary sm" disabled={!newText.trim() || saveDay.isPending} onClick={() => handleAddEntry()}>
+              <Icon name="plus" size={13} />
+              {t("Add")}
+            </button>
+          </div>
+        )}
+
+        {/* Grouped Entries by Mainline */}
+        {groupedEntries.length === 0 ? (
+          <div className="small muted" style={{ padding: "14px 4px" }}>
+            {t("No Scrum updates for this date yet. Add an entry above, click Generate draft, or Pull from Feishu.")}
+          </div>
+        ) : (
+          <div className="stack" style={{ gap: 10, marginTop: 12 }}>
+            {groupedEntries.map((grp) => {
+              const isCollapsed = !!collapsed[grp.key];
+              return (
+                <div key={grp.key} className={`scrum-group ${grp.ml ? `cat-${grp.ml.color}` : ""}`}>
+                  <div className="scrum-group-head" onClick={() => toggleGroup(grp.key)}>
+                    <Icon name={isCollapsed ? "chevronRight" : "chevronDown"} size={14} />
+                    {grp.ml && <span className={`ml-prio-tag prio-${grp.ml.priority.toLowerCase()}`}>{grp.ml.priority}</span>}
+                    {grp.ml && <span className={`cat-dot cat-dot-${grp.ml.color}`} />}
+                    <strong className="tax-grow">{grp.title}</strong>
+                    <span className="small muted num">{grp.items.length}</span>
+                  </div>
+
+                  {!isCollapsed && (
+                    <div className="scrum-entry-list">
+                      {grp.items.map((entry) => {
+                        const isEditing = editingEntryId === entry.id && editEntryDraft;
+                        if (isEditing) {
+                          return (
+                            <div key={entry.id} className="scrum-entry editing stack" style={{ gap: 8 }}>
+                              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                                <select
+                                  value={editEntryDraft.mainline_id ?? ""}
+                                  onChange={(e) =>
+                                    setEditEntryDraft({
+                                      ...editEntryDraft,
+                                      mainline_id: e.target.value || null,
+                                    })
+                                  }
+                                >
+                                  <option value="">{t("General / no mainline")}</option>
+                                  {mainlines.map((m) => (
+                                    <option key={m.id} value={m.id}>
+                                      [{m.priority}] {m.title}
+                                    </option>
+                                  ))}
+                                </select>
+                                <select
+                                  value={editEntryDraft.kind}
+                                  onChange={(e) =>
+                                    setEditEntryDraft({
+                                      ...editEntryDraft,
+                                      kind: e.target.value as ScrumEntryKind,
+                                    })
+                                  }
+                                >
+                                  <option value="progress">{t("Progress")}</option>
+                                  <option value="todo">TODO</option>
+                                  <option value="blocker">{t("Blocker")}</option>
+                                  <option value="milestone">{t("Milestone")}</option>
+                                </select>
+                                <input
+                                  value={editEntryDraft.subtopic}
+                                  onChange={(e) =>
+                                    setEditEntryDraft({ ...editEntryDraft, subtopic: e.target.value })
+                                  }
+                                  placeholder={t("Subtopic")}
+                                  style={{ width: 160 }}
+                                />
+                                <input
+                                  value={editEntryDraft.owners.join(", ")}
+                                  onChange={(e) =>
+                                    setEditEntryDraft({
+                                      ...editEntryDraft,
+                                      owners: e.target.value
+                                        .split(/[,，\s]+/)
+                                        .map((s) => s.trim().replace(/^@/, ""))
+                                        .filter(Boolean),
+                                    })
+                                  }
+                                  placeholder="owner1, owner2"
+                                  style={{ width: 160 }}
+                                />
+                              </div>
+                              <textarea
+                                rows={2}
+                                value={editEntryDraft.text}
+                                onChange={(e) =>
+                                  setEditEntryDraft({ ...editEntryDraft, text: e.target.value })
+                                }
+                              />
+                              <div className="row" style={{ gap: 6 }}>
+                                <button type="button" className="primary sm" onClick={commitEditEntry}>
+                                  <Icon name="check" size={13} />
+                                  {t("Save")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="ghost sm"
+                                  onClick={() => {
+                                    setEditingEntryId(null);
+                                    setEditEntryDraft(null);
+                                  }}
+                                >
+                                  {t("Cancel")}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        }
+
+                        return (
+                          <div
+                            key={entry.id}
+                            className={`scrum-entry${entry.kind === "blocker" ? " is-blocker" : ""}${entry.done ? " is-done" : ""}`}
+                          >
+                            {entry.kind === "todo" ? (
+                              <input
+                                type="checkbox"
+                                checked={entry.done}
+                                disabled={!data.can_edit}
+                                onChange={() => toggleTodoDone(entry.id)}
+                                style={{ marginTop: 3 }}
+                              />
+                            ) : (
+                              <span className={`scrum-kind-dot kind-${entry.kind}`} />
+                            )}
+                            <div className="stack tax-grow" style={{ gap: 3, minWidth: 0 }}>
+                              <div className="scrum-entry-body">
+                                {entry.subtopic && <span className="pill small" style={{ marginRight: 6 }}>{entry.subtopic}</span>}
+                                {entry.kind === "blocker" && (
+                                  <span className="ml-alert-chip bad" style={{ marginRight: 6 }}>
+                                    {t("Blocker")}
+                                  </span>
+                                )}
+                                {entry.kind === "milestone" && (
+                                  <span className="pill status-ok" style={{ marginRight: 6 }}>
+                                    🏁 {t("Milestone")}
+                                  </span>
+                                )}
+                                <span className={entry.done ? "scrum-done-text" : ""}>{entry.text}</span>
+                              </div>
+                              {(entry.pr_numbers.length > 0 || entry.owners.length > 0) && (
+                                <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                  {entry.pr_numbers.map((n) => (
+                                    <Link key={n} to={prPath(repo, n)} className="pill small">
+                                      PR #{n}
+                                    </Link>
+                                  ))}
+                                  {entry.owners.map((lg) => (
+                                    <span key={lg} className="small muted">
+                                      <Person login={lg} />
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            {data.can_edit && (
+                              <div className="row scrum-entry-actions" style={{ gap: 2 }}>
+                                {grp.ml && (
+                                  <button
+                                    type="button"
+                                    className="ghost sm"
+                                    title={t("Log to mainline progress timeline")}
+                                    onClick={() =>
+                                      promoteToMainline.mutate(
+                                        {
+                                          mainlineId: grp.ml!.id,
+                                          summary: entry.subtopic ? `[${entry.subtopic}] ${entry.text}` : entry.text,
+                                          date: activeDate,
+                                          pr_numbers: entry.pr_numbers,
+                                        },
+                                        {
+                                          onSuccess: (res) =>
+                                            toast({
+                                              title: res.applied
+                                                ? t("Logged to mainline timeline")
+                                                : t("Proposed for maintainer approval"),
+                                              icon: "check",
+                                            }),
+                                        },
+                                      )
+                                    }
+                                  >
+                                    <Icon name="compass" size={12} />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="ghost sm"
+                                  title={t("Move up")}
+                                  onClick={() => moveEntry(entry.id, -1)}
+                                >
+                                  ↑
+                                </button>
+                                <button
+                                  type="button"
+                                  className="ghost sm"
+                                  title={t("Move down")}
+                                  onClick={() => moveEntry(entry.id, 1)}
+                                >
+                                  ↓
+                                </button>
+                                <button
+                                  type="button"
+                                  className="ghost sm"
+                                  title={t("Edit")}
+                                  onClick={() => {
+                                    setEditingEntryId(entry.id);
+                                    setEditEntryDraft({ ...entry });
+                                  }}
+                                >
+                                  <Icon name="pencil" size={12} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="ghost sm"
+                                  title={t("Delete")}
+                                  onClick={() => deleteEntry(entry.id)}
+                                >
+                                  <Icon name="x" size={12} />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Section>
+    </div>
+  );
+}
+
+function ScrumPrRow({
+  repo,
+  pr,
+  canEdit,
+  isEditingNote,
+  noteDraft,
+  onStartEditNote,
+  onChangeNote,
+  onSaveNote,
+  onCancelNote,
+  onTogglePin,
+}: {
+  repo: string;
+  pr: ScrumFocusPr;
+  canEdit: boolean;
+  isEditingNote: boolean;
+  noteDraft: string;
+  onStartEditNote: () => void;
+  onChangeNote: (v: string) => void;
+  onSaveNote: () => void;
+  onCancelNote: () => void;
+  onTogglePin: () => void;
+}) {
+  const t = useT();
+  const statusCls =
+    pr.state === "merged"
+      ? "status-ok"
+      : pr.ci_state === "failed" || pr.merge_phase === "failed"
+        ? "status-bad"
+        : pr.armed || pr.review_state === "approved_ready"
+          ? "status-warn"
+          : "";
+
+  return (
+    <div className={`scrum-pr-row${pr.tracked ? " is-pinned" : ""}`}>
+      <div className="stack tax-grow" style={{ gap: 4, minWidth: 0 }}>
+        <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          <Link to={prPath(repo, pr.number)} className="scrum-pr-link">
+            <strong>#{pr.number}</strong> {pr.title}
+          </Link>
+          <span className={`pill small ${statusCls}`}>{pr.status_label}</span>
+          {pr.mainline && (
+            <span className={`cat-pill compact cat-${pr.mainline.mainline_color}`}>
+              <span className="cat-dot" aria-hidden="true" />
+              <span>{pr.mainline.mainline_title}</span>
+            </span>
+          )}
+          <span className="small muted num">{fmtAge(pr.age_hours)}</span>
+        </div>
+
+        <div className="row small muted" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <span>
+            <Person login={pr.author} />
+          </span>
+          {pr.assignees.length > 0 && (
+            <span className="row" style={{ gap: 4 }}>
+              <span>→</span>
+              {pr.assignees.slice(0, 3).map((a) => (
+                <Person key={`${a.role}-${a.login}`} login={a.login} />
+              ))}
+            </span>
+          )}
+          {isEditingNote ? (
+            <div className="row" style={{ gap: 4, flex: 1, minWidth: 200 }}>
+              <input
+                className="tax-grow"
+                value={noteDraft}
+                autoFocus
+                onChange={(e) => onChangeNote(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") onSaveNote();
+                  if (e.key === "Escape") onCancelNote();
+                }}
+                placeholder={t("Add standup note (e.g. waiting for CI, merge today)…")}
+              />
+              <button type="button" className="primary sm" onClick={onSaveNote}>
+                {t("Save")}
+              </button>
+              <button type="button" className="ghost sm" onClick={onCancelNote}>
+                <Icon name="x" size={12} />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="ghost sm scrum-note-btn"
+              disabled={!canEdit}
+              onClick={onStartEditNote}
+              title={t("Edit standup note")}
+            >
+              {pr.note ? `📝 ${pr.note}` : canEdit ? `+ ${t("Add note")}` : ""}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {canEdit && (
+        <button
+          type="button"
+          className={`ghost sm${pr.tracked ? " scrum-pinned-btn" : ""}`}
+          onClick={onTogglePin}
+          title={pr.tracked ? t("Unpin from Scrum # PR") : t("Pin to Scrum # PR")}
+        >
+          <Icon name="tag" size={13} />
+          {pr.tracked ? t("Pinned") : t("Pin")}
+        </button>
+      )}
+    </div>
+  );
+}
+
+// ---- Tab 2: Mainline Timeline Strip & Quick Progress Drawer ------------------------------------
+
+export function MainlineTimelineStrip({
+  mainlines,
+  summaries,
+  onSelectMainline,
+}: {
+  mainlines: Mainline[];
+  summaries: MainlineSummary[];
+  onSelectMainline?: (id: string) => void;
+}) {
+  const t = useT();
+  const sumMap = new Map(summaries.map((s) => [s.id, s]));
+
+  const dated = mainlines.filter((m) => m.start_date || m.target_date || (m.milestones?.length ?? 0) > 0);
+  if (mainlines.length === 0) return null;
+
+  const todayMs = Date.UTC(
+    new Date().getUTCFullYear(),
+    new Date().getUTCMonth(),
+    new Date().getUTCDate(),
+  );
+  const allTimes: number[] = [todayMs];
+  for (const m of mainlines) {
+    if (m.start_date) {
+      const p = Date.parse(`${m.start_date}T00:00:00Z`);
+      if (!Number.isNaN(p)) allTimes.push(p);
+    }
+    if (m.target_date) {
+      const p = Date.parse(`${m.target_date}T00:00:00Z`);
+      if (!Number.isNaN(p)) allTimes.push(p);
+    }
+    for (const ms of m.milestones ?? []) {
+      if (ms.date) {
+        const p = Date.parse(`${ms.date}T00:00:00Z`);
+        if (!Number.isNaN(p)) allTimes.push(p);
+      }
+    }
+  }
+
+  const minMs = Math.min(...allTimes) - 7 * 86_400_000;
+  const maxMs = Math.max(...allTimes, todayMs + 30 * 86_400_000) + 7 * 86_400_000;
+  const span = Math.max(maxMs - minMs, 14 * 86_400_000);
+  const pctOf = (ms: number) => Math.max(0, Math.min(100, ((ms - minMs) / span) * 100));
+  const todayPct = pctOf(todayMs);
+
+  const fmtShort = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+  return (
+    <section className="card stack" style={{ gap: 10 }}>
+      <div className="row" style={{ gap: 8, justifyContent: "space-between", flexWrap: "wrap" }}>
+        <div className="row" style={{ gap: 6 }}>
+          <Icon name="activity" size={15} />
+          <strong>{t("Mainline Timeline")}</strong>
+          <span className="small muted">
+            {fmtShort(minMs)} → {fmtShort(maxMs)}
+          </span>
+        </div>
+        {dated.length === 0 && (
+          <span className="small muted">
+            {t("Set start/target dates or milestones on mainlines below to plot the schedule.")}
+          </span>
+        )}
+      </div>
+
+      <div className="ml-timeline-grid">
+        {mainlines.map((ml) => {
+          const sum = sumMap.get(ml.id);
+          const pct = sum?.progress_pct ?? 0;
+          const startMs = ml.start_date ? Date.parse(`${ml.start_date}T00:00:00Z`) : todayMs - 10 * 86_400_000;
+          const endMs = ml.target_date ? Date.parse(`${ml.target_date}T00:00:00Z`) : todayMs + 28 * 86_400_000;
+          const left = pctOf(Number.isNaN(startMs) ? todayMs : startMs);
+          const right = pctOf(Number.isNaN(endMs) ? todayMs + 28 * 86_400_000 : endMs);
+          const width = Math.max(6, right - left);
+          const overdue = !!ml.target_date && ml.status !== "completed" && !Number.isNaN(endMs) && endMs < todayMs;
+
+          return (
+            <div
+              key={ml.id}
+              className="ml-timeline-row"
+              onClick={() => onSelectMainline?.(ml.id)}
+              title={`${ml.title} (${pct}%)`}
+            >
+              <div className="ml-timeline-label">
+                <span className={`ml-prio-tag prio-${ml.priority.toLowerCase()}`}>{ml.priority}</span>
+                <span className="ml-timeline-title">{ml.title}</span>
+                <span className="small muted num">{pct}%</span>
+              </div>
+              <div className="ml-timeline-track">
+                <div className="ml-timeline-today" style={{ left: `${todayPct}%` }} title={t("Today")} />
+                <div
+                  className={`ml-timeline-bar cat-bg-${ml.color}${overdue ? " is-overdue" : ""}`}
+                  style={{ left: `${left}%`, width: `${width}%` }}
+                >
+                  <div className="ml-timeline-fill" style={{ width: `${pct}%` }} />
+                </div>
+                {(ml.milestones ?? []).map((ms) => {
+                  if (!ms.date) return null;
+                  const tms = Date.parse(`${ms.date}T00:00:00Z`);
+                  if (Number.isNaN(tms)) return null;
+                  return (
+                    <span
+                      key={ms.id}
+                      className={`ml-timeline-dot ms-${ms.status}`}
+                      style={{ left: `${pctOf(tms)}%` }}
+                      title={`${ms.date} · ${ms.title} (${ms.status})`}
+                    />
+                  );
+                })}
+              </div>
+              <div className="ml-timeline-dates small muted num">
+                {ml.target_date ? (
+                  <span className={overdue ? "text-bad" : ""}>{ml.target_date}</span>
+                ) : (
+                  "—"
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+export function MainlineProgressDrawer({
+  repo,
+  ml,
+  computedPct,
+}: {
+  repo: string;
+  ml: Mainline;
+  computedPct: number;
+}) {
+  const t = useT();
+  const toast = useToast();
+  const [openForm, setOpenForm] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [summary, setSummary] = useState("");
+  const [status, setStatus] = useState<Mainline["status"]>(ml.status);
+  const [startDate, setStartDate] = useState(ml.start_date ?? "");
+  const [targetDate, setTargetDate] = useState(ml.target_date ?? "");
+  const [progressOverride, setProgressOverride] = useState<string>(
+    ml.progress_override != null ? String(ml.progress_override) : "",
+  );
+  const [milestones, setMilestones] = useState<MainlineMilestone[]>(ml.milestones ?? []);
+  const [newMsTitle, setNewMsTitle] = useState("");
+  const [newMsDate, setNewMsDate] = useState("");
+
+  useEffect(() => {
+    if (!openForm) {
+      setStatus(ml.status);
+      setStartDate(ml.start_date ?? "");
+      setTargetDate(ml.target_date ?? "");
+      setProgressOverride(ml.progress_override != null ? String(ml.progress_override) : "");
+      setMilestones(ml.milestones ?? []);
+    }
+  }, [ml, openForm]);
+
+  const updateProgress = useAct(
+    (payload: Record<string, unknown>) =>
+      api.post<{ applied: boolean; reason: string }>(
+        `/api/repos/${repo}/mainlines/${encodeURIComponent(ml.id)}/progress`,
+        payload,
+      ),
+    [["mainlines", repo]],
+  );
+
+  const updates = ml.progress_updates ?? [];
+  const msList = ml.milestones ?? [];
+
+  const handleSubmit = () => {
+    const numPct = progressOverride.trim() === "" ? null : Math.max(0, Math.min(100, Number(progressOverride)));
+    updateProgress.mutate(
+      {
+        summary: summary.trim(),
+        status,
+        start_date: startDate.trim(),
+        target_date: targetDate.trim(),
+        progress_override: Number.isNaN(numPct as number) ? null : numPct,
+        clear_progress_override: progressOverride.trim() === "" && ml.progress_override != null,
+        milestones,
+        pr_numbers: extractPrNumbersFromText(summary),
+      },
+      {
+        onSuccess: (res) => {
+          setSummary("");
+          setOpenForm(false);
+          toast({
+            title: res.applied ? t("Mainline progress & timeline updated") : t("Proposed for maintainer approval"),
+            body: res.applied ? undefined : res.reason,
+            icon: "check",
+          });
+        },
+      },
+    );
+  };
+
+  const addMilestone = () => {
+    if (!newMsTitle.trim()) return;
+    setMilestones((prev) => [
+      ...prev,
+      {
+        id: makeLocalId("ms"),
+        title: newMsTitle.trim(),
+        date: newMsDate || null,
+        status: "planned",
+        note: "",
+      },
+    ]);
+    setNewMsTitle("");
+    setNewMsDate("");
+  };
+
+  return (
+    <div className="ml-progress-drawer stack" style={{ gap: 8 }}>
+      {/* Milestones & Latest Update Compact Bar */}
+      <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+        {msList.length > 0 && (
+          <div className="row" style={{ gap: 5, flexWrap: "wrap" }}>
+            {msList.map((ms) => (
+              <span
+                key={ms.id}
+                className={`pill small ${ms.status === "done" ? "status-ok" : ms.status === "at_risk" ? "status-bad" : ""}`}
+              >
+                {ms.status === "done" ? "✓" : ms.status === "at_risk" ? "!" : "◆"} {ms.title}
+                {ms.date ? ` (${ms.date.slice(5)})` : ""}
+              </span>
+            ))}
+          </div>
+        )}
+        <button
+          type="button"
+          className="ghost sm right"
+          onClick={() => setOpenForm((v) => !v)}
+        >
+          <Icon name="activity" size={12} />
+          {openForm ? t("Close update") : t("Update progress & timeline")}
+        </button>
+      </div>
+
+      {/* Latest progress updates feed */}
+      {updates.length > 0 && (
+        <div className="ml-updates-feed stack" style={{ gap: 4 }}>
+          {(showHistory ? updates : updates.slice(0, 2)).map((u) => (
+            <div key={u.id} className="ml-update-item small">
+              <span className="muted num">{u.date}</span>
+              {u.author && <Person login={u.author} />}
+              <span className="tax-grow">{u.summary}</span>
+              {u.pr_numbers?.map((n) => (
+                <Link key={n} to={prPath(repo, n)} className="pill small">
+                  #{n}
+                </Link>
+              ))}
+            </div>
+          ))}
+          {updates.length > 2 && (
+            <button
+              type="button"
+              className="ghost sm"
+              style={{ alignSelf: "flex-start" }}
+              onClick={() => setShowHistory((v) => !v)}
+            >
+              {showHistory ? t("Show less") : `${t("View all updates")} (${updates.length})`}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Inline Quick Update Form */}
+      {openForm && (
+        <div className="ml-quick-update-box stack" style={{ gap: 8 }}>
+          <div className="ml-editor-grid">
+            <label className="stack" style={{ gap: 3 }}>
+              <span className="small muted">{t("Start date")}</span>
+              <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+            </label>
+            <label className="stack" style={{ gap: 3 }}>
+              <span className="small muted">{t("Target date")}</span>
+              <input type="date" value={targetDate} onChange={(e) => setTargetDate(e.target.value)} />
+            </label>
+            <label className="stack" style={{ gap: 3 }}>
+              <span className="small muted">{t("Status")}</span>
+              <select value={status} onChange={(e) => setStatus(e.target.value as Mainline["status"])}>
+                <option value="active">{t("active")}</option>
+                <option value="planning">{t("planning")}</option>
+                <option value="paused">{t("paused")}</option>
+                <option value="completed">{t("completed")}</option>
+              </select>
+            </label>
+            <label className="stack" style={{ gap: 3 }}>
+              <span className="small muted">{t("Progress %")} ({t("auto")}: {computedPct}%)</span>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={progressOverride}
+                onChange={(e) => setProgressOverride(e.target.value)}
+                placeholder={String(computedPct)}
+              />
+            </label>
+          </div>
+
+          <label className="stack" style={{ gap: 3 }}>
+            <span className="small muted">{t("Log a progress update")}</span>
+            <textarea
+              rows={2}
+              value={summary}
+              onChange={(e) => setSummary(e.target.value)}
+              placeholder={t("Record key milestone progress, decisions, or blockers (mention #PR to link)…")}
+            />
+          </label>
+
+          {/* Milestones editor */}
+          <div className="stack" style={{ gap: 5 }}>
+            <span className="small muted">{t("Milestones")}</span>
+            {milestones.map((ms, idx) => (
+              <div key={ms.id} className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                <input
+                  className="tax-grow"
+                  value={ms.title}
+                  onChange={(e) =>
+                    setMilestones((prev) =>
+                      prev.map((m, i) => (i === idx ? { ...m, title: e.target.value } : m)),
+                    )
+                  }
+                />
+                <input
+                  type="date"
+                  value={ms.date ?? ""}
+                  onChange={(e) =>
+                    setMilestones((prev) =>
+                      prev.map((m, i) => (i === idx ? { ...m, date: e.target.value || null } : m)),
+                    )
+                  }
+                />
+                <select
+                  value={ms.status}
+                  onChange={(e) =>
+                    setMilestones((prev) =>
+                      prev.map((m, i) =>
+                        i === idx ? { ...m, status: e.target.value as MainlineMilestone["status"] } : m,
+                      ),
+                    )
+                  }
+                >
+                  <option value="planned">{t("planned")}</option>
+                  <option value="in_progress">{t("in_progress")}</option>
+                  <option value="done">{t("done")}</option>
+                  <option value="at_risk">{t("at_risk")}</option>
+                </select>
+                <button
+                  type="button"
+                  className="ghost sm"
+                  onClick={() => setMilestones((prev) => prev.filter((_, i) => i !== idx))}
+                >
+                  <Icon name="x" size={12} />
+                </button>
+              </div>
+            ))}
+            <div className="row" style={{ gap: 6 }}>
+              <input
+                className="tax-grow"
+                value={newMsTitle}
+                onChange={(e) => setNewMsTitle(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && addMilestone()}
+                placeholder={t("Add milestone checkpoint…")}
+              />
+              <input type="date" value={newMsDate} onChange={(e) => setNewMsDate(e.target.value)} />
+              <button type="button" className="sm" onClick={addMilestone}>
+                <Icon name="plus" size={12} />
+                {t("Add")}
+              </button>
+            </div>
+          </div>
+
+          <div className="row" style={{ gap: 6 }}>
+            <button type="button" className="primary sm" disabled={updateProgress.isPending} onClick={handleSubmit}>
+              <Icon name="check" size={13} />
+              {updateProgress.isPending ? t("Saving…") : t("Save update")}
+            </button>
+            <button type="button" className="ghost sm" onClick={() => setOpenForm(false)}>
+              {t("Cancel")}
+            </button>
+          </div>
+          <ErrorBox error={updateProgress.error} />
+        </div>
+      )}
+    </div>
+  );
+}

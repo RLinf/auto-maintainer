@@ -34,6 +34,7 @@ import httpx
 from ..domain.clock import utc_now
 from ..domain.mainlines import FeishuDocRef, FeishuFetchedDoc
 from ..domain.ports import SecretStore
+from ..domain.scrum import normalize_date_iso
 from ..domain.secrets import redact_secrets
 
 log = logging.getLogger(__name__)
@@ -798,6 +799,266 @@ class FeishuClient:
             "sync_block_id": body_bid,
             "updated_rows": len(rows),
         }
+
+    async def write_scrum_sections(
+        self,
+        ref: FeishuDocRef,
+        *,
+        expected_revision: str | None = None,
+        force: bool = False,
+        release_lines: list[dict[str, Any]] | None = None,
+        pr_lines: list[dict[str, Any]] | None = None,
+        day_heading: str | None = None,
+        day_lines: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Surgically update `# Release`, `# PR`, and/or `# YYYY.MM.DD` sections
+        in a Feishu Docx/Wiki document with optimistic ``revision_id`` checking."""
+        document_id = ref.token
+        if ref.kind == "wiki":
+            node_data = await self._get(
+                "/wiki/v2/spaces/get_node", params={"token": ref.token}
+            )
+            node = node_data.get("node") or {}
+            obj_type = str(node.get("obj_type") or "docx").lower()
+            obj_token = str(node.get("obj_token") or "")
+            if not obj_token:
+                raise RuntimeError(f"Wiki node {ref.token} has no obj_token")
+            if obj_type != "docx":
+                return {
+                    "ok": False,
+                    "conflict": False,
+                    "reason": f"Scrum section write-back requires a Docx/Wiki doc (got {obj_type})",
+                }
+            document_id = obj_token
+        elif ref.kind != "docx":
+            return {
+                "ok": False,
+                "conflict": False,
+                "reason": f"Scrum section write-back requires a Docx/Wiki doc (got {ref.kind})",
+            }
+
+        meta = await self._get(f"/docx/v1/documents/{document_id}")
+        doc = meta.get("document") or {}
+        current_rev = str(doc.get("revision_id") or "")
+        if (
+            expected_revision
+            and not force
+            and current_rev
+            and current_rev != expected_revision
+        ):
+            return {
+                "ok": False,
+                "conflict": True,
+                "expected_revision": expected_revision,
+                "current_revision": current_rev,
+                "reason": "Feishu document changed since last sync",
+            }
+
+        children = await self._list_docx_children(document_id)
+        updated_sections: list[str] = []
+
+        def _block_text(blk: dict[str, Any]) -> str:
+            for val in blk.values():
+                if isinstance(val, dict) and isinstance(val.get("elements"), list):
+                    return _extract_elements_text(val["elements"]).strip()
+            return ""
+
+        def _h1_spans(items: list[dict[str, Any]]) -> list[tuple[int, int, str]]:
+            h1s = [
+                (idx, _block_text(blk))
+                for idx, blk in enumerate(items)
+                if isinstance(blk, dict) and blk.get("block_type") == 3
+            ]
+            spans: list[tuple[int, int, str]] = []
+            for pos, (start, txt) in enumerate(h1s):
+                end = h1s[pos + 1][0] if pos + 1 < len(h1s) else len(items)
+                spans.append((start, end, txt))
+            return spans
+
+        def _to_docx_block(spec: dict[str, Any]) -> dict[str, Any]:
+            kind = str(spec.get("kind") or "text")
+            elements = list(spec.get("elements") or [])
+            if not elements:
+                elements = [{"text_run": {"content": str(spec.get("text") or "")}}]
+            if kind == "heading1":
+                return {"block_type": 3, "heading1": {"elements": elements}}
+            if kind == "heading2":
+                return {"block_type": 4, "heading2": {"elements": elements}}
+            if kind == "heading3":
+                return {"block_type": 5, "heading3": {"elements": elements}}
+            if kind == "heading4":
+                return {"block_type": 6, "heading4": {"elements": elements}}
+            if kind == "heading5":
+                return {"block_type": 7, "heading5": {"elements": elements}}
+            if kind == "bullet":
+                return {"block_type": 12, "bullet": {"elements": elements}}
+            if kind == "ordered":
+                return {"block_type": 13, "ordered": {"elements": elements}}
+            if kind == "todo":
+                return {
+                    "block_type": 17,
+                    "todo": {
+                        "elements": elements,
+                        "style": {"done": bool(spec.get("done", False))},
+                    },
+                }
+            return {"block_type": 2, "text": {"elements": elements}}
+
+        async def _insert_blocks(index: int, specs: list[dict[str, Any]]) -> None:
+            docx_blocks = [_to_docx_block(s) for s in specs]
+            cursor = index
+            for start in range(0, len(docx_blocks), 45):
+                batch = docx_blocks[start : start + 45]
+                await self._request_json(
+                    "POST",
+                    f"/docx/v1/documents/{document_id}/blocks/{document_id}/children",
+                    json_body={"children": batch, "index": cursor},
+                )
+                cursor += len(batch)
+
+        async def _replace_section_body(
+            start: int, end: int, specs: list[dict[str, Any]]
+        ) -> None:
+            if end > start + 1:
+                await self._request_json(
+                    "DELETE",
+                    f"/docx/v1/documents/{document_id}/blocks/{document_id}/children/batch_delete",
+                    json_body={"start_index": start + 1, "end_index": end},
+                )
+            if specs:
+                await _insert_blocks(start + 1, specs)
+
+        if release_lines is not None:
+            spans = _h1_spans(children)
+            rel_span = next(
+                (s for s in spans if "release" in s[2].lower() or "版本" in s[2]),
+                None,
+            )
+            if rel_span is not None:
+                await _replace_section_body(rel_span[0], rel_span[1], release_lines)
+            else:
+                await _insert_blocks(
+                    0,
+                    [
+                        {
+                            "kind": "heading1",
+                            "elements": [{"text_run": {"content": "Release"}}],
+                        },
+                        *release_lines,
+                    ],
+                )
+            updated_sections.append("release")
+            children = await self._list_docx_children(document_id)
+
+        if pr_lines is not None:
+            spans = _h1_spans(children)
+            pr_span = next(
+                (
+                    s
+                    for s in spans
+                    if s[2].strip().lower() == "pr"
+                    or s[2].strip().lower().startswith("pr ")
+                    or "pull request" in s[2].lower()
+                ),
+                None,
+            )
+            if pr_span is not None:
+                await _replace_section_body(pr_span[0], pr_span[1], pr_lines)
+            else:
+                rel_span = next(
+                    (s for s in spans if "release" in s[2].lower() or "版本" in s[2]),
+                    None,
+                )
+                insert_at = rel_span[1] if rel_span is not None else 0
+                await _insert_blocks(
+                    insert_at,
+                    [
+                        {
+                            "kind": "heading1",
+                            "elements": [{"text_run": {"content": "PR"}}],
+                        },
+                        *pr_lines,
+                    ],
+                )
+            updated_sections.append("pr")
+            children = await self._list_docx_children(document_id)
+
+        if day_heading and day_lines is not None:
+            target_iso = normalize_date_iso(day_heading)
+            spans = _h1_spans(children)
+            day_span = next(
+                (
+                    s
+                    for s in spans
+                    if (
+                        target_iso is not None
+                        and normalize_date_iso(s[2]) == target_iso
+                    )
+                    or s[2].strip() == day_heading.strip()
+                ),
+                None,
+            )
+            if day_span is not None:
+                await _replace_section_body(day_span[0], day_span[1], day_lines)
+            else:
+                pr_span = next(
+                    (
+                        s
+                        for s in spans
+                        if s[2].strip().lower() == "pr"
+                        or s[2].strip().lower().startswith("pr ")
+                        or "pull request" in s[2].lower()
+                    ),
+                    None,
+                )
+                rel_span = next(
+                    (s for s in spans if "release" in s[2].lower() or "版本" in s[2]),
+                    None,
+                )
+                insert_at = (
+                    pr_span[1]
+                    if pr_span is not None
+                    else (rel_span[1] if rel_span is not None else 0)
+                )
+                await _insert_blocks(
+                    insert_at,
+                    [
+                        {
+                            "kind": "heading1",
+                            "elements": [{"text_run": {"content": day_heading}}],
+                        },
+                        *day_lines,
+                    ],
+                )
+            updated_sections.append(f"day:{day_heading}")
+
+        meta_after = await self._get(f"/docx/v1/documents/{document_id}")
+        doc_after = meta_after.get("document") or {}
+        new_rev = str(doc_after.get("revision_id") or current_rev)
+        return {
+            "ok": True,
+            "conflict": False,
+            "kind": "docx",
+            "revision": new_rev,
+            "updated_sections": updated_sections,
+        }
+
+    async def _list_docx_children(self, document_id: str) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        page_token: str | None = None
+        for _ in range(5):
+            params: dict[str, Any] = {"page_size": 500}
+            if page_token:
+                params["page_token"] = page_token
+            data = await self._get(
+                f"/docx/v1/documents/{document_id}/blocks/{document_id}/children",
+                params=params,
+            )
+            items.extend(data.get("items") or [])
+            if not data.get("has_more") or not data.get("page_token"):
+                break
+            page_token = str(data["page_token"])
+        return items
 
     async def _writeback_bitable(
         self, app_token: str, rows: list[dict[str, str]]

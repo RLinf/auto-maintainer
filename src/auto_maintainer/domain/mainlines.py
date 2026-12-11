@@ -412,6 +412,38 @@ class MainlineDeliverable(BaseModel):
         return slugify(value, fallback="deliverable")
 
 
+class MainlineMilestone(BaseModel):
+    """One dated milestone checkpoint along a mainline's timeline."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=160)
+    date: str | None = None
+    status: Literal["planned", "in_progress", "done", "at_risk"] = "planned"
+    note: str = Field(default="", max_length=400)
+
+    @field_validator("id")
+    @classmethod
+    def _clean_id(cls, value: str) -> str:
+        return slugify(value, fallback="ms")
+
+
+class MainlineProgressUpdate(BaseModel):
+    """One timestamped progress log entry recorded on a mainline."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field(min_length=1, max_length=64)
+    date: str = Field(min_length=8, max_length=16)
+    author: str = Field(default="", max_length=80)
+    summary: str = Field(min_length=1, max_length=1000)
+    status: MainlineStatus | None = None
+    progress_pct: int | None = Field(default=None, ge=0, le=100)
+    pr_numbers: list[int] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
 class Mainline(BaseModel):
     """One strategic workstream / initiative in a repository's roadmap."""
 
@@ -424,7 +456,13 @@ class Mainline(BaseModel):
     status: MainlineStatus = "active"
     owner: str | None = None
     milestone: str = ""
+    start_date: str | None = None
     target_date: str | None = None
+    progress_override: int | None = Field(default=None, ge=0, le=100)
+    milestones: list[MainlineMilestone] = Field(default_factory=list, max_length=20)
+    progress_updates: list[MainlineProgressUpdate] = Field(
+        default_factory=list, max_length=60
+    )
     color: CategoryColor = "blue"
     linked_categories: list[str] = Field(default_factory=list)
     linked_tracking_issues: list[int] = Field(default_factory=list)
@@ -527,10 +565,14 @@ class MainlineSummary(BaseModel):
     color: CategoryColor
     owner: str | None = None
     milestone: str = ""
+    start_date: str | None = None
     target_date: str | None = None
     total_deliverables: int = 0
     done_deliverables: int = 0
     progress_pct: int = 0
+    milestone_count: int = 0
+    done_milestones: int = 0
+    latest_update: MainlineProgressUpdate | None = None
     gap_count: int = 0
     blocker_count: int = 0
     drift_count: int = 0
@@ -824,10 +866,20 @@ def reconcile_roadmap(
                     ml_open_prs.add(pr.number)
 
         total_d = len(ml.deliverables)
-        pct = (
+        computed_pct = (
             round((done_count / total_d) * 100)
             if total_d
             else (100 if ml.status == "completed" else 0)
+        )
+        pct = ml.progress_override if ml.progress_override is not None else computed_pct
+        done_ms = sum(1 for ms in ml.milestones if ms.status == "done")
+        latest_upd = (
+            max(
+                ml.progress_updates,
+                key=lambda u: (u.date, u.created_at.isoformat()),
+            )
+            if ml.progress_updates
+            else None
         )
         src = roadmap.source(ml.source_id)
         summaries.append(
@@ -839,10 +891,14 @@ def reconcile_roadmap(
                 color=ml.color,
                 owner=ml.owner,
                 milestone=ml.milestone,
+                start_date=ml.start_date,
                 target_date=ml.target_date,
                 total_deliverables=total_d,
                 done_deliverables=done_count,
                 progress_pct=pct,
+                milestone_count=len(ml.milestones),
+                done_milestones=done_ms,
+                latest_update=latest_upd,
                 gap_count=gap_count,
                 blocker_count=blocker_count,
                 drift_count=drift_count,

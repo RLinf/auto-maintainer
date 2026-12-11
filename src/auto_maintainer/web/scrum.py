@@ -1,0 +1,1090 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Daily Scrum board, PR standup tracking, mainline timeline/progress updates,
+and bidirectional Feishu Scrum Docx/Wiki section sync endpoints."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from ..domain.access import Grant
+from ..domain.ids import new_id
+from ..domain.mainlines import (
+    FeishuSourceConfig,
+    MainlineMilestone,
+    MainlineProgressUpdate,
+    MainlineRoadmap,
+    MainlineStatus,
+    parse_feishu_url,
+)
+from ..domain.merge_schedule import ScheduleState
+from ..domain.merge_schedule import state_key as schedule_state_key
+from ..domain.records import AuditEntry
+from ..domain.review import ReviewState, classify_review_state
+from ..domain.run_ci import ci_view
+from ..domain.scrum import (
+    ReleaseInfo,
+    ScrumBoardState,
+    ScrumDay,
+    ScrumEntry,
+    ScrumTrackedPr,
+    format_feishu_date_heading,
+    normalize_date_iso,
+    parse_feishu_scrum_markdown,
+    render_feishu_scrum_day_lines,
+    render_feishu_scrum_pr_lines,
+    render_feishu_scrum_release_lines,
+    scrum_board_key,
+)
+from ..domain.secrets import redact_secrets
+from ..domain.snapshot import PrSnapshot, PrState
+from ..playbooks.dispatch_plan import load_digest_config
+from ..playbooks.mainline_sync import (
+    DOC_CACHE_STATE,
+    load_alignments,
+    load_cached_doc,
+)
+from ..service import Service
+from .api import _repo, access_of, require_propose, require_view, service_of
+from .auth import User, current_user
+from .mainlines import _commit_roadmap, pr_mainline_row
+
+
+class ScrumDaySaveBody(BaseModel):
+    summary: str = Field(default="", max_length=600)
+    entries: list[ScrumEntry] = Field(default_factory=list, max_length=250)
+
+
+class ScrumReleaseSaveBody(BaseModel):
+    release: ReleaseInfo
+
+
+class ScrumTrackedPrsSaveBody(BaseModel):
+    tracked_prs: list[ScrumTrackedPr] = Field(default_factory=list, max_length=100)
+
+
+class ScrumSettingsBody(BaseModel):
+    auto_sync_feishu: bool | None = None
+    scrum_source_id: str | None = None
+
+
+class ScrumFeishuPullBody(BaseModel):
+    source_id: str | None = None
+    overwrite_date: str | None = None
+
+
+class ScrumFeishuPushBody(BaseModel):
+    source_id: str | None = None
+    date: str | None = None
+    include_release: bool = True
+    include_pr: bool = True
+    include_day: bool = True
+    force: bool = False
+
+
+class DeliverableQuickPatch(BaseModel):
+    id: str
+    doc_status: str | None = None
+    owner: str | None = None
+    due_date: str | None = None
+    critical_path: bool | None = None
+
+
+class MainlineProgressUpdateBody(BaseModel):
+    summary: str = Field(default="", max_length=1000)
+    date: str | None = None
+    status: MainlineStatus | None = None
+    progress_override: int | None = Field(default=None, ge=0, le=100)
+    clear_progress_override: bool = False
+    start_date: str | None = None
+    target_date: str | None = None
+    milestones: list[MainlineMilestone] | None = None
+    deliverable_updates: list[DeliverableQuickPatch] = Field(default_factory=list)
+    pr_numbers: list[int] = Field(default_factory=list)
+
+
+async def load_scrum_board(service: Service, repo: str) -> ScrumBoardState:
+    raw = await service.store.get_state(scrum_board_key(repo))
+    if isinstance(raw, dict):
+        try:
+            return ScrumBoardState.model_validate({**raw, "repo": repo})
+        except Exception:
+            pass
+    return ScrumBoardState(repo=repo)
+
+
+async def save_scrum_board(service: Service, board: ScrumBoardState) -> None:
+    # Retain up to 45 most recent days to keep state compact
+    if len(board.days) > 45:
+        keep = set(sorted(board.days.keys(), reverse=True)[:45])
+        board.days = {k: v for k, v in board.days.items() if k in keep}
+    await service.store.set_state(
+        scrum_board_key(board.repo), board.model_dump(mode="json")
+    )
+
+
+def _pick_scrum_source(
+    roadmap: MainlineRoadmap | None, preferred_id: str | None = None
+) -> FeishuSourceConfig | None:
+    if roadmap is None:
+        return None
+    enabled = [s for s in roadmap.sources if s.enabled and s.kind in ("docx", "wiki")]
+    if not enabled:
+        return None
+    if preferred_id:
+        for s in enabled:
+            if s.id == preferred_id:
+                return s
+    for s in enabled:
+        if "scrum" in s.effective_signals() or s.role in ("scrum", "weekly"):
+            return s
+    return enabled[0]
+
+
+async def _member_maps(
+    service: Service, repo: str
+) -> tuple[dict[str, str], dict[str, str], set[str], list[dict[str, str]]]:
+    """Return ``(open_id_to_login, login_to_open_id, known_logins, members_list)``."""
+    open_to_login: dict[str, str] = {}
+    login_to_open: dict[str, str] = {}
+    known: set[str] = set()
+    members_by_low: dict[str, dict[str, str]] = {}
+
+    for prof in await service.store.list_member_dispatch(repo):
+        lg = prof.login.strip()
+        if not lg:
+            continue
+        known.add(lg)
+        oid = (prof.feishu_open_id or "").strip()
+        if oid.lower().startswith("ou_"):
+            open_to_login[oid] = lg
+            open_to_login[oid.lower()] = lg
+            login_to_open[lg.lower()] = oid
+        members_by_low[lg.lower()] = {
+            "login": lg,
+            "name": "",
+            "feishu_open_id": oid,
+        }
+
+    for alias in await service.store.list_aliases():
+        lg = alias.login.strip()
+        if not lg:
+            continue
+        known.add(lg)
+        row = members_by_low.setdefault(
+            lg.lower(), {"login": lg, "name": "", "feishu_open_id": ""}
+        )
+        if not row["name"] and alias.alias.strip():
+            row["name"] = alias.alias.strip()
+
+    members = sorted(members_by_low.values(), key=lambda m: m["login"].lower())
+    return open_to_login, login_to_open, known, members
+
+
+async def _bootstrap_from_cache(
+    service: Service,
+    repo: str,
+    board: ScrumBoardState,
+    roadmap: MainlineRoadmap | None,
+) -> ScrumBoardState:
+    """When a repository has no Scrum days yet, bootstrap from its cached Feishu Scrum doc."""
+    if board.days or board.last_imported_revision:
+        return board
+    src = _pick_scrum_source(roadmap, board.scrum_source_id)
+    if src is None:
+        return board
+    cached = await load_cached_doc(service.store, repo, src.id)
+    if cached is None or not cached.markdown:
+        return board
+    open_to_login, _, known, _ = await _member_maps(service, repo)
+    aliases = await service.store.list_aliases()
+    rel, parsed_days, pr_nums = parse_feishu_scrum_markdown(
+        cached.markdown,
+        repo=repo,
+        roadmap=roadmap,
+        aliases=aliases,
+        known_logins=known,
+        open_id_to_login=open_to_login,
+    )
+    if not board.release.theme and rel.theme:
+        board.release.theme = rel.theme
+    if not board.release.release_manager and rel.release_manager:
+        board.release.release_manager = rel.release_manager
+    if not board.release.code_freeze_date and rel.code_freeze_date:
+        board.release.code_freeze_date = rel.code_freeze_date
+    if not board.release.release_date and rel.release_date:
+        board.release.release_date = rel.release_date
+    if not board.release.milestones and rel.milestones:
+        board.release.milestones = rel.milestones
+    board.days.update(parsed_days)
+    existing_nums = {tp.number for tp in board.tracked_prs}
+    for n in pr_nums:
+        if n not in existing_nums:
+            board.tracked_prs.append(ScrumTrackedPr(number=n, pinned=True))
+            existing_nums.add(n)
+    board.scrum_source_id = src.id
+    if cached.revision:
+        board.last_imported_revision = cached.revision
+        if not board.last_synced_revision:
+            board.last_synced_revision = cached.revision
+    await save_scrum_board(service, board)
+    return board
+
+
+async def _build_focus_prs(
+    service: Service,
+    repo: str,
+    board: ScrumBoardState,
+    roadmap: MainlineRoadmap | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build enriched focus PR rows for the Scrum ``# PR`` standup table + picker."""
+    now = service.a.clock.now()
+    profile = await service.profiles.active(repo)
+    open_prs = await service.store.list_snapshots(repo, open_only=True)
+    all_prs = await service.store.list_snapshots(repo, open_only=False)
+    open_by_num = {p.number: p for p in open_prs}
+    all_by_num = {p.number: p for p in all_prs}
+    all_by_num.update(open_by_num)
+
+    alignments = await load_alignments(service.store, repo)
+    cls_map = {c.number: c for c in await service.store.list_pr_classifications(repo)}
+    assignees = await service.store.list_assignees(repo)
+    by_pr: dict[int, list[dict[str, str]]] = {}
+    for a in assignees:
+        by_pr.setdefault(a.number, []).append({"login": a.login, "role": a.role})
+    arms = {a.number: a for a in await service.store.list_arms(repo)}
+    ids = service.info.identities | (
+        set(profile.people.review_identities) if profile else set()
+    )
+    own = await service.posted_as_people(repo)
+    gate_label = profile.label_for("ci_gate") if profile else None
+
+    tracked_map = {tp.number: tp for tp in board.tracked_prs}
+    # PRs mentioned in the 3 most recent Scrum days
+    mentioned_in_days: set[int] = set()
+    for dkey in sorted(board.days.keys(), reverse=True)[:3]:
+        for e in board.days[dkey].entries:
+            mentioned_in_days.update(e.pr_numbers)
+
+    # Candidate PRs: explicitly tracked + active mainline PRs + recently mentioned open PRs
+    candidate_nums: list[int] = []
+    seen: set[int] = set()
+    for tp in board.tracked_prs:
+        if tp.number in all_by_num and tp.number not in seen:
+            seen.add(tp.number)
+            candidate_nums.append(tp.number)
+    for pr in open_prs:
+        if pr.number in seen:
+            continue
+        cls = cls_map.get(pr.number)
+        ml_row = pr_mainline_row(
+            pr.number,
+            roadmap,
+            alignments,
+            category_id=cls.effective_category if cls else None,
+            topic_id=cls.effective_topic if cls else None,
+        )
+        if (
+            pr.number in mentioned_in_days
+            or pr.number in arms
+            or (
+                ml_row is not None
+                and ml_row["alignment"] in ("critical_path", "on_track")
+            )
+        ):
+            seen.add(pr.number)
+            candidate_nums.append(pr.number)
+
+    rows: list[dict[str, Any]] = []
+    for num in candidate_nums:
+        pr: PrSnapshot | None = all_by_num.get(num)
+        if pr is None:
+            continue
+        tp = tracked_map.get(num)
+        # Skip closed/merged PRs unless explicitly pinned in tracked_prs
+        if pr.state != PrState.OPEN and tp is None:
+            continue
+        cls = cls_map.get(num)
+        ml_row = pr_mainline_row(
+            num,
+            roadmap,
+            alignments,
+            category_id=cls.effective_category if cls else None,
+            topic_id=cls.effective_topic if cls else None,
+        )
+        rstate = (
+            classify_review_state(
+                pr,
+                ids,
+                profile.comments.legacy_markers,
+                profile.scope.include_drafts,
+                own_actions=own,
+            ).state
+            if (profile and pr.state == PrState.OPEN)
+            else ReviewState.NEW_REVIEW
+        )
+        cview = (
+            ci_view(pr, gate_label, profile.ci.start)
+            if (profile and pr.state == PrState.OPEN)
+            else None
+        )
+        arm = arms.get(num)
+        merge_phase = ""
+        if arm is not None:
+            raw_s = await service.store.get_state(schedule_state_key(repo, num))
+            if isinstance(raw_s, dict):
+                try:
+                    merge_phase = ScheduleState.model_validate(raw_s).phase
+                except Exception:
+                    merge_phase = "queued"
+            else:
+                merge_phase = "queued"
+
+        age_hours = max(0.0, round((now - pr.created_at).total_seconds() / 3600.0, 1))
+        status_label = _pr_status_label(
+            pr, rstate, cview.state if cview else "", merge_phase
+        )
+        rows.append(
+            {
+                "number": pr.number,
+                "title": pr.title,
+                "url": pr.url,
+                "author": pr.author,
+                "state": str(pr.state),
+                "is_draft": pr.is_draft,
+                "age_hours": age_hours,
+                "review_state": str(rstate),
+                "ci_state": cview.state if cview else "",
+                "armed": arm is not None,
+                "merge_phase": merge_phase,
+                "status_label": status_label,
+                "assignees": by_pr.get(num, []),
+                "mainline": ml_row,
+                "tracked": tp is not None,
+                "note": tp.note if tp else "",
+                "priority_tag": tp.priority_tag if tp else "",
+            }
+        )
+
+    rows.sort(
+        key=lambda r: (
+            0 if r["tracked"] else 1,
+            0 if r["state"] == "open" else 1,
+            0 if r["armed"] else 1,
+            0
+            if (r["mainline"] and r["mainline"].get("alignment") == "critical_path")
+            else 1,
+            -int(r["number"]),
+        )
+    )
+    picker = [
+        {"number": p.number, "title": p.title, "author": p.author}
+        for p in sorted(open_prs, key=lambda x: -x.number)
+    ]
+    return rows, picker
+
+
+def _pr_status_label(
+    pr: PrSnapshot, rstate: ReviewState, ci_state: str, merge_phase: str
+) -> str:
+    if pr.state == PrState.MERGED:
+        return "已合入"
+    if pr.state == PrState.CLOSED:
+        return "已关闭"
+    if pr.is_draft:
+        return "草稿"
+    if merge_phase:
+        phase_map = {
+            "running": "调度CI运行中",
+            "queued": "排队合入",
+            "failed": "调度CI失败",
+            "blocked": "合入受阻",
+            "merging": "合入中",
+        }
+        return phase_map.get(merge_phase, f"调度:{merge_phase}")
+    if ci_state == "failed":
+        return "CI失败"
+    if ci_state == "running":
+        return "CI运行中"
+    if rstate in (
+        ReviewState.NEW_REVIEW,
+        ReviewState.FOLLOWUP_REVIEW,
+        ReviewState.APPROVED_NEW_COMMITS,
+    ):
+        return "待评审"
+    if rstate == ReviewState.APPROVED_READY:
+        return "已批准"
+    if rstate == ReviewState.WAITING_FOR_AUTHOR:
+        return "待作者修改"
+    return "进行中"
+
+
+async def _push_scrum_to_feishu(
+    service: Service,
+    repo: str,
+    board: ScrumBoardState,
+    roadmap: MainlineRoadmap | None,
+    *,
+    source_id: str | None = None,
+    date_iso: str | None = None,
+    include_release: bool = True,
+    include_pr: bool = True,
+    include_day: bool = True,
+    force: bool = False,
+    actor: str = "service",
+) -> dict[str, Any]:
+    """Push selected Scrum sections to the linked Feishu Docx/Wiki document."""
+    if service.a.feishu is None:
+        return {"ok": False, "conflict": False, "reason": "Feishu adapter not enabled"}
+    st = await service.a.feishu.status()
+    if not st.get("app_configured"):
+        return {
+            "ok": False,
+            "conflict": False,
+            "reason": "Feishu app credentials not configured",
+        }
+    src = _pick_scrum_source(roadmap, source_id or board.scrum_source_id)
+    if src is None:
+        return {
+            "ok": False,
+            "conflict": False,
+            "reason": "No Feishu Scrum Docx/Wiki source linked for this repository",
+        }
+    ref = parse_feishu_url(src.url)
+    if ref is None:
+        return {"ok": False, "conflict": False, "reason": "Invalid Feishu document URL"}
+
+    _, login_to_open, _, _ = await _member_maps(service, repo)
+    dcfg = await load_digest_config(service.store, repo)
+    lang = str(dcfg.get("language") or "zh")
+    all_prs = await service.store.list_snapshots(repo, open_only=False)
+    pr_urls = {p.number: p.url for p in all_prs if p.url}
+
+    release_lines = (
+        render_feishu_scrum_release_lines(
+            board.release, login_to_open_id=login_to_open, language=lang
+        )
+        if include_release
+        else None
+    )
+    pr_lines: list[dict[str, Any]] | None = None
+    if include_pr:
+        focus_prs, _ = await _build_focus_prs(service, repo, board, roadmap)
+        # Keep tracked PRs first, plus open critical-path PRs up to 25
+        chosen = [r for r in focus_prs if r["tracked"] or r["state"] == "open"][:25]
+        pr_payload = [
+            {
+                "number": r["number"],
+                "title": r["title"],
+                "url": r["url"],
+                "status_label": r["status_label"],
+                "note": r["note"],
+                "mainline_title": (r["mainline"] or {}).get("mainline_title") or "",
+                "owners": [a["login"] for a in r["assignees"]] or [r["author"]],
+            }
+            for r in chosen
+        ]
+        pr_lines = render_feishu_scrum_pr_lines(
+            repo, pr_payload, login_to_open_id=login_to_open
+        )
+
+    day_heading: str | None = None
+    day_lines: list[dict[str, Any]] | None = None
+    target_date = normalize_date_iso(date_iso or "") if date_iso else None
+    if include_day and target_date:
+        day = board.days.get(target_date) or ScrumDay(date=target_date)
+        day_heading = format_feishu_date_heading(target_date)
+        day_lines = render_feishu_scrum_day_lines(
+            day,
+            roadmap=roadmap,
+            login_to_open_id=login_to_open,
+            pr_urls=pr_urls,
+            language=lang,
+        )
+
+    expected_rev = board.last_synced_revision or board.last_imported_revision
+    try:
+        res = await service.a.feishu.write_scrum_sections(
+            ref,
+            expected_revision=expected_rev,
+            force=force,
+            release_lines=release_lines,
+            pr_lines=pr_lines,
+            day_heading=day_heading,
+            day_lines=day_lines,
+        )
+    except Exception as exc:
+        msg, _ = redact_secrets(str(exc))
+        return {"ok": False, "conflict": False, "reason": msg[:260]}
+
+    if not res.get("ok"):
+        return res
+
+    now = service.a.clock.now()
+    new_rev = str(res.get("revision") or "")
+    board.scrum_source_id = src.id
+    if new_rev:
+        board.last_synced_revision = new_rev
+        board.last_imported_revision = new_rev
+    board.last_synced_at = now
+    if target_date and target_date in board.days:
+        board.days[target_date].feishu_synced_at = now
+        if new_rev:
+            board.days[target_date].feishu_revision = new_rev
+    await save_scrum_board(service, board)
+
+    # Refresh cached doc revision so periodic MainlineScan does not treat our own
+    # write-back as an unrelated external change.
+    cached = await load_cached_doc(service.store, repo, src.id)
+    if cached is not None and new_rev:
+        await service.store.set_state(
+            DOC_CACHE_STATE.format(repo=repo, source_id=src.id),
+            cached.model_copy(update={"revision": new_rev}).model_dump(mode="json"),
+        )
+
+    await service.store.add_audit(
+        AuditEntry(
+            kind="scrum_sync",
+            repo=repo,
+            actor=actor,
+            summary=(
+                f"synced Scrum sections ({', '.join(res.get('updated_sections') or [])}) "
+                f"to Feishu doc '{src.title}'"
+            ),
+            data={
+                "source_id": src.id,
+                "revision": new_rev,
+                "sections": res.get("updated_sections") or [],
+                "force": force,
+            },
+        )
+    )
+    return {
+        "ok": True,
+        "conflict": False,
+        "source_id": src.id,
+        "source_title": src.title,
+        "revision": new_rev,
+        "synced_at": now.isoformat(),
+        "updated_sections": res.get("updated_sections") or [],
+    }
+
+
+def build_router() -> APIRouter:
+    r = APIRouter(prefix="/api")
+
+    @r.get("/repos/{repo:path}/scrum")
+    async def get_scrum_board(
+        request: Request,
+        repo: str,
+        date: str | None = Query(default=None),
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_view(service, user, repo)
+        roadmap = await service.knowledge.mainlines(repo)
+        board = await load_scrum_board(service, repo)
+        board = await _bootstrap_from_cache(service, repo, board, roadmap)
+
+        today = service.a.clock.now().date().isoformat()
+        available_dates = sorted({*board.days.keys(), today}, reverse=True)
+        selected = (
+            normalize_date_iso(date)
+            if date
+            else (
+                today
+                if today in board.days
+                else (available_dates[0] if available_dates else today)
+            )
+        ) or today
+        day = board.days.get(selected) or ScrumDay(date=selected)
+        focus_prs, open_prs_picker = await _build_focus_prs(
+            service, repo, board, roadmap
+        )
+        _, _, _, members = await _member_maps(service, repo)
+
+        scrum_src = _pick_scrum_source(roadmap, board.scrum_source_id)
+        scrum_sources = (
+            [
+                {
+                    "id": s.id,
+                    "title": s.title,
+                    "url": s.url,
+                    "kind": s.kind,
+                    "role": s.role,
+                    "write_back": s.write_back,
+                    "last_revision": s.last_revision,
+                    "last_synced_at": s.last_synced_at.isoformat()
+                    if s.last_synced_at
+                    else None,
+                }
+                for s in roadmap.sources
+                if s.enabled and s.kind in ("docx", "wiki")
+            ]
+            if roadmap
+            else []
+        )
+        feishu_st = (
+            await service.a.feishu.status()
+            if service.a.feishu is not None
+            else {"app_configured": False, "webhook_configured": False}
+        )
+        acc = await access_of(service, user, repo)
+        can_edit = acc.can(Grant.PROPOSE)
+
+        return {
+            "repo": repo,
+            "today": today,
+            "selected_date": selected,
+            "available_dates": available_dates,
+            "release": board.release.model_dump(mode="json"),
+            "day": day.model_dump(mode="json"),
+            "tracked_prs": [tp.model_dump(mode="json") for tp in board.tracked_prs],
+            "focus_prs": focus_prs,
+            "open_prs_picker": open_prs_picker,
+            "members": members,
+            "auto_sync_feishu": board.auto_sync_feishu,
+            "scrum_source": next(
+                (s for s in scrum_sources if scrum_src and s["id"] == scrum_src.id),
+                None,
+            ),
+            "scrum_sources": scrum_sources,
+            "feishu_app_configured": bool(feishu_st.get("app_configured")),
+            "last_imported_revision": board.last_imported_revision,
+            "last_synced_revision": board.last_synced_revision,
+            "last_synced_at": board.last_synced_at.isoformat()
+            if board.last_synced_at
+            else None,
+            "can_edit": can_edit,
+        }
+
+    @r.put("/repos/{repo:path}/scrum/day/{date}")
+    async def save_scrum_day(
+        request: Request,
+        repo: str,
+        date: str,
+        body: ScrumDaySaveBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_propose(service, user, repo)
+        day_iso = normalize_date_iso(date)
+        if day_iso is None:
+            raise HTTPException(422, f"invalid date {date!r}; expected YYYY-MM-DD")
+
+        board = await load_scrum_board(service, repo)
+        now = service.a.clock.now()
+        clean_entries: list[ScrumEntry] = []
+        for entry in body.entries:
+            txt = entry.text.strip()
+            if not txt:
+                continue
+            eid = entry.id.strip() or new_id("sc")
+            clean_entries.append(
+                entry.model_copy(
+                    update={
+                        "id": eid,
+                        "text": txt,
+                        "mainline_title": entry.mainline_title.strip(),
+                        "subtopic": entry.subtopic.strip(),
+                        "updated_by": entry.updated_by or user.login,
+                        "updated_at": now,
+                    }
+                )
+            )
+        prev = board.days.get(day_iso)
+        board.days[day_iso] = ScrumDay(
+            date=day_iso,
+            summary=body.summary.strip(),
+            entries=clean_entries,
+            updated_at=now,
+            updated_by=user.login,
+            feishu_synced_at=prev.feishu_synced_at if prev else None,
+            feishu_revision=prev.feishu_revision if prev else None,
+        )
+        await save_scrum_board(service, board)
+        return {
+            "ok": True,
+            "day": board.days[day_iso].model_dump(mode="json"),
+        }
+
+    @r.post("/repos/{repo:path}/scrum/day/{date}/generate-draft")
+    async def generate_scrum_day_draft(
+        request: Request,
+        repo: str,
+        date: str,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Generate a zero-latency daily Scrum draft from unfinished prior TODOs/blockers
+        plus live GitHub PR activity (merged in last 48h, active review/CI PRs)."""
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_propose(service, user, repo)
+        day_iso = normalize_date_iso(date)
+        if day_iso is None:
+            raise HTTPException(422, f"invalid date {date!r}")
+
+        now = service.a.clock.now()
+        board = await load_scrum_board(service, repo)
+        roadmap = await service.knowledge.mainlines(repo)
+        day = board.days.get(day_iso) or ScrumDay(date=day_iso)
+        existing_texts = {e.text.strip().lower() for e in day.entries}
+        added: list[ScrumEntry] = []
+
+        # 1. Carry forward open TODOs and blockers from the most recent earlier Scrum day
+        earlier_dates = sorted([d for d in board.days if d < day_iso], reverse=True)
+        if earlier_dates:
+            prev_day = board.days[earlier_dates[0]]
+            for item in prev_day.entries:
+                if (
+                    (item.kind == "todo" and not item.done) or item.kind == "blocker"
+                ) and item.text.strip().lower() not in existing_texts:
+                    added.append(
+                        item.model_copy(
+                            update={
+                                "id": new_id("sc"),
+                                "updated_by": user.login,
+                                "updated_at": now,
+                            }
+                        )
+                    )
+                    existing_texts.add(item.text.strip().lower())
+
+        # 2. Summarize recently merged PRs (last 48h) and failing/in-review focus PRs
+        all_prs = await service.store.list_snapshots(repo, open_only=False)
+        alignments = await load_alignments(service.store, repo)
+        cls_map = {
+            c.number: c for c in await service.store.list_pr_classifications(repo)
+        }
+        cutoff = now - timedelta(hours=48)
+        for pr in sorted(all_prs, key=lambda p: p.updated_at, reverse=True):
+            if pr.state == PrState.MERGED and pr.updated_at >= cutoff:
+                cls = cls_map.get(pr.number)
+                ml = pr_mainline_row(
+                    pr.number,
+                    roadmap,
+                    alignments,
+                    category_id=cls.effective_category if cls else None,
+                    topic_id=cls.effective_topic if cls else None,
+                )
+                txt = f"已合入 PR #{pr.number} {pr.title}"
+                if txt.lower() not in existing_texts:
+                    added.append(
+                        ScrumEntry(
+                            id=new_id("sc"),
+                            mainline_id=ml["mainline_id"] if ml else None,
+                            mainline_title=ml["mainline_title"] if ml else "",
+                            deliverable_id=ml["deliverable_id"] if ml else None,
+                            text=txt,
+                            kind="progress",
+                            owners=[pr.author] if pr.author else [],
+                            pr_numbers=[pr.number],
+                            updated_by=user.login,
+                            updated_at=now,
+                        )
+                    )
+                    existing_texts.add(txt.lower())
+                    if len(added) >= 20:
+                        break
+
+        day.entries.extend(added)
+        day.updated_at = now
+        day.updated_by = user.login
+        board.days[day_iso] = day
+        await save_scrum_board(service, board)
+        return {
+            "ok": True,
+            "added": len(added),
+            "day": day.model_dump(mode="json"),
+        }
+
+    @r.put("/repos/{repo:path}/scrum/release")
+    async def save_scrum_release(
+        request: Request,
+        repo: str,
+        body: ScrumReleaseSaveBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_propose(service, user, repo)
+        board = await load_scrum_board(service, repo)
+        board.release = body.release
+        await save_scrum_board(service, board)
+        return {"ok": True, "release": board.release.model_dump(mode="json")}
+
+    @r.put("/repos/{repo:path}/scrum/tracked-prs")
+    async def save_scrum_tracked_prs(
+        request: Request,
+        repo: str,
+        body: ScrumTrackedPrsSaveBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_propose(service, user, repo)
+        board = await load_scrum_board(service, repo)
+        seen: set[int] = set()
+        deduped: list[ScrumTrackedPr] = []
+        for tp in body.tracked_prs:
+            if tp.number in seen:
+                continue
+            seen.add(tp.number)
+            deduped.append(tp)
+        board.tracked_prs = deduped
+        await save_scrum_board(service, board)
+        return {
+            "ok": True,
+            "tracked_prs": [tp.model_dump(mode="json") for tp in board.tracked_prs],
+        }
+
+    @r.put("/repos/{repo:path}/scrum/prefs")
+    async def save_scrum_settings(
+        request: Request,
+        repo: str,
+        body: ScrumSettingsBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_propose(service, user, repo)
+        board = await load_scrum_board(service, repo)
+        if body.auto_sync_feishu is not None:
+            board.auto_sync_feishu = body.auto_sync_feishu
+        if body.scrum_source_id is not None:
+            board.scrum_source_id = body.scrum_source_id.strip() or None
+        await save_scrum_board(service, board)
+        return {
+            "ok": True,
+            "auto_sync_feishu": board.auto_sync_feishu,
+            "scrum_source_id": board.scrum_source_id,
+        }
+
+    @r.post("/repos/{repo:path}/scrum/feishu/pull")
+    async def pull_scrum_from_feishu(
+        request: Request,
+        repo: str,
+        body: ScrumFeishuPullBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_propose(service, user, repo)
+        if service.a.feishu is None:
+            raise HTTPException(400, "Feishu adapter is not enabled")
+        roadmap = await service.knowledge.mainlines(repo)
+        board = await load_scrum_board(service, repo)
+        src = _pick_scrum_source(roadmap, body.source_id or board.scrum_source_id)
+        if src is None:
+            raise HTTPException(
+                404, "No Feishu Scrum document linked for this repository"
+            )
+        ref = parse_feishu_url(src.url)
+        if ref is None:
+            raise HTTPException(422, "Invalid Feishu document URL")
+
+        try:
+            doc = await service.a.feishu.fetch_doc(ref, source_id=src.id)
+        except Exception as exc:
+            msg, _ = redact_secrets(str(exc))
+            raise HTTPException(
+                502, f"Failed to read Feishu Scrum doc: {msg[:240]}"
+            ) from exc
+
+        await service.store.set_state(
+            DOC_CACHE_STATE.format(repo=repo, source_id=src.id),
+            doc.model_dump(mode="json"),
+        )
+        open_to_login, _, known, _ = await _member_maps(service, repo)
+        aliases = await service.store.list_aliases()
+        rel, parsed_days, pr_nums = parse_feishu_scrum_markdown(
+            doc.markdown,
+            repo=repo,
+            roadmap=roadmap,
+            aliases=aliases,
+            known_logins=known,
+            open_id_to_login=open_to_login,
+        )
+        if rel.theme:
+            board.release.theme = rel.theme
+        if rel.release_manager:
+            board.release.release_manager = rel.release_manager
+        if rel.code_freeze_date:
+            board.release.code_freeze_date = rel.code_freeze_date
+        if rel.release_date:
+            board.release.release_date = rel.release_date
+        if rel.milestones:
+            board.release.milestones = rel.milestones
+
+        overwrite_iso = (
+            normalize_date_iso(body.overwrite_date) if body.overwrite_date else None
+        )
+        for d_iso, pday in parsed_days.items():
+            if (
+                overwrite_iso == d_iso
+                or d_iso not in board.days
+                or not board.days[d_iso].entries
+                and pday.entries
+            ):
+                board.days[d_iso] = pday
+
+        existing_nums = {tp.number for tp in board.tracked_prs}
+        for n in pr_nums:
+            if n not in existing_nums:
+                board.tracked_prs.append(ScrumTrackedPr(number=n, pinned=True))
+                existing_nums.add(n)
+
+        board.scrum_source_id = src.id
+        if doc.revision:
+            board.last_imported_revision = doc.revision
+            board.last_synced_revision = doc.revision
+        await save_scrum_board(service, board)
+        return {
+            "ok": True,
+            "source_id": src.id,
+            "source_title": doc.title or src.title,
+            "revision": doc.revision,
+            "days_imported": sorted(parsed_days.keys(), reverse=True),
+            "prs_found": len(pr_nums),
+        }
+
+    @r.post("/repos/{repo:path}/scrum/feishu/push")
+    async def push_scrum_to_feishu(
+        request: Request,
+        repo: str,
+        body: ScrumFeishuPushBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_propose(service, user, repo)
+        roadmap = await service.knowledge.mainlines(repo)
+        board = await load_scrum_board(service, repo)
+        return await _push_scrum_to_feishu(
+            service,
+            repo,
+            board,
+            roadmap,
+            source_id=body.source_id,
+            date_iso=body.date,
+            include_release=body.include_release,
+            include_pr=body.include_pr,
+            include_day=body.include_day,
+            force=body.force,
+            actor=user.login,
+        )
+
+    @r.post("/repos/{repo:path}/mainlines/{mainline_id}/progress")
+    async def update_mainline_progress(
+        request: Request,
+        repo: str,
+        mainline_id: str,
+        body: MainlineProgressUpdateBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Quick inline update for a mainline's progress log, timeline dates, milestones,
+        status, manual progress calibration, or deliverable status (routed through ConfigGate)."""
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_propose(service, user, repo)
+        profile = await service.profiles.active(repo)
+        if profile is None:
+            raise HTTPException(404, f"{repo} has no active profile yet")
+        roadmap = await service.knowledge.mainlines(repo)
+        if roadmap is None:
+            raise HTTPException(404, "no roadmap configured yet")
+        target = roadmap.mainline(mainline_id)
+        if target is None:
+            raise HTTPException(404, f"mainline {mainline_id!r} not found")
+
+        now = service.a.clock.now()
+        today = normalize_date_iso(body.date or "") or now.date().isoformat()
+        updated_ml = target.model_copy(deep=True)
+        if body.status is not None:
+            updated_ml.status = body.status
+        if body.clear_progress_override:
+            updated_ml.progress_override = None
+        elif body.progress_override is not None:
+            updated_ml.progress_override = body.progress_override
+        if body.start_date is not None:
+            updated_ml.start_date = normalize_date_iso(body.start_date) or None
+        if body.target_date is not None:
+            updated_ml.target_date = normalize_date_iso(body.target_date) or None
+        if body.milestones is not None:
+            updated_ml.milestones = body.milestones
+        if body.deliverable_updates:
+            by_id = {u.id: u for u in body.deliverable_updates}
+            for idx, d in enumerate(updated_ml.deliverables):
+                patch = by_id.get(d.id)
+                if patch is None:
+                    continue
+                upd: dict[str, Any] = {}
+                if patch.doc_status is not None:
+                    upd["doc_status"] = patch.doc_status.strip()
+                if patch.owner is not None:
+                    upd["owner"] = patch.owner.strip() or None
+                if patch.due_date is not None:
+                    upd["due_date"] = normalize_date_iso(patch.due_date) or None
+                if patch.critical_path is not None:
+                    upd["critical_path"] = patch.critical_path
+                if upd:
+                    updated_ml.deliverables[idx] = d.model_copy(update=upd)
+        if body.summary.strip():
+            updated_ml.progress_updates = [
+                MainlineProgressUpdate(
+                    id=new_id("upd"),
+                    date=today,
+                    author=user.login,
+                    summary=body.summary.strip(),
+                    status=body.status,
+                    progress_pct=body.progress_override,
+                    pr_numbers=body.pr_numbers[:20],
+                    created_at=now,
+                ),
+                *updated_ml.progress_updates,
+            ][:60]
+
+        next_mainlines = [
+            updated_ml if m.id == mainline_id else m for m in roadmap.mainlines
+        ]
+        next_roadmap = roadmap.model_copy(
+            update={
+                "mainlines": next_mainlines,
+                "updated_at": now,
+                "updated_by": user.login,
+            }
+        )
+        applied, reason, change = await _commit_roadmap(
+            service,
+            repo,
+            profile,
+            user,
+            next_roadmap,
+            f"Update mainline progress ({updated_ml.title}) for {repo}",
+        )
+        return {
+            "applied": applied,
+            "reason": reason,
+            "change": change,
+            "mainline": updated_ml.model_dump(mode="json"),
+        }
+
+    return r

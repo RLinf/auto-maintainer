@@ -387,6 +387,25 @@ export interface MainlineDeliverable {
   pinned: boolean;
 }
 
+export interface MainlineMilestone {
+  id: string;
+  title: string;
+  date: string | null;
+  status: "planned" | "in_progress" | "done" | "at_risk";
+  note: string;
+}
+
+export interface MainlineProgressUpdate {
+  id: string;
+  date: string;
+  author: string;
+  summary: string;
+  status?: "active" | "planning" | "paused" | "completed" | null;
+  progress_pct?: number | null;
+  pr_numbers: number[];
+  created_at?: string;
+}
+
 export interface Mainline {
   id: string;
   title: string;
@@ -396,7 +415,11 @@ export interface Mainline {
   color: CategoryColor;
   owner: string | null;
   milestone: string;
+  start_date?: string | null;
   target_date: string | null;
+  progress_override?: number | null;
+  milestones?: MainlineMilestone[];
+  progress_updates?: MainlineProgressUpdate[];
   linked_categories: string[];
   linked_tracking_issues?: number[];
   boost?: number;
@@ -432,16 +455,136 @@ export interface MainlineSummary {
   color: CategoryColor;
   owner: string | null;
   milestone: string;
+  start_date?: string | null;
   target_date: string | null;
   total_deliverables: number;
   done_deliverables: number;
   progress_pct: number;
+  milestone_count?: number;
+  done_milestones?: number;
+  latest_update?: MainlineProgressUpdate | null;
   gap_count: number;
   blocker_count: number;
   drift_count: number;
   open_pr_count: number;
   needs_review_count: number;
   source_url: string | null;
+}
+
+export interface ReleaseInfo {
+  version: string;
+  theme: string;
+  release_manager: string;
+  code_freeze_date: string | null;
+  release_date: string | null;
+  milestones: string[];
+}
+
+export type ScrumEntryKind = "progress" | "todo" | "blocker" | "milestone";
+
+export interface ScrumEntry {
+  id: string;
+  mainline_id: string | null;
+  mainline_title: string;
+  deliverable_id?: string | null;
+  subtopic: string;
+  text: string;
+  kind: ScrumEntryKind;
+  done: boolean;
+  owners: string[];
+  pr_numbers: number[];
+  updated_by?: string;
+  updated_at?: string;
+}
+
+export interface ScrumTrackedPr {
+  number: number;
+  note: string;
+  priority_tag: string;
+  pinned: boolean;
+}
+
+export interface ScrumDay {
+  date: string;
+  summary: string;
+  entries: ScrumEntry[];
+  updated_at?: string;
+  updated_by?: string;
+  feishu_synced_at?: string | null;
+  feishu_revision?: string | null;
+}
+
+export interface ScrumFocusPr {
+  number: number;
+  title: string;
+  url: string;
+  author: string;
+  state: string;
+  is_draft: boolean;
+  age_hours: number;
+  review_state: string;
+  ci_state: string;
+  armed: boolean;
+  merge_phase: string;
+  status_label: string;
+  assignees: { login: string; role: string }[];
+  mainline: {
+    mainline_id: string;
+    mainline_title: string;
+    mainline_priority: string;
+    mainline_color: CategoryColor;
+    deliverable_id: string | null;
+    deliverable_title: string | null;
+    alignment: string;
+  } | null;
+  tracked: boolean;
+  note: string;
+  priority_tag: string;
+}
+
+export interface ScrumSourceItem {
+  id: string;
+  title: string;
+  url: string;
+  kind: string;
+  role: string;
+  write_back: boolean;
+  last_revision?: string | null;
+  last_synced_at?: string | null;
+}
+
+export interface ScrumBoardView {
+  repo: string;
+  today: string;
+  selected_date: string;
+  available_dates: string[];
+  release: ReleaseInfo;
+  day: ScrumDay;
+  tracked_prs: ScrumTrackedPr[];
+  focus_prs: ScrumFocusPr[];
+  open_prs_picker: { number: number; title: string; author: string }[];
+  members: { login: string; name: string; feishu_open_id: string }[];
+  auto_sync_feishu: boolean;
+  scrum_source: ScrumSourceItem | null;
+  scrum_sources: ScrumSourceItem[];
+  feishu_app_configured: boolean;
+  last_imported_revision: string | null;
+  last_synced_revision: string | null;
+  last_synced_at: string | null;
+  can_edit: boolean;
+}
+
+export interface ScrumPushResult {
+  ok: boolean;
+  conflict: boolean;
+  reason?: string;
+  expected_revision?: string;
+  current_revision?: string;
+  source_id?: string;
+  source_title?: string;
+  revision?: string;
+  synced_at?: string;
+  updated_sections?: string[];
 }
 
 export interface MainlineGapItem {
