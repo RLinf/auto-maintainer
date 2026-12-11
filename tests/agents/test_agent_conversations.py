@@ -1758,3 +1758,315 @@ for line in sys.stdin:
     assert result.ok, result.error
     assert "# Complete Architecture Review" in result.text
     assert "All subagents completed." in result.text
+
+
+def test_waiting_on_background_rejects_completed_reports_and_ci_prose() -> None:
+    """Completed reports (multi-section, long, JSON) and CI/PR-status prose are
+    not mistaken for an active background yield, while short active yields match."""
+    from auto_maintainer.agents.adapters import waiting_on_background
+
+    # Multi-section review report whose final paragraph mentions CI waiting and a
+    # completed fresh-agent pass.
+    completed_report = (
+        "# PR Review\n\n"
+        "## Summary\n"
+        "Looks good overall with two minor findings.\n\n"
+        "## Verification\n"
+        "Simulator CI failed waiting for `run-ci` label; "
+        "fresh-agent docs readability pass completed."
+    )
+    assert not waiting_on_background(completed_report)
+
+    # Short single-paragraph CI/PR-status prose (no headings).
+    assert not waiting_on_background(
+        "Simulator CI failed waiting for run-ci label; "
+        "fresh-agent docs readability pass completed."
+    )
+    assert not waiting_on_background(
+        "Subagent docs readability pass completed. "
+        "Simulator CI failed waiting for run-ci label."
+    )
+    assert not waiting_on_background(
+        "The GitHub Actions workflow is still running and waiting for the run-ci label."
+    )
+    assert not waiting_on_background(
+        "Waiting for the PR author's reply before merging."
+    )
+
+    # Long completed report without markdown headings.
+    long_report = (
+        "Detailed review finding. " * 60
+        + "\n\nWaiting for the subagent to finish before finalizing."
+    )
+    assert not waiting_on_background(long_report)
+
+    # Structured JSON output (raw or fenced).
+    assert not waiting_on_background(
+        '{"summary": "Waiting for subagent reply", "verdict": "comment"}'
+    )
+    assert not waiting_on_background(
+        'Result:\n```json\n{"summary": "Waiting for subagent reply"}\n```'
+    )
+
+    # Legitimate short yields still match, including CI-modified subagent names
+    # and cross-clause pronoun waits.
+    assert waiting_on_background("Waiting for the review subagent to finish.")
+    assert waiting_on_background("Waiting for the CI reproduction subagent to finish.")
+    assert waiting_on_background(
+        "Simulator CI is waiting for run-ci label. "
+        "Meanwhile, waiting for the GPU reproduction subagent to finish."
+    )
+    assert waiting_on_background(
+        "I launched the research subagent (conversation://123). "
+        "Waiting for it to finish."
+    )
+
+
+async def test_acp_completed_report_with_ci_prose_does_not_stall_in_wakeup(
+    tmp_path: Path, talking_cli
+) -> None:
+    """A turn that launched a background subagent and finishes with a completed
+    report mentioning CI waiting ends at once instead of entering ``awaiting_wakeup``."""
+    from auto_maintainer.agents.acp import AcpConversation
+    from auto_maintainer.agents.exec import RunFiles
+
+    report = (
+        "# PR Review\n\n"
+        "## Findings\n"
+        "No blocking issues found.\n\n"
+        "## Verification\n"
+        "Simulator CI failed waiting for run-ci label; "
+        "fresh-agent docs readability pass completed."
+    )
+    cli = talking_cli(
+        [
+            {
+                "wait": '"initialize"',
+                "emit": [{"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}],
+            },
+            {
+                "wait": '"session/new"',
+                "emit": [{"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s1"}}],
+            },
+            {
+                "wait": '"session/set_mode"',
+                "emit": [{"jsonrpc": "2.0", "id": 3, "result": {}}],
+            },
+            {
+                "wait": '"session/prompt"',
+                "emit": [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s1",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tc1",
+                                "title": "Run invoke_subagent",
+                                "kind": "other",
+                            },
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s1",
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": "tc1",
+                                "status": "completed",
+                            },
+                        },
+                    },
+                    _chunk(report),
+                    {"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "end_turn"}},
+                ],
+            },
+        ]
+    )
+
+    class _LongWakeupAntigravity(AntigravityRuntime):
+        def conversation(self, task: AgentTask, files: RunFiles):
+            return AcpConversation(
+                self, task, files, wakeup_settle=30.0, wakeup_timeout=600.0
+            )
+
+    rt = _LongWakeupAntigravity(binary=str(cli.path), runs_dir=tmp_path / "runs")
+    events, result = await _run(rt, _task(tmp_path, timeout_seconds=3))
+    assert result.ok, result.error
+    assert "fresh-agent docs readability pass completed" in result.text
+    assert not any("waiting for background subagent" in e.text for e in events)
+
+
+async def test_acp_wakeup_continue_does_not_loop_without_new_background_task(
+    tmp_path: Path, talking_cli
+) -> None:
+    """After ``WAKEUP_CONTINUE``, ending a turn that launched no new background
+    tool finishes immediately rather than re-entering a 600s wakeup wait; launching
+    a new background tool on the continuation turn still enters wakeup wait."""
+    from auto_maintainer.agents.acp import AcpConversation
+    from auto_maintainer.agents.exec import RunFiles
+
+    # Case 1: continuation launches no new background tool, even if its reply
+    # still mentions waiting on a subagent -> finishes immediately.
+    cli = talking_cli(
+        [
+            {
+                "wait": '"initialize"',
+                "emit": [{"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}],
+            },
+            {
+                "wait": '"session/new"',
+                "emit": [{"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s1"}}],
+            },
+            {
+                "wait": '"session/set_mode"',
+                "emit": [{"jsonrpc": "2.0", "id": 3, "result": {}}],
+            },
+            {
+                "wait": '"session/prompt"',
+                "emit": [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s1",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tc1",
+                                "title": "Run invoke_subagent",
+                                "kind": "other",
+                            },
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s1",
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": "tc1",
+                                "status": "completed",
+                            },
+                        },
+                    },
+                    _chunk("Waiting for the research subagent to reply."),
+                    {"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "end_turn"}},
+                ],
+            },
+            {
+                "wait": "No background wakeup arrived",
+                "emit": [
+                    _chunk("Waiting for the research subagent to reply."),
+                    {"jsonrpc": "2.0", "id": 5, "result": {"stopReason": "end_turn"}},
+                ],
+            },
+        ]
+    )
+
+    class _ShortWakeupAntigravity(AntigravityRuntime):
+        def conversation(self, task: AgentTask, files: RunFiles):
+            return AcpConversation(
+                self, task, files, wakeup_settle=0.1, wakeup_timeout=0.15
+            )
+
+    rt = _ShortWakeupAntigravity(binary=str(cli.path), runs_dir=tmp_path / "runs")
+    events, result = await _run(rt, _task(tmp_path, timeout_seconds=5))
+    assert result.ok, result.error
+    assert sum(1 for e in events if "no background wakeup arrived" in e.text) == 1, (
+        "must not loop wakeup waits across continuations without a new background launch"
+    )
+    assert sum(1 for e in events if "waiting for background subagent" in e.text) == 1
+
+    # Case 2: continuation launches a new ``schedule`` tool and yields -> still
+    # enters wakeup wait and collects the async wakeup reply.
+    cli2 = talking_cli(
+        [
+            {
+                "wait": '"initialize"',
+                "emit": [{"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}],
+            },
+            {
+                "wait": '"session/new"',
+                "emit": [{"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s2"}}],
+            },
+            {
+                "wait": '"session/set_mode"',
+                "emit": [{"jsonrpc": "2.0", "id": 3, "result": {}}],
+            },
+            {
+                "wait": '"session/prompt"',
+                "emit": [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s2",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tc1",
+                                "name": "invoke_subagent",
+                                "kind": "other",
+                            },
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s2",
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": "tc1",
+                                "status": "completed",
+                            },
+                        },
+                    },
+                    _chunk("Waiting for the research subagent to reply."),
+                    {"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "end_turn"}},
+                ],
+            },
+            {
+                "wait": "No background wakeup arrived",
+                "emit": [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s2",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tc2",
+                                "name": "schedule",
+                                "kind": "other",
+                            },
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s2",
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": "tc2",
+                                "status": "completed",
+                            },
+                        },
+                    },
+                    _chunk("Subagent is still running; I'll wait for the timer check."),
+                    {"jsonrpc": "2.0", "id": 5, "result": {"stopReason": "end_turn"}},
+                    _chunk("# Final Review\n\nCollected after timer."),
+                ],
+            },
+        ]
+    )
+
+    rt2 = _ShortWakeupAntigravity(binary=str(cli2.path), runs_dir=tmp_path / "runs2")
+    events2, result2 = await _run(rt2, _task(tmp_path, timeout_seconds=5))
+    assert result2.ok, result2.error
+    assert "Collected after timer." in result2.text
+    assert sum(1 for e in events2 if "waiting for background subagent" in e.text) == 2

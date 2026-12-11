@@ -533,6 +533,7 @@ class AcpConversation(Conversation):
         if not self.wakeup_spoke:
             self.awaiting_wakeup = False
             self.background_launched = 0
+            self.background_active = False
             if self.continuations < MAX_CONTINUATIONS:
                 self.continuations += 1
                 return Step(
@@ -542,9 +543,8 @@ class AcpConversation(Conversation):
                             text="[no background wakeup arrived; asking the agent to continue]",
                         )
                     ],
-                    send=[self._prompt(WAKEUP_CONTINUE, keep_background=True)],
+                    send=[self._prompt(WAKEUP_CONTINUE)],
                 )
-            self.background_active = False
             return Step(events=[partial(text=self.last_message)], done=True)
         if (
             (self.background_launched > 0 or self.background_active)
@@ -726,7 +726,7 @@ class AcpConversation(Conversation):
             )
             if (
                 stop == "end_turn"
-                and (self.background_launched > 0 or self.background_active)
+                and self.background_launched > 0
                 and self.background_waits < MAX_BACKGROUND_WAITS
                 and _waiting_on_background(self.last_message)
             ):
@@ -734,8 +734,7 @@ class AcpConversation(Conversation):
                 # background subagent or timer, then stream the wakeup reply
                 # asynchronously via session/update notifications with no new
                 # session/prompt response.
-                if self.background_launched > 0:
-                    self.background_launched -= 1
+                self.background_launched -= 1
                 self.background_waits += 1
                 self.awaiting_wakeup = True
                 self.wakeup_spoke = False
@@ -794,15 +793,14 @@ class AcpConversation(Conversation):
             return [self._prompt(first)]
         return []
 
-    def _prompt(self, text: str, *, keep_background: bool = False) -> str:
+    def _prompt(self, text: str) -> str:
         """A turn of the session; what the service refused, whether the agent
         spoke, and what it asked are counted per turn."""
         self.refused = []
         self.spoke = False
         self.asking = []
         self.background_launched = 0
-        if not keep_background:
-            self.background_active = False
+        self.background_active = False
         return self._request(
             "session/prompt",
             {"sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]},
