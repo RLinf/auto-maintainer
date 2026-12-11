@@ -89,7 +89,7 @@ ASKED_FOR = {EventKind.DASHBOARD_COMMAND.value, EventKind.PRIORITY_RESCORE.value
 """Kinds of the events that start scoring someone waits for: a maintainer's request,
 or a rubric change that needs every dimension scored again."""
 
-ACTIVE = (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING)
+ACTIVE = (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING, JobStatus.PAUSED)
 
 
 def _first_kind(job: Job) -> str | None:
@@ -323,6 +323,10 @@ async def job_view(
     }
     if steps:
         out["steps"] = [s.model_dump(mode="json") for s in found]
+        out["listening"] = service.a.agents.listening(job.id)
+        out["instructions"] = [
+            i.model_dump(mode="json") for i in await service.job_instructions(job.id)
+        ]
     if asked:
         out["_asked"] = [(q.asked_for or "").lower() for q in questions]
     return out
@@ -426,6 +430,42 @@ class ReproduceBody(BaseModel):
     note: str = Field(default="", max_length=2000)
     """What to check, when the PR does not make it obvious."""
     agent: str | None = None
+
+
+class ResumeJobBody(BaseModel):
+    instruction: str = Field(default="", max_length=20_000)
+    """Optional steering instruction to apply when the paused job resumes."""
+
+
+class SteerJobBody(BaseModel):
+    text: str = Field(min_length=1, max_length=20_000)
+    """Steering instruction delivered live or queued for the job's next step."""
+
+
+async def _require_job_control(
+    service: Service, user: User, job: Job, verb: str
+) -> None:
+    """403 unless ``user`` asked for ``job``, maintains its repository, or operates
+    the service for outside-repository jobs."""
+    by = (_payload(job).get("by") or "").lower()
+    if by == user.login.lower():
+        return
+    allowed = (
+        (await service.a.forge.get_permission(job.repo, user.login)).at_least(
+            Permission.MAINTAIN
+        )
+        if job.repo
+        else (
+            user.login in service.settings.operators
+            or (await service.service_gate(user.login)).allowed
+        )
+    )
+    if not allowed:
+        raise HTTPException(
+            403,
+            f"only the person who asked for this job or a maintainer of the "
+            f"repository can {verb} it",
+        )
 
 
 def _machine_entry(entry: dict[str, Any], body: MachineUseBody) -> dict[str, Any]:
@@ -782,11 +822,84 @@ def build_router() -> APIRouter:
                 job.status,
                 job.updated_at.isoformat(),
                 service.progress.revision(job.id),
+                service.a.agents.listening(job.id),
             ),
             lambda: job_view(service, job, steps=True, asked=True),
             seconds=JOB_VIEW_SECONDS,
         )
         return personal(shared, user.login)
+
+    @r.post("/jobs/{job_id}/pause")
+    async def pause_job(
+        request: Request, job_id: str, user: User = Depends(current_user)
+    ) -> dict[str, Any]:
+        """Pause an active job while keeping its worktree, agent session, lab session,
+        and progress steps so it can be resumed later."""
+        service = service_of(request)
+        job = await _job(service, user, job_id)
+        await _require_job_control(service, user, job, "pause")
+        if job.status in (JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED):
+            raise HTTPException(409, "this job has already finished")
+        was_paused = job.status == JobStatus.PAUSED
+        paused = await service.engine.pause_job(job.id, user.login)
+        assert paused is not None
+        if not was_paused and paused.status == JobStatus.PAUSED:
+            await service.progress.note(
+                paused.id, paused.repo, paused.number, f"Paused by {user.login}"
+            )
+        return await job_view(service, paused, steps=True, me=user.login)
+
+    @r.post("/jobs/{job_id}/resume")
+    async def resume_job(
+        request: Request,
+        job_id: str,
+        body: ResumeJobBody | None = None,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Resume a paused job from its kept session and worktree, optionally
+        appending a steering instruction before it runs."""
+        service = service_of(request)
+        job = await _job(service, user, job_id)
+        await _require_job_control(service, user, job, "resume")
+        if job.status != JobStatus.PAUSED:
+            raise HTTPException(409, "only a paused job can be resumed")
+        if body is not None and body.instruction.strip():
+            await service.steer_job(
+                job, user.login, body.instruction, deliver_live=False
+            )
+        resumed = await service.engine.resume_job(job.id, user.login)
+        assert resumed is not None
+        await service.progress.note(
+            resumed.id, resumed.repo, resumed.number, f"Resumed by {user.login}"
+        )
+        return await job_view(service, resumed, steps=True, me=user.login)
+
+    @r.post("/jobs/{job_id}/steer")
+    async def steer_job(
+        request: Request,
+        job_id: str,
+        body: SteerJobBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Send a steering instruction to a running job (delivered live when its
+        agent listens) or queue it on a paused/queued/waiting job for when it runs
+        or resumes."""
+        service = service_of(request)
+        job = await _job(service, user, job_id)
+        await _require_job_control(service, user, job, "steer")
+        if job.status not in ACTIVE:
+            raise HTTPException(
+                409, "only an active or paused job can receive steering instructions"
+            )
+        if not body.text.strip():
+            raise HTTPException(422, "instruction cannot be empty")
+        outcome = await service.steer_job(job, user.login, body.text)
+        return {
+            "job": await job_view(service, job, steps=True, me=user.login),
+            "delivered": outcome["delivered"],
+            "instruction": outcome["instruction"].model_dump(mode="json"),
+            "removed_secrets": outcome["removed_secrets"],
+        }
 
     @r.post("/jobs/{job_id}/stop")
     async def stop_job(
@@ -794,24 +907,7 @@ def build_router() -> APIRouter:
     ) -> dict[str, Any]:
         service = service_of(request)
         job = await _job(service, user, job_id)
-        by = (_payload(job).get("by") or "").lower()
-        if by != user.login.lower():
-            allowed = (
-                (await service.a.forge.get_permission(job.repo, user.login)).at_least(
-                    Permission.MAINTAIN
-                )
-                if job.repo
-                else (
-                    user.login in service.settings.operators
-                    or (await service.service_gate(user.login)).allowed
-                )
-            )
-            if not allowed:
-                raise HTTPException(
-                    403,
-                    "only the person who asked for this job or a maintainer of the "
-                    "repository can stop it",
-                )
+        await _require_job_control(service, user, job, "stop")
         stopped = await service.engine.stop_job(job.id, user.login)
         assert stopped is not None
         return await job_view(service, stopped, steps=True, me=user.login)

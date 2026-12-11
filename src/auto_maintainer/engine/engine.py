@@ -28,6 +28,7 @@ from ..domain.clock import Clock
 from ..domain.events import Event, EventKind
 from ..domain.ids import same_commit
 from ..domain.ports import EventSink, Store
+from ..domain.progress import AGENT_SESSION_PREFIX
 from ..domain.records import Job, JobStatus, WaitSpec
 from ..playbooks.base import Playbook, PlaybookContext, PlaybookResult
 from ..playbooks.requests import SUPERSEDED_ON_PUSH, automatic
@@ -84,6 +85,7 @@ class Engine:
         self._running: set[asyncio.Task[None]] = set()
         self._job_tasks: dict[str, asyncio.Task[object]] = {}
         self._stopped: dict[str, str] = {}
+        self._paused: dict[str, str] = {}
         self._ignore_wake: dict[str, set[str]] = {}
         """Event ids that must not wake specific jobs (events published from a job's
         own fresh PR read, which that job is already acting on)."""
@@ -246,6 +248,11 @@ class Engine:
         """Whether the service is stopping: the jobs it cancels go back to the queue."""
         return self._stopping
 
+    def keeping(self, job_id: str) -> bool:
+        """Whether ``job_id`` keeps its checkout, agent session, and lab session when
+        cancelled: either the service is stopping for a restart, or a person paused it."""
+        return self._stopping or job_id in self._paused
+
     async def stop(self) -> None:
         """Stop working. Running jobs are cancelled and go back to the queue, so the
         next start (after a deploy, for example) runs them again at once."""
@@ -337,6 +344,63 @@ class Engine:
             except Exception:
                 log.exception("job change listener failed")
 
+    async def _mark_sessions_paused(self, job_id: str) -> None:
+        """Mark any unfinished agent sessions saved for ``job_id`` as paused by a
+        person so resume prompts distinguish a pause from a service restart."""
+        for key, saved in (
+            await self.store.get_states(prefix=f"{AGENT_SESSION_PREFIX}{job_id}:")
+        ).items():
+            if isinstance(saved, dict):
+                await self.store.set_state(key, {**saved, "paused": True})
+
+    async def pause_job(self, job_id: str, by: str) -> Job | None:
+        """Pause a job without discarding its worktree, agent session, or lab session.
+        A running job's agent process ends and its pool slot is freed; calling
+        ``resume_job`` later queues it to pick up from the same session."""
+        job = await self.store.get_job(job_id)
+        if job is None or job.status in (
+            JobStatus.PAUSED,
+            JobStatus.DONE,
+            JobStatus.FAILED,
+            JobStatus.CANCELLED,
+        ):
+            return job
+        task = self._job_tasks.get(job_id)
+        if task is not None and not task.done():
+            self._stopped.pop(job_id, None)
+            self._paused[job_id] = by
+            task.cancel()
+            await asyncio.wait({task}, timeout=30)
+            return await self.store.get_job(job_id)
+        job.status = JobStatus.PAUSED
+        job.error = f"paused by {by}"
+        job.lease_until = None
+        job.wait = None
+        job.not_before = None
+        job.updated_at = self.clock.now()
+        await self.store.save_job(job)
+        await self._mark_sessions_paused(job.id)
+        self._changed(job)
+        return job
+
+    async def resume_job(self, job_id: str, by: str) -> Job | None:
+        """Queue a paused job to run again, keeping its saved worktree, agent
+        session, and any appended steering instructions."""
+        job = await self.store.get_job(job_id)
+        if job is None or job.status != JobStatus.PAUSED:
+            return job
+        job.status = JobStatus.QUEUED
+        job.error = None
+        job.lease_until = None
+        job.wait = None
+        job.not_before = None
+        job.attempts = min(job.attempts, max(0, job.max_attempts - 1))
+        job.updated_at = self.clock.now()
+        await self.store.save_job(job)
+        self._wake.setdefault(job.pool, asyncio.Event()).set()
+        self._changed(job)
+        return job
+
     async def stop_job(self, job_id: str, by: str) -> Job | None:
         """Stop a job that has not finished: cancel it if it runs (its agent process
         ends and its checkout is released), otherwise mark it cancelled. Returns the
@@ -350,6 +414,7 @@ class Engine:
             return job
         task = self._job_tasks.get(job_id)
         if task is not None and not task.done():
+            self._paused.pop(job_id, None)
             self._stopped[job_id] = by
             task.cancel()
             await asyncio.wait({task}, timeout=30)
@@ -381,6 +446,21 @@ class Engine:
         try:
             return await self._run_job(job)
         except asyncio.CancelledError:
+            paused_by = self._paused.pop(job.id, None)
+            if paused_by is not None:
+                if current is not None:
+                    current.uncancel()
+                job.status = JobStatus.PAUSED
+                job.attempts = max(0, job.attempts - 1)
+                job.error = f"paused by {paused_by}"
+                job.lease_until = None
+                job.wait = None
+                job.not_before = None
+                job.updated_at = self.clock.now()
+                await self.store.save_job(job)
+                await self._mark_sessions_paused(job.id)
+                self._changed(job)
+                return None
             by = self._stopped.pop(job.id, None)
             if by is None:
                 if self._stopping:

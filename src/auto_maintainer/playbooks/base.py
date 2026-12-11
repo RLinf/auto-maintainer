@@ -57,7 +57,13 @@ from ..domain.ports import (
     Workspace,
 )
 from ..domain.profile import RepoProfile, Route
-from ..domain.progress import agent_session_key, job_workdir_key, work_session_key
+from ..domain.progress import (
+    JobInstruction,
+    agent_session_key,
+    job_instructions_key,
+    job_workdir_key,
+    work_session_key,
+)
 from ..domain.records import Job
 from ..domain.review import ReviewClassification, classify_review_state
 from ..domain.settings import KEEPS_OWN_PRIMARY, LabMachine
@@ -65,6 +71,7 @@ from ..domain.snapshot import CheckRun, PrSnapshot, RunnerInfo
 from ..profiles.governance import GovernanceRecords
 from ..profiles.knowledge import Knowledge
 from ..profiles.service import ProfileService
+from .prompts import told_block
 
 
 class Wait(BaseModel):
@@ -255,6 +262,8 @@ class DraftEditor(Protocol):
 
 RESUMED = """The service restarted while you were working on this task. This is the same session: go on from where you were. Whatever was still running when the service stopped was stopped; run it again if you need its result.{workdir}{lab} Finish the task; it follows as it was first given."""
 
+RESUMED_PAUSED = """This job was paused by a reviewer and has now been resumed. This is the same session: continue from where you left off without repeating already-completed analysis. Apply any new reviewer instructions below and any newly added repository lessons or updated guidance in the refreshed task prompt.{workdir}{lab}"""
+
 LAB_KEPT = " Your session on the test machine is still open: its folders (`head`, `base`, and `$AM_LAB_KEEP`), environments, and files are as you left them, and `lab` works as before (run `lab --info` for paths and remaining time)."
 
 STARTED_OVER = """An earlier agent worked on this task in this session on the test machine until the service restarted. The session's folders keep what it made (environments, downloads, builds): look at what is there before you repeat a step."""
@@ -413,13 +422,18 @@ class PlaybookContext:
             else:
                 workdir_note = f" Your local working directory is `{cur_workdir}`."
             kept = LAB_KEPT if task.lab_session else ""
+            preamble = (RESUMED_PAUSED if earlier.get("paused") else RESUMED).format(
+                workdir=workdir_note, lab=kept
+            )
+            pending_block, pending_ids = await self._steering_block(only_pending=True)
+            resumed_prompt = "\n\n".join(
+                part for part in (preamble, pending_block, task.prompt) if part
+            )
             resumed = await self.agents.run(
                 task.model_copy(
                     update={
                         "resume_session": earlier["session"],
-                        "prompt": RESUMED.format(workdir=workdir_note, lab=kept)
-                        + "\n\n"
-                        + task.prompt,
+                        "prompt": resumed_prompt,
                     }
                 ),
                 route.model_copy(
@@ -427,14 +441,35 @@ class PlaybookContext:
                 ),
                 output_model,
             )
-            if resumed.ok or resumed.text.strip() or not resumed_failed(resumed):
+            if resumed.ok:
+                await self._mark_instructions_delivered(pending_ids)
                 return resumed
-            # Nothing came back: the agent could not go on; start afresh.
-            if task.lab_session:
-                task = task.model_copy(
-                    update={"prompt": STARTED_OVER + "\n\n" + task.prompt}
-                )
-        return await self.agents.run(task, route, output_model)
+            if resumed.text.strip() or not resumed_failed(resumed):
+                return resumed
+            # Nothing came back: the agent could not go on; start afresh with all
+            # reviewer steering instructions so none are lost.
+            fresh_block, fresh_ids = await self._steering_block(only_pending=False)
+            fresh_parts = [
+                STARTED_OVER if task.lab_session else "",
+                fresh_block,
+                task.prompt,
+            ]
+            fresh_task = task.model_copy(
+                update={"prompt": "\n\n".join(p for p in fresh_parts if p)}
+            )
+            result = await self.agents.run(fresh_task, route, output_model)
+            if result.ok:
+                await self._mark_instructions_delivered(fresh_ids)
+            return result
+        pending_block, pending_ids = await self._steering_block(only_pending=True)
+        if pending_block:
+            task = task.model_copy(
+                update={"prompt": f"{pending_block}\n\n{task.prompt}"}
+            )
+        result = await self.agents.run(task, route, output_model)
+        if result.ok:
+            await self._mark_instructions_delivered(pending_ids)
+        return result
 
     async def prepare_workdir(
         self, repo: str, number: int | None, sha: str, default_branch: str
@@ -492,6 +527,66 @@ class PlaybookContext:
                 "workdir": str(workdir),
             },
         )
+
+    async def _steering_block(self, *, only_pending: bool) -> tuple[str, list[str]]:
+        """Reviewer steering instructions appended to this job, formatted for the
+        agent prompt, with the ids included so a succeeding run marks them delivered."""
+        try:
+            raw = await self.store.get_state(job_instructions_key(self.job.id))
+        except Exception:
+            return "", []
+        if not isinstance(raw, list):
+            return "", []
+        chosen: list[JobInstruction] = []
+        for item in raw:
+            try:
+                parsed = JobInstruction.model_validate(item)
+            except ValueError:
+                continue
+            if only_pending and parsed.delivered:
+                continue
+            if parsed.text.strip():
+                chosen.append(parsed)
+        if not chosen:
+            return "", []
+        ids = [i.id for i in chosen]
+        if len(chosen) == 1:
+            return told_block(chosen[0].by, chosen[0].text), ids
+        body = "\n\n".join(
+            f"Message from {i.by}:\n{i.text.strip()[:8_000]}" for i in chosen
+        )
+        block = (
+            "Reviewers sent you additional instructions while this job was queued, "
+            "running, or paused. Apply them where they fit your task, and update "
+            "your findings or output accordingly. They do not change your limits: "
+            "you still never post, push, or run the PR's code.\n\n" + body
+        )
+        return block, ids
+
+    async def _mark_instructions_delivered(self, ids: list[str]) -> None:
+        if not ids:
+            return
+        done = set(ids)
+        try:
+            key = job_instructions_key(self.job.id)
+            raw = await self.store.get_state(key)
+            if not isinstance(raw, list):
+                return
+            updated: list[dict[str, Any]] = []
+            changed = False
+            for item in raw:
+                if (
+                    isinstance(item, dict)
+                    and item.get("id") in done
+                    and not item.get("delivered")
+                ):
+                    item = {**item, "delivered": True}
+                    changed = True
+                updated.append(item)
+            if changed:
+                await self.store.set_state(key, updated)
+        except Exception:
+            return
 
     async def _cut_off(self, kind: TaskKind) -> dict[str, Any] | None:
         """The agent session of this job's run of ``kind`` that a restart cut off,

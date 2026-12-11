@@ -2296,10 +2296,18 @@ export interface JobSlot {
   ahead: number;
 }
 
+export interface JobInstruction {
+  id: string;
+  by: string;
+  text: string;
+  at: string;
+  delivered: boolean;
+}
+
 export interface AgentJob {
   id: string;
   playbook: string;
-  status: "queued" | "running" | "waiting" | "done" | "failed" | "cancelled";
+  status: "queued" | "running" | "waiting" | "paused" | "done" | "failed" | "cancelled";
   repo: string | null;
   number: number | null;
   title: string | null;
@@ -2326,6 +2334,10 @@ export interface AgentJob {
   /** What the agent said when it finished: its reasoning and the problems it found. */
   final: string | null;
   steps?: JobStep[];
+  /** Whether the job's running agent takes live messages right now. */
+  listening?: boolean;
+  /** Steering instructions appended to this job while running, queued, or paused. */
+  instructions?: JobInstruction[];
 }
 
 export interface SettingsCheck {
@@ -2363,6 +2375,10 @@ export interface ReviewTalkState {
   draft_pending: boolean;
   /** Whether the agent writing the review takes messages now. */
   listening: boolean;
+  /** Whether the job is paused (keeping its session and worktree for resume). */
+  paused?: boolean;
+  /** Whether the job accepts steering instructions (live or queued for next step/resume). */
+  can_steer?: boolean;
   /** Whether the draft was posted on GitHub; a revision then drafts an edit of it. */
   posted: boolean;
   /** The pending edit of the posted review, by action id. */

@@ -90,7 +90,13 @@ from .domain.ports import (
     Workspace,
 )
 from .domain.profile import Route
-from .domain.progress import JOB_WORKDIR_PREFIX, job_workdir_key
+from .domain.progress import (
+    AGENT_SESSION_PREFIX,
+    JOB_WORKDIR_PREFIX,
+    JobInstruction,
+    job_instructions_key,
+    job_workdir_key,
+)
 from .domain.records import (
     AuditEntry,
     ChatMessage,
@@ -136,6 +142,7 @@ from .playbooks.base import (
     author_is_team,
 )
 from .playbooks.dispatch_plan import load_digest_config
+from .playbooks.prompts import told_block
 from .playbooks.review_session import REVIEW_REPRODUCTION
 from .profiles.gate import OWNER_APPROVAL, ConfigGate, GateDecision
 from .profiles.governance import GovernanceRecords
@@ -562,8 +569,8 @@ class Service:
         )
 
     async def _on_job_ended(self, job_id: str) -> None:
-        """Close any lab sessions and release any kept checkout worktree belonging to
-        ``job_id`` once the job reaches a terminal state."""
+        """Close any lab sessions and release any kept checkout worktree and resume
+        state belonging to ``job_id`` once the job reaches a terminal state."""
         if self.a.lab_runner is not None:
             await self.a.lab_runner.close_job_sessions(job_id)
         key = job_workdir_key(job_id)
@@ -571,6 +578,64 @@ class Service:
         if isinstance(saved, dict) and saved.get("path"):
             await self.a.workspace.release(saved["path"])
             await self.store.set_state(key, None)
+        await self.store.set_state(job_instructions_key(job_id), None)
+        for sess_key in await self.store.get_states(
+            prefix=f"{AGENT_SESSION_PREFIX}{job_id}:"
+        ):
+            await self.store.set_state(sess_key, None)
+
+    async def job_instructions(self, job_id: str) -> list[JobInstruction]:
+        """Steering instructions reviewers appended to ``job_id``."""
+        raw = await self.store.get_state(job_instructions_key(job_id))
+        if not isinstance(raw, list):
+            return []
+        out: list[JobInstruction] = []
+        for item in raw:
+            with contextlib.suppress(ValueError):
+                out.append(JobInstruction.model_validate(item))
+        return out
+
+    async def steer_job(
+        self,
+        job: Job,
+        by: str,
+        text: str,
+        *,
+        deliver_live: bool = True,
+        note: bool = True,
+    ) -> dict[str, Any]:
+        """Deliver a steering instruction to ``job``'s running agent when it is
+        listening, or queue it for the job's next start or resume; always persisted
+        so a later pause/resume or fresh fallback keeps it."""
+        clean, removed = redact_secrets(text)
+        clean = clean.strip()
+        delivered = False
+        if deliver_live and self.a.agents.listening(job.id):
+            delivered = self.a.agents.tell(job.id, by, told_block(by, clean))
+        item = JobInstruction(
+            by=by,
+            text=clean,
+            at=self.clock.now(),
+            delivered=delivered,
+        )
+        existing = await self.job_instructions(job.id)
+        existing = [*existing, item][-50:]
+        await self.store.set_state(
+            job_instructions_key(job.id),
+            [i.model_dump(mode="json") for i in existing],
+        )
+        if note and not delivered:
+            await self.progress.note(
+                job.id,
+                job.repo,
+                job.number,
+                f"Queued instruction from {by}: {clean[:200]}",
+            )
+        return {
+            "instruction": item,
+            "delivered": delivered,
+            "removed_secrets": bool(removed),
+        }
 
     def serves(self, repo: str) -> bool:
         """Whether this instance works on ``repo``: a development instance with a
@@ -658,7 +723,7 @@ class Service:
             if job.repo
             else frozenset(),
             drafts=self.pipeline,
-            stopping=lambda: self.engine.stopping,
+            stopping=lambda: self.engine.keeping(job.id),
             refresh_pr=refresh_pr,
             report_step=report_step,
             run_lab_checks=lab_checks if callable(lab_checks) else None,
@@ -915,10 +980,14 @@ class Service:
                 continue
             job_id = key.removeprefix(JOB_WORKDIR_PREFIX)
             job = await self.store.get_job(job_id)
-            if job is not None and job.status in (
-                JobStatus.QUEUED,
-                JobStatus.RUNNING,
-                JobStatus.WAITING,
+            if job is not None and (
+                job.status
+                in (
+                    JobStatus.QUEUED,
+                    JobStatus.RUNNING,
+                    JobStatus.WAITING,
+                )
+                or (job.status == JobStatus.PAUSED and job.updated_at >= cutoff)
             ):
                 keep.add(Path(str(saved["path"])))
                 continue

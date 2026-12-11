@@ -227,7 +227,14 @@ class CodexRuntime(ExecRuntime):
 
 
 class CodexConversation(Conversation):
-    """One app-server thread and turn for one task."""
+    """One app-server thread and turn for one task.
+
+    A reviewer's message (``tell``) waits for the turn in progress to finish and then
+    starts a follow-up ``turn/start`` on the same thread; the run ends with the last
+    turn's result.
+    """
+
+    takes_messages = True
 
     def __init__(self, runtime: CodexRuntime, task: AgentTask) -> None:
         self.runtime = runtime
@@ -237,6 +244,7 @@ class CodexConversation(Conversation):
         self.thread_id: str | None = None
         self.strict_output = False
         self.last_text: str | None = None
+        self.told: list[str] = []
 
     # -- Conversation ------------------------------------------------------------------
 
@@ -289,7 +297,30 @@ class CodexConversation(Conversation):
             result = {"decision": decision}
         return [_line({"jsonrpc": "2.0", "id": request_id, "result": result})]
 
+    def tell(self, text: str) -> list[str]:
+        self.told.append(text)
+        return []
+
     # -- internals ---------------------------------------------------------------------
+
+    def _turn_start(self, prompt: str) -> str:
+        assert self.thread_id is not None
+        params: dict[str, Any] = {
+            "threadId": self.thread_id,
+            "input": [{"type": "text", "text": prompt}],
+        }
+        if self.task.output_schema is not None:
+            strict = prepare_strict_schema(self.task.output_schema)
+            if strict is not None:
+                params["outputSchema"] = strict
+                self.strict_output = True
+            else:
+                params["input"][0]["text"] = prompt + schema_instructions(
+                    self.task.output_schema, prompt
+                )
+        if self.task.effort:
+            params["effort"] = _EFFORTS.get(self.task.effort, self.task.effort)
+        return self._request("turn/start", params)
 
     def _request(self, method: str, params: dict[str, Any]) -> str:
         self.next_id += 1
@@ -338,24 +369,12 @@ class CodexConversation(Conversation):
                 (result.get("thread") or {}).get("id") or self.task.resume_session or ""
             )
             prompt = _with_skill_dirs(self.task)
-            params: dict[str, Any] = {
-                "threadId": self.thread_id,
-                "input": [{"type": "text", "text": prompt}],
-            }
-            if self.task.output_schema is not None:
-                strict = prepare_strict_schema(self.task.output_schema)
-                if strict is not None:
-                    params["outputSchema"] = strict
-                    self.strict_output = True
-                else:
-                    params["input"][0]["text"] = prompt + schema_instructions(
-                        self.task.output_schema, prompt
-                    )
-            if self.task.effort:
-                params["effort"] = _EFFORTS.get(self.task.effort, self.task.effort)
+            if self.told:
+                prompt = f"{prompt}\n\n" + "\n\n".join(self.told)
+                self.told = []
             return Step(
                 events=[partial(session=self.thread_id)],
-                send=[self._request("turn/start", params)],
+                send=[self._turn_start(prompt)],
             )
         return Step()
 
@@ -389,6 +408,11 @@ class CodexConversation(Conversation):
             turn = params.get("turn") or {}
             status = str(turn.get("status") or "")
             if status == "completed":
+                if self.told and self.thread_id:
+                    text = "\n\n".join(self.told)
+                    self.told = []
+                    self.last_text = None
+                    return Step(send=[self._turn_start(text)], done=False)
                 if (
                     self.strict_output
                     and self.task.output_schema is not None
