@@ -17,6 +17,7 @@ and bidirectional Feishu Scrum Docx/Wiki section sync endpoints."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import timedelta
 from typing import Any
@@ -25,6 +26,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from ..domain.access import Grant
+from ..domain.agents import AgentTask, TaskKind
 from ..domain.ids import new_id
 from ..domain.mainlines import (
     FeishuSourceConfig,
@@ -63,6 +65,7 @@ from ..playbooks.mainline_sync import (
     load_alignments,
     load_cached_doc,
 )
+from ..playbooks.prompts import schema_hint, untrusted
 from ..service import Service
 from .api import _repo, access_of, require_propose, require_view, service_of
 from .auth import User, current_user
@@ -90,6 +93,25 @@ class ScrumAlignStatusBody(BaseModel):
 class ScrumSettingsBody(BaseModel):
     auto_sync_feishu: bool | None = None
     scrum_source_id: str | None = None
+
+
+class ScrumDigestItem(BaseModel):
+    mainline: str = ""
+    topic: str = ""
+    owner: str = ""
+    summary: str
+    pr_numbers: list[int] = Field(default_factory=list)
+
+
+class ScrumAiDigest(BaseModel):
+    headline: str = ""
+    highlights: list[ScrumDigestItem] = Field(default_factory=list)
+    blockers: list[ScrumDigestItem] = Field(default_factory=list)
+    decisions: list[str] = Field(default_factory=list)
+
+
+class ScrumAiDigestBody(BaseModel):
+    force: bool = False
 
 
 class ScrumFeishuPullBody(BaseModel):
@@ -463,8 +485,9 @@ def _compute_pr_alerts(
         )
         return alerts, True, False
 
-    approved = rstate == ReviewState.UP_TO_DATE and any(
-        r.state == ReviewEventState.APPROVED for r in pr.reviews
+    approved = pr.review_decision == "APPROVED" or (
+        rstate == ReviewState.UP_TO_DATE
+        and any(r.state == ReviewEventState.APPROVED for r in pr.reviews)
     )
     wants_merge_today = any(tok in ds for tok in _MERGE_TODAY_TOKENS)
     doc_is_pending = any(tok in ds for tok in _PENDING_DOC_TOKENS)
@@ -721,7 +744,7 @@ async def _build_focus_prs(
                 if pr is not None
                 else f"https://github.com/{repo}/pull/{num}",
                 "author": pr.author if pr is not None else "",
-                "state": str(pr.state) if pr is not None else "open",
+                "state": str(pr.state).lower() if pr is not None else "open",
                 "is_draft": pr.is_draft if pr is not None else False,
                 "age_hours": age_hours,
                 "idle_hours": idle_hours,
@@ -1098,6 +1121,28 @@ def _compute_day_diff(
     }
 
 
+def _digest_state_key(repo: str, date_iso: str) -> str:
+    return f"scrum_digest:{repo}:{date_iso}"
+
+
+def _digest_fingerprint(day: ScrumDay, new_ids: list[str]) -> str:
+    h = hashlib.sha256()
+    h.update(f"{day.date}:{len(day.entries)}:{len(new_ids)}\n".encode())
+    for e in day.entries:
+        h.update(f"{e.id}|{e.kind}|{e.done}|{e.mainline_title}|{e.text}\n".encode())
+    return h.hexdigest()[:16]
+
+
+_SCRUM_DIGEST_PROMPT = """你是一名资深研发项目负责人，请根据本次 Scrum 站会的新增进展、阻塞项与待办事项，用简洁、信息密度高的中文提炼一份站会核心简报，帮助团队在 30 秒内掌握今日真正的变化。
+
+要求：
+1. `headline`：1 句话总结今天最重要的整体推进与关注焦点（不超过 60 字）。
+2. `highlights`：提炼 4~8 条今天最关键的实际推进（包含关键实验指标、代码落地、PR 进展、真机验证等），去掉空泛和重复内容；尽量填清 `mainline`、`topic`、`owner`、`pr_numbers`。
+3. `blockers`：提炼 0~5 条最需要立刻关注或协调的阻塞、失败 case、架构冲突或卡点。
+4. `decisions`：提炼 0~4 条需要团队讨论/拍板或下一步重点跟进的决策项（每条一句话）。
+5. 严格基于提供的 Scrum 文本，不要编造不存在的数据或 PR 编号。"""
+
+
 def build_router() -> APIRouter:
     r = APIRouter(prefix="/api")
 
@@ -1128,6 +1173,15 @@ def build_router() -> APIRouter:
         ) or today
         day = board.days.get(selected) or ScrumDay(date=selected)
         day_diff = _compute_day_diff(board, selected, day)
+        fp = _digest_fingerprint(day, day_diff["new_entry_ids"])
+        raw_digest = await service.store.get_state(_digest_state_key(repo, selected))
+        ai_digest = (
+            raw_digest
+            if isinstance(raw_digest, dict) and raw_digest.get("headline")
+            else None
+        )
+        if ai_digest is not None:
+            ai_digest = {**ai_digest, "stale": ai_digest.get("fingerprint") != fp}
         acc = await access_of(service, user, repo)
         can_edit = acc.can(Grant.PROPOSE)
         can_see_scores = acc.can(Grant.SEE_SCORES)
@@ -1171,6 +1225,7 @@ def build_router() -> APIRouter:
             "release": board.release.model_dump(mode="json"),
             "day": day.model_dump(mode="json"),
             "day_diff": day_diff,
+            "ai_digest": ai_digest,
             "tracked_prs": [tp.model_dump(mode="json") for tp in board.tracked_prs],
             "embedded_bitable": board.embedded_bitable.model_dump(mode="json")
             if board.embedded_bitable
@@ -1335,6 +1390,127 @@ def build_router() -> APIRouter:
             "added": len(added),
             "day": day.model_dump(mode="json"),
         }
+
+    @r.post("/repos/{repo:path}/scrum/day/{date}/ai-digest")
+    async def generate_scrum_ai_digest(
+        request: Request,
+        repo: str,
+        date: str,
+        body: ScrumAiDigestBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Distill a day's incremental Scrum progress & blockers into a concise executive digest."""
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_view(service, user, repo)
+        day_iso = normalize_date_iso(date)
+        if day_iso is None:
+            raise HTTPException(422, f"invalid date {date!r}; expected YYYY-MM-DD")
+
+        board = await load_scrum_board(service, repo)
+        day = board.days.get(day_iso) or ScrumDay(date=day_iso)
+        if not day.entries:
+            raise HTTPException(409, "no Scrum entries for this date")
+
+        day_diff = _compute_day_diff(board, day_iso, day)
+        fp = _digest_fingerprint(day, day_diff["new_entry_ids"])
+        cache_key = _digest_state_key(repo, day_iso)
+        if not body.force:
+            cached = await service.store.get_state(cache_key)
+            if isinstance(cached, dict) and cached.get("fingerprint") == fp:
+                return {
+                    "ok": True,
+                    "cached": True,
+                    "digest": {**cached, "stale": False},
+                }
+
+        new_set = set(day_diff["new_entry_ids"])
+        # Build compact context grouped by mainline & nearest parent topic so the LLM
+        # sees exact context without sending 250 lines of duplicate history.
+        lines: list[str] = [
+            f"Repository: {repo}",
+            f"Scrum Date: {day_iso}"
+            + (
+                f" (comparing against previous Scrum {day_diff['prev_date']})"
+                if day_diff["prev_date"]
+                else ""
+            ),
+        ]
+        last_topic = ""
+        for e in day.entries:
+            if (e.indent or 0) <= 1:
+                last_topic = e.text.strip()[:80]
+            is_new = e.id in new_set
+            is_blocker = e.kind == "blocker"
+            is_open_todo = e.kind == "todo" and not e.done
+            if day_diff["prev_date"] and not (is_new or is_blocker or is_open_todo):
+                continue
+            tag = "NEW" if is_new else ("BLOCKER" if is_blocker else "TODO")
+            ml = e.mainline_title or "General"
+            owners = f" @{','.join(e.owners)}" if e.owners else ""
+            prs = (
+                f" PR:{','.join(f'#{n}' for n in e.pr_numbers)}" if e.pr_numbers else ""
+            )
+            topic_ctx = (
+                f"[{last_topic}] "
+                if last_topic and last_topic != e.text.strip()[:80]
+                else ""
+            )
+            lines.append(f"- [{tag}][{ml}] {topic_ctx}{e.text}{owners}{prs}")
+
+        profile = await service.profiles.active(repo)
+        route = (
+            profile.route(str(TaskKind.TRANSLATE), service.info.routing)
+            if profile
+            else service.settings.routing.get(str(TaskKind.TRANSLATE))
+        ) or (
+            profile.route(str(TaskKind.CHAT), service.info.routing)
+            if profile
+            else service.settings.routing.get(str(TaskKind.CHAT))
+        )
+        if route is None:
+            raise HTTPException(500, "no agent route configured for Scrum digest")
+
+        workdir = service.settings.scratch_dir / "scrum_digest"
+        workdir.mkdir(parents=True, exist_ok=True)
+        prompt = "\n\n".join(
+            [
+                _SCRUM_DIGEST_PROMPT,
+                untrusted("scrum.daily_updates", "\n".join(lines), 45_000),
+                schema_hint(ScrumAiDigest.model_json_schema()),
+            ]
+        )
+        result = await service.a.agents.run(
+            AgentTask(
+                kind=TaskKind.TRANSLATE,
+                prompt=prompt,
+                workdir=workdir,
+                mode="read_only",
+                budget="quick",
+                output_schema=ScrumAiDigest.model_json_schema(),
+                repo=repo,
+                job_id=new_id("run"),
+                requested_by=user.login,
+                untrusted_input=True,
+            ),
+            route,
+            ScrumAiDigest,
+        )
+        if not result.ok or result.structured is None:
+            raise HTTPException(
+                502, f"Scrum AI digest failed: {result.error or 'no structured output'}"
+            )
+        digest_obj = ScrumAiDigest.model_validate(result.structured)
+        saved = {
+            **digest_obj.model_dump(mode="json"),
+            "fingerprint": fp,
+            "generated_at": service.a.clock.now().isoformat(),
+            "generated_by": user.login,
+            "prev_date": day_diff["prev_date"],
+            "new_count": day_diff["new_count"],
+        }
+        await service.store.set_state(cache_key, saved)
+        return {"ok": True, "cached": False, "digest": {**saved, "stale": False}}
 
     @r.put("/repos/{repo:path}/scrum/release")
     async def save_scrum_release(

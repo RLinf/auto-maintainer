@@ -276,6 +276,37 @@ async def test_scrum_board_crud_feishu_sync_conflict_and_mainline_progress(
             assert diff12["carried_count"] >= 1
             assert diff12["new_count"] >= 1
 
+            # Verify AI standup digest endpoint returns structured brief and caches it
+            h.runner.on(
+                "translate",
+                lambda _t: {
+                    "headline": "今日合入 #102，持续推进异构并行训练。",
+                    "highlights": [
+                        {
+                            "mainline": "SOTA算法复现与研发",
+                            "topic": "VLA Scaling",
+                            "owner": "maria",
+                            "summary": "合并 diffusion 优化 PR #102",
+                            "pr_numbers": [102],
+                        }
+                    ],
+                    "blockers": [],
+                    "decisions": ["确认下周 feature freeze 节点"],
+                },
+            )
+            dig_res = await c.post(
+                f"/api/repos/{REPO}/scrum/day/2026-12-12/ai-digest", json={}
+            )
+            assert dig_res.status_code == 200, dig_res.text
+            assert dig_res.json()["cached"] is False
+            assert "102" in dig_res.json()["digest"]["headline"]
+            # Second call hits cache
+            dig_res2 = await c.post(
+                f"/api/repos/{REPO}/scrum/day/2026-12-12/ai-digest", json={}
+            )
+            assert dig_res2.status_code == 200
+            assert dig_res2.json()["cached"] is True
+
             # 4. Push to Feishu succeeds when revision matches (100 -> 101)
             push1 = await c.post(
                 f"/api/repos/{REPO}/scrum/feishu/push",

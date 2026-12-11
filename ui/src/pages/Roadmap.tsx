@@ -37,9 +37,10 @@ import { DispatchTab, useRepoDispatch } from "../dispatch";
 import { openJob } from "../openJob";
 import { RepoTabs, useRepoScope } from "../repoScope";
 import {
+  DailyScrumTab,
   MainlineProgressDrawer,
   MainlineTimelineStrip,
-  ScrumBoardTab,
+  ScrumPrTableTab,
   useRepoScrum,
 } from "../scrum";
 import { CATEGORY_COLORS } from "../taxonomy";
@@ -104,10 +105,14 @@ export default function RoadmapPage() {
   const data = q.data;
 
   const unstaffedBadge = (dq.data?.unstaffed_prs.length ?? 0) + (dq.data?.unowned_issues.length ?? 0);
-  const scrumCount = sq.data?.day.entries.length ?? 0;
+  const prTableCount = sq.data?.focus_prs.length ?? 0;
+  const dailyBadge = sq.data?.day_diff?.prev_date
+    ? sq.data.day_diff.new_count
+    : (sq.data?.day.entries.length ?? 0);
   const planCount = (data?.roadmap?.mainlines.length ?? 0) + (data?.emergent_tasks?.length ?? 0);
   const tabs = [
-    { id: "scrum", label: t("Daily Scrum & PRs"), count: scrumCount },
+    { id: "prs", label: t("PR Progress Table"), count: prTableCount },
+    { id: "daily", label: t("Daily Progress"), count: dailyBadge },
     { id: "mainlines", label: t("Mainlines & Timeline"), count: planCount },
     { id: "dispatch", label: t("PR Assignment"), count: unstaffedBadge },
     { id: "feishu", label: t("Feishu & Planning"), count: data?.roadmap?.sources.length ?? 0 },
@@ -139,8 +144,17 @@ export default function RoadmapPage() {
       ) : data ? (
         <>
           <Tabs tabs={tabs} active={tab} onChange={setTab} />
-          {tab === "scrum" && (
-            <ScrumBoardTab
+          {tab === "prs" && (
+            <ScrumPrTableTab
+              repo={scope}
+              mainlinesData={data}
+              scrumQuery={sq}
+              selectedDate={scrumDate}
+              onSwitchTab={setTab}
+            />
+          )}
+          {tab === "daily" && (
+            <DailyScrumTab
               repo={scope}
               mainlinesData={data}
               scrumQuery={sq}

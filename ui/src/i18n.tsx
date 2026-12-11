@@ -4033,6 +4033,22 @@ const zh: Record<string, string> = {
   "Show new only": "仅看新增",
   "carried over": "条沿用自上次",
   "No new updates compared to previous Scrum. Switch to All records to browse full history.": "相比上次 Scrum 暂无新增条目，可切换到「全部记录」查看完整进展。",
+  "PR Progress Table": "PR 推进表",
+  "Daily Progress": "每日进展",
+  "AI Standup Brief": "AI 站会简报",
+  "Generate AI Brief": "AI 提炼今日简报",
+  "Regenerate AI Brief": "重新提炼",
+  "Generating AI Brief…": "AI 提炼中…",
+  "Key Progress": "核心推进",
+  "Risks & Blockers": "阻塞与风险",
+  "Decisions & Follow-ups": "待讨论 / 下一步",
+  "Digest outdated": "进展有更新，可刷新简报",
+  "Click Generate AI Brief to distill today's updates into a 30-second standup summary.": "点击「AI 提炼今日简报」，自动将今日新增进展、指标变化与阻塞项浓缩为 30 秒站会速览。",
+  "Uncategorized": "未分类状态",
+  "Owner label": "负责",
+  "Reviewer label": "审阅",
+  "Group by status": "按状态分组",
+  "Flat list": "平铺列表",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

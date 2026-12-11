@@ -632,6 +632,27 @@ export interface ScrumDayDiff {
   carried_count: number;
 }
 
+export interface ScrumDigestItem {
+  mainline: string;
+  topic: string;
+  owner: string;
+  summary: string;
+  pr_numbers: number[];
+}
+
+export interface ScrumAiDigest {
+  headline: string;
+  highlights: ScrumDigestItem[];
+  blockers: ScrumDigestItem[];
+  decisions: string[];
+  fingerprint?: string;
+  generated_at?: string;
+  generated_by?: string;
+  prev_date?: string | null;
+  new_count?: number;
+  stale?: boolean;
+}
+
 export interface ScrumBoardView {
   repo: string;
   today: string;
@@ -640,6 +661,7 @@ export interface ScrumBoardView {
   release: ReleaseInfo;
   day: ScrumDay;
   day_diff?: ScrumDayDiff | null;
+  ai_digest?: ScrumAiDigest | null;
   tracked_prs: ScrumTrackedPr[];
   embedded_bitable?: EmbeddedBitableRef | null;
   focus_prs: ScrumFocusPr[];
