@@ -42,6 +42,7 @@ from ..domain.ci_notify import (
     ci_notify_key,
     failing_checks_for_alert,
     failure_dedupe_key,
+    is_flaky_or_infra_observation,
     is_ready_for_ci_gate,
     summarize_failed_check,
 )
@@ -51,7 +52,15 @@ from ..domain.feishu_prefs import (
     feishu_user_prefs_key,
     parse_feishu_user_prefs,
 )
-from ..domain.merge_schedule import holding_back, ready_conditions
+from ..domain.ids import same_commit
+from ..domain.merge_schedule import (
+    ScheduleState,
+    holding_back,
+    ready_conditions,
+)
+from ..domain.merge_schedule import (
+    state_key as schedule_state_key,
+)
 from ..domain.permissions import Permission
 from ..domain.ports import Store
 from ..domain.profile import RepoProfile
@@ -133,6 +142,42 @@ async def _maintainer_feishu_targets(
         seen_ids.add(target)
         targets.append((prof.login, target))
     return targets
+
+
+async def _non_flaky_failed_checks(
+    ctx: PlaybookContext, pr: PrSnapshot, checks: list[CheckRun]
+) -> list[CheckRun]:
+    """Exclude failed checks already diagnosed as flaky/infra or currently being
+    diagnosed/retried by the merge schedule."""
+    if not checks:
+        return []
+    raw_sched = await ctx.store.get_state(schedule_state_key(pr.repo, pr.number))
+    retrying_ids: set[int] = set()
+    if isinstance(raw_sched, dict):
+        try:
+            sched = ScheduleState.model_validate(raw_sched)
+        except Exception:
+            sched = None
+        if sched is not None and same_commit(sched.sha, pr.head_sha):
+            if sched.phase in ("diagnosing", "rerunning"):
+                return []
+            retrying_ids.update(sched.rerun_of)
+            retrying_ids.update(sched.wait_to_rerun_checks)
+
+    observations = await ctx.store.list_ci_observations(repo=pr.repo, sha=pr.head_sha)
+    obs_by_name: dict[str, CiObservation] = {}
+    for obs in observations:
+        if obs.number == pr.number:
+            obs_by_name[obs.check_name] = obs
+
+    kept: list[CheckRun] = []
+    for c in checks:
+        if c.id in retrying_ids:
+            continue
+        if is_flaky_or_infra_observation(obs_by_name.get(c.name)):
+            continue
+        kept.append(c)
+    return kept
 
 
 async def _build_failure_summaries(
@@ -311,10 +356,13 @@ class CiNotify(Playbook):
             dms_sent = 0
             group_sent = 0
 
-            # 1. CI failure alert (only for scheduled PRs in the Merge Schedule)
-            failed = (
+            # 1. CI failure alert (DMs only for scheduled PRs, excluding flaky/infra
+            # and active retries; the Feishu group receives only diagnosed, non-flaky,
+            # post-retry merge failures via `feishu_notify` to avoid group spam).
+            raw_failed = (
                 failing_checks_for_alert(pr, profile, view) if arm is not None else []
             )
+            failed = await _non_flaky_failed_checks(ctx, pr, raw_failed)
             if failed:
                 fkey = failure_dedupe_key(pr.head_sha, failed)
                 if fkey and fkey != state.failure_key:
@@ -327,11 +375,9 @@ class CiNotify(Playbook):
                         language=lang,
                     )
                     sent_to = await _send_dms(ctx, targets, card)
-                    sent_grp = await _send_group_card(ctx, group_dest, card)
-                    if sent_to or sent_grp:
+                    if sent_to:
                         state.failure_key = fkey
                         dms_sent += len(sent_to)
-                        group_sent += int(sent_grp)
                         sent_kinds.append("failed")
                         await ctx.store.add_audit(
                             AuditEntry(
@@ -340,15 +386,14 @@ class CiNotify(Playbook):
                                 number=pr.number,
                                 actor="service",
                                 summary=(
-                                    f"sent Feishu CI failure alert for #{pr.number} "
+                                    f"sent Feishu CI failure DM for #{pr.number} "
                                     f"({len(failed)} failed check(s)) to {len(sent_to)} maintainer(s)"
-                                    + (" + group" if sent_grp else "")
                                 ),
                                 data={
                                     "kind": "failed",
                                     "checks": [c.name for c in failed[:10]],
                                     "recipients": sent_to,
-                                    "group_sent": sent_grp,
+                                    "group_sent": False,
                                 },
                             )
                         )

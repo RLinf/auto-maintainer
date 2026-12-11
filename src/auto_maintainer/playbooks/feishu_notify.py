@@ -25,9 +25,15 @@ personal ``FeishuUserPrefs`` (Settings -> Feishu):
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any, ClassVar, Literal
 
 from ..domain.actions import ActionKind
+from ..domain.ci_notify import (
+    ci_notify_key,
+    is_flaky_or_retry_merge_alert,
+    is_held_fork_stalled_alert,
+)
 from ..domain.events import Event, EventKind
 from ..domain.feishu_prefs import (
     FeishuUserPrefs,
@@ -49,6 +55,12 @@ from .dispatch_plan import load_digest_config, resolve_feishu_group_target
 log = logging.getLogger(__name__)
 
 _MERGE_PROBLEM_EVENTS = frozenset({"merge.failed", "merge.stalled", "merge.blocked"})
+GROUP_MERGE_ALERT_COOLDOWN_SECONDS = 2 * 3600
+
+
+def _group_merge_alert_key(repo: str, number: int) -> str:
+    return f"feishu-group-merge-alert:{repo}#{number}"
+
 
 _REVIEW_WORK_PLAYBOOKS = frozenset(
     {
@@ -684,6 +696,7 @@ class FeishuProactiveNotify(Playbook):
                 repo_hint=repo,
             )
             group_sent = False
+            group_skipped = ""
             st = await ctx.feishu.status()
             dcfg = await load_digest_config(ctx.store, repo)
             if dcfg.get("ci_dm_alerts", True) and dcfg.get("ci_group_alerts", True):
@@ -691,22 +704,84 @@ class FeishuProactiveNotify(Playbook):
                     ctx.store, repo, st, cfg=dcfg
                 )
                 if group_dest is not None:
-                    zh_grp = str(dcfg.get("language") or "zh").lower().startswith("zh")
-                    try:
-                        group_sent = bool(
-                            await ctx.feishu.send_card(
-                                _build_sched_issue("", zh_grp),
-                                chat_id=group_dest or None,
+                    head_sha = (rec.action.head_sha or "").strip()
+                    pr_obs = [
+                        o
+                        for o in (
+                            await ctx.store.list_ci_observations(
+                                repo=repo, sha=head_sha or None
                             )
                         )
-                    except Exception:
-                        log.warning(
-                            "Feishu group send for %s on %s failed",
-                            nevent,
-                            pr_ref,
-                            exc_info=True,
+                        if o.number == number
+                    ]
+                    if is_flaky_or_retry_merge_alert(nevent, raw_text, pr_obs):
+                        group_skipped = "flaky_or_retry"
+                    elif is_held_fork_stalled_alert(nevent, raw_text):
+                        ci_state = await ctx.store.get_state(
+                            ci_notify_key(repo, number)
                         )
-            return PlaybookResult(result={"sent": sent, "group_sent": group_sent})
+                        prev_app = (
+                            str(ci_state.get("approval_key") or "")
+                            if isinstance(ci_state, dict)
+                            else ""
+                        )
+                        if head_sha and prev_app.startswith(f"{head_sha}:"):
+                            group_skipped = "duplicate_fork_approval"
+                    if not group_skipped:
+                        now = ctx.clock.now()
+                        gkey = _group_merge_alert_key(repo, number)
+                        prev = await ctx.store.get_state(gkey)
+                        if isinstance(prev, dict):
+                            prev_sha = str(prev.get("sha") or "")
+                            prev_ev = str(prev.get("event") or "")
+                            prev_ts_raw = str(prev.get("sent_at") or "")
+                            if head_sha and prev_sha == head_sha and prev_ev == nevent:
+                                group_skipped = "duplicate_sha"
+                            elif prev_ts_raw:
+                                try:
+                                    prev_dt = datetime.fromisoformat(prev_ts_raw)
+                                    elapsed = (now - prev_dt).total_seconds()
+                                    if (
+                                        0
+                                        <= elapsed
+                                        < GROUP_MERGE_ALERT_COOLDOWN_SECONDS
+                                    ):
+                                        group_skipped = "cooldown"
+                                except ValueError:
+                                    pass
+                        if not group_skipped:
+                            zh_grp = (
+                                str(dcfg.get("language") or "zh")
+                                .lower()
+                                .startswith("zh")
+                            )
+                            try:
+                                group_sent = bool(
+                                    await ctx.feishu.send_card(
+                                        _build_sched_issue("", zh_grp),
+                                        chat_id=group_dest or None,
+                                    )
+                                )
+                                if group_sent:
+                                    await ctx.store.set_state(
+                                        gkey,
+                                        {
+                                            "sha": head_sha,
+                                            "event": nevent,
+                                            "sent_at": now.isoformat(),
+                                        },
+                                    )
+                            except Exception:
+                                log.warning(
+                                    "Feishu group send for %s on %s failed",
+                                    nevent,
+                                    pr_ref,
+                                    exc_info=True,
+                                )
+            res_payload: dict[str, Any] = {"sent": sent, "group_sent": group_sent}
+            if group_skipped:
+                res_payload["group_skipped"] = group_skipped
+            return PlaybookResult(result=res_payload)
 
         return PlaybookResult(result={"skipped": f"action {kind}"})
 

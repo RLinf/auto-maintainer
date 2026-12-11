@@ -143,17 +143,68 @@ def approval_dedupe_key(head_sha: str, run_ids: Sequence[int]) -> str:
 def failure_dedupe_key(head_sha: str, checks: Sequence[CheckRun]) -> str:
     """Deterministic key for failing checks at ``head_sha``.
 
-    Groups checks by workflow ``(run_id, run_attempt)`` so multiple matrix jobs
-    failing sequentially in one workflow run trigger a single alert, while a
-    failed rerun attempt or another failing workflow alerts again.
+    Groups checks by workflow ``run_id`` (ignoring ``run_attempt``) so multiple
+    matrix jobs failing sequentially AND retries/reruns of the same workflow run
+    at the same commit do not spam duplicate failure alerts.
     """
     keys: set[str] = set()
     for c in checks:
         if c.run_id is not None:
-            keys.add(f"run:{c.run_id}:{c.run_attempt or 1}")
+            keys.add(f"run:{c.run_id}")
         else:
-            keys.add(f"check:{c.workflow or ''}:{c.name}:{c.id}")
+            keys.add(f"check:{c.workflow or ''}:{c.name}")
     return f"{head_sha}:{','.join(sorted(keys))}" if keys else ""
+
+
+def is_flaky_or_infra_observation(obs: CiObservation | None) -> bool:
+    """Whether a recorded CI observation classifies the failure as flaky or runner/infra."""
+    if obs is None:
+        return False
+    if obs.root_cause is not None:
+        return obs.root_cause.origin in ("flaky", "infra")
+    return obs.category in ("flaky", "infra")
+
+
+def is_flaky_or_retry_merge_alert(
+    event: str,
+    text: str,
+    observations: Sequence[CiObservation] = (),
+) -> bool:
+    """Whether a scheduled-merge problem alert is purely flaky/infra/retry noise
+    that should not be pushed to the team Feishu group."""
+    low = (text or "").lower()
+    if event == "merge.failed":
+        if (
+            "ci.rerun_failed failed" in low
+            or "this workflow is already running" in low
+            or "its ci was cancelled" in low
+            or "was cancelled, again" in low
+        ):
+            return True
+        if observations:
+            latest_by_check: dict[str, CiObservation] = {}
+            for obs in observations:
+                latest_by_check[obs.check_name] = obs
+            matched = [
+                obs
+                for name, obs in latest_by_check.items()
+                if name and name.lower() in low
+            ]
+            if matched and all(is_flaky_or_infra_observation(o) for o in matched):
+                return True
+    return False
+
+
+def is_held_fork_stalled_alert(event: str, text: str) -> bool:
+    """Whether ``merge.stalled`` merely repeats a held fork workflow approval notice."""
+    if event != "merge.stalled":
+        return False
+    low = (text or "").lower()
+    return (
+        "fork approval policy" in low
+        or "from a fork" in low
+        and ("holding" in low or "approv" in low)
+    )
 
 
 def _clean_line(raw: str, max_chars: int = MAX_SUMMARY_CHARS) -> str:

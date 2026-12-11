@@ -303,7 +303,7 @@ def test_failing_checks_and_dedupe_keys() -> None:
     k_both = failure_dedupe_key(pr.head_sha, failed)
     assert k_one == k_both
 
-    # Attempt 2 of run 20 produces a new dedupe key.
+    # Attempt 2 (retry/rerun) of run 20 keeps the SAME dedupe key so retries do not spam.
     rerun_fail = _check(
         6,
         "unit-a",
@@ -312,7 +312,9 @@ def test_failing_checks_and_dedupe_keys() -> None:
         run_id=20,
         attempt=2,
     )
-    assert failure_dedupe_key(pr.head_sha, [rerun_fail]) != k_both
+    assert failure_dedupe_key(pr.head_sha, [rerun_fail]) == k_both
+    # A new commit SHA produces a new dedupe key.
+    assert failure_dedupe_key("b" * 40, [rerun_fail]) != k_both
 
     # cancelled_is_failure includes cancelled checks.
     profile_cancel = profile.model_copy(
@@ -939,25 +941,8 @@ async def test_proactive_dm_for_ci_failure_with_summary_dedupe_and_rerun(
         await h.settle()
         assert len(h.feishu.sent_user_cards) == 1
 
-        # Rerun (attempt 2) fails again -> sends a new failure DM using recorded CiObservation!
-        await h.service.store.add_ci_observation(
-            CiObservation(
-                repo=REPO,
-                number=301,
-                sha=pr.head_sha,
-                run_id=801,
-                check_id=303,
-                check_name="unit-tests",
-                workflow="Lint & Unit",
-                category="pr_caused",
-                root_cause=RootCause(
-                    jobs=["unit-tests"],
-                    failing="test_step",
-                    origin="change",
-                    cause="missing squeeze on batch dim",
-                ),
-            )
-        )
+        # Rerun (attempt 2) of the same failing run at the same commit does NOT spam
+        # a duplicate DM.
         pr_rerun = pr.model_copy(
             update={
                 "checks": [
@@ -980,6 +965,54 @@ async def test_proactive_dm_for_ci_failure_with_summary_dedupe_and_rerun(
                 repo=REPO,
                 number=301,
                 sha=pr_rerun.head_sha,
+            )
+        )
+        await h.settle()
+        assert len(h.feishu.sent_user_cards) == 1
+
+        # A new commit with a diagnosed pr_caused failure DOES alert using CiObservation!
+        new_sha = "d" * 40
+        await h.service.store.add_ci_observation(
+            CiObservation(
+                repo=REPO,
+                number=301,
+                sha=new_sha,
+                run_id=805,
+                check_id=305,
+                check_name="unit-tests",
+                workflow="Lint & Unit",
+                category="pr_caused",
+                root_cause=RootCause(
+                    jobs=["unit-tests"],
+                    failing="test_step",
+                    origin="change",
+                    cause="missing squeeze on batch dim",
+                ),
+            )
+        )
+        pr_new_commit = pr.model_copy(
+            update={
+                "head_sha": new_sha,
+                "checks": [
+                    _check(
+                        305,
+                        "unit-tests",
+                        CheckStatus.COMPLETED,
+                        CheckConclusion.FAILURE,
+                        run_id=805,
+                        workflow="Lint & Unit",
+                        attempt=1,
+                    )
+                ],
+            }
+        )
+        h.forge.put_pr(pr_new_commit)
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.CHECKS_COMPLETED,
+                repo=REPO,
+                number=301,
+                sha=pr_new_commit.head_sha,
             )
         )
         await h.settle()
@@ -1213,7 +1246,9 @@ async def test_schedulable_and_scheduled_ci_alerts_also_post_to_feishu_group(
             h.feishu.sent_cards[0][1]
         )
 
-        # 2. Scheduled PR CI failure -> sent to BOTH DM and Feishu group!
+        # 2. Raw un-diagnosed scheduled PR CI failure -> DM only, NOT posted to
+        # the Feishu group (group waits for diagnosed, non-flaky `merge.failed`
+        # so flaky failures, retries, and double-posts do not flood the group).
         pr_fail = make_pr(
             number=502,
             author="alice",
@@ -1251,12 +1286,53 @@ async def test_schedulable_and_scheduled_ci_alerts_also_post_to_feishu_group(
             )
         )
         await h.settle()
-        assert len(h.feishu.sent_cards) == 2
-        assert h.feishu.sent_cards[1][0] == "oc_team_group"
-        assert "CI 失败提醒" in h.feishu.sent_cards[1][1]["header"]["title"]["content"]
+        assert len(h.feishu.sent_cards) == 1
+        assert any(
+            "CI 失败提醒" in c["header"]["title"]["content"]
+            for _, c in h.feishu.sent_user_cards
+        )
 
-        # 3. Scheduled merge problem (merge.failed notify action) -> sent to group & DM!
+        # 3. Flaky / infra / rerun merge.failed -> skipped for Feishu group!
         await h.service.store.save_snapshot(pr_fail)
+        await h.service.store.add_ci_observation(
+            CiObservation(
+                repo=REPO,
+                number=502,
+                sha=pr_fail.head_sha,
+                run_id=9001,
+                check_id=20,
+                check_name="pytest",
+                workflow="Unit Tests",
+                category="flaky",
+                explanation="Transient network timeout downloading wheel",
+            )
+        )
+        act_flaky = make_action(
+            ActionKind.NOTIFY,
+            REPO,
+            NotifyPayload(
+                event="merge.failed",
+                text="acme/widget#502 (scheduled by maria): pytest failed — @maria, please fix or intervene",
+            ),
+            number=502,
+            head_sha=pr_fail.head_sha,
+            discriminator="merge.failed:flaky",
+        )
+        await h.service.store.add_action(
+            ActionRecord(action=act_flaky, status=ActionStatus.EXECUTED)
+        )
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.ACTION_EXECUTED,
+                repo=REPO,
+                number=502,
+                payload={"action_id": act_flaky.id, "kind": str(ActionKind.NOTIFY)},
+            )
+        )
+        await h.settle()
+        assert len(h.feishu.sent_cards) == 1  # Flaky failure NOT pushed to group!
+
+        # 4. Real scheduled merge problem (merge conflict) -> sent to group & DM!
         act = make_action(
             ActionKind.NOTIFY,
             REPO,
@@ -1280,13 +1356,39 @@ async def test_schedulable_and_scheduled_ci_alerts_also_post_to_feishu_group(
             )
         )
         await h.settle()
-        assert len(h.feishu.sent_cards) == 3
-        cid, card = h.feishu.sent_cards[2]
+        assert len(h.feishu.sent_cards) == 2
+        cid, card = h.feishu.sent_cards[1]
         assert cid == "oc_team_group"
         assert "调度异常" in card["header"]["title"]["content"]
         md = _card_md(card)
         assert "https://am.example.com/pr/acme/widget/502" in md
         assert "<at id=ou_maria></at>" in md
+
+        # 5. Another failure for the same PR within the 2h group cooldown -> NOT pushed to group again!
+        act_again = make_action(
+            ActionKind.NOTIFY,
+            REPO,
+            NotifyPayload(
+                event="merge.failed",
+                text="acme/widget#502 (scheduled by maria): unit-tests-cpu failed — @maria, please fix or intervene",
+            ),
+            number=502,
+            head_sha="e" * 40,
+            discriminator="merge.failed:cooldown",
+        )
+        await h.service.store.add_action(
+            ActionRecord(action=act_again, status=ActionStatus.EXECUTED)
+        )
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.ACTION_EXECUTED,
+                repo=REPO,
+                number=502,
+                payload={"action_id": act_again.id, "kind": str(ActionKind.NOTIFY)},
+            )
+        )
+        await h.settle()
+        assert len(h.feishu.sent_cards) == 2  # Cooldown suppresses repeated group spam!
     finally:
         await h.close()
 
