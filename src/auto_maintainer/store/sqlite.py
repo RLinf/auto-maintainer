@@ -74,7 +74,12 @@ from . import models as m
 
 M = TypeVar("M", bound=BaseModel)
 
-ACTIVE_JOB_STATES = (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING)
+ACTIVE_JOB_STATES = (
+    JobStatus.QUEUED,
+    JobStatus.RUNNING,
+    JobStatus.WAITING,
+    JobStatus.PAUSED,
+)
 PRUNE_BATCH = 500
 """Jobs deleted per write in ``prune_jobs``: the store has one writer, which others
 wait for meanwhile."""

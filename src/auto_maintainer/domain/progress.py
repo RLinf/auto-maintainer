@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 
 from .agents import AgentEvent, AgentEventType
 from .clock import utc_now
+from .ids import new_id
 from .secrets import redact_secrets
 
 StepKind = Literal[
@@ -104,13 +105,35 @@ def steps_key(job_id: str) -> str:
 JOB_WORKDIR_PREFIX = "job-workdir:"
 """Prefix for active jobs' kept checkout worktree records in the store."""
 
+AGENT_SESSION_PREFIX = "agent-session:"
+"""Prefix for unfinished runs' kept agent session records in the store."""
+
+JOB_INSTRUCTIONS_PREFIX = "job-instructions:"
+"""Prefix for steering instructions reviewers appended to active or paused jobs."""
+
+
+class JobInstruction(BaseModel):
+    """A steering instruction a reviewer appended to a running, queued, or paused job."""
+
+    by: str
+    text: str
+    at: datetime = Field(default_factory=utc_now)
+    delivered: bool = False
+    """Whether this instruction was already delivered to a live or resumed session."""
+    id: str = Field(default_factory=lambda: new_id("ins"))
+
 
 def agent_session_key(job_id: str, kind: str) -> str:
     """Where the agent session of a job's unfinished run of ``kind`` is kept: its
     runtime, the CLI's session id, and the checkout it worked in, from the moment it
     has one until the run ends. One that is still there when the job runs again was
-    cut off (a restart)."""
-    return f"agent-session:{job_id}:{kind}"
+    cut off (a restart or a user pause)."""
+    return f"{AGENT_SESSION_PREFIX}{job_id}:{kind}"
+
+
+def job_instructions_key(job_id: str) -> str:
+    """Where the store keeps steering instructions reviewers appended to ``job_id``."""
+    return f"{JOB_INSTRUCTIONS_PREFIX}{job_id}"
 
 
 def job_workdir_key(job_id: str) -> str:

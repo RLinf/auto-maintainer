@@ -8,7 +8,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ApiError, api, type AgentJob, type JobSlot, type JobStep } from "./api";
 import { agentName } from "./agentPicker";
-import { ErrorBox, FinalText, issuePath, prPath, useAct, When } from "./components";
+import { ErrorBox, FinalText, GrowingTextarea, issuePath, prPath, useAct, When } from "./components";
 import { useFailedFixProposals, useMe, useProposals, useQuestions } from "./data";
 import { FlatButton, ResizeEdge, usePanelLayout } from "./panelLayout";
 import { useT } from "./i18n";
@@ -20,7 +20,8 @@ import { QuestionCard } from "./pages/Questions";
 import { ReviewTalk } from "./reviewTalk";
 import { Skeleton, useFollowBottom, useToast } from "./ui";
 
-export const ACTIVE = new Set(["queued", "running", "waiting"]);
+export const ACTIVE = new Set(["queued", "running", "waiting", "paused"]);
+const LIVE = new Set(["queued", "running", "waiting"]);
 
 const PLAYBOOK: Record<string, { label: string; icon: IconName }> = {
   review: { label: "Review", icon: "pr" },
@@ -51,6 +52,7 @@ const STATUS_LABEL: Record<string, string> = {
   queued: "Queued",
   running: "Working",
   waiting: "Waiting",
+  paused: "Paused",
   done: "Done",
   failed: "Failed",
   cancelled: "Stopped",
@@ -60,7 +62,7 @@ export function useWork(everyone: boolean) {
   return useQuery({
     queryKey: ["work", everyone],
     queryFn: () => api.get<AgentJob[]>(`/api/work${everyone ? "?everyone=true" : ""}`),
-    refetchInterval: (q) => ((q.state.data ?? []).some((j) => ACTIVE.has(j.status)) ? 15_000 : false),
+    refetchInterval: (q) => ((q.state.data ?? []).some((j) => LIVE.has(j.status)) ? 15_000 : false),
   });
 }
 
@@ -69,7 +71,7 @@ export function usePrWork(repo: string, number: number) {
   return useQuery({
     queryKey: ["work", "pr", repo, number],
     queryFn: () => api.get<AgentJob[]>(`/api/work?everyone=true&repo=${encodeURIComponent(repo)}&number=${number}`),
-    refetchInterval: (q) => ((q.state.data ?? []).some((j) => ACTIVE.has(j.status)) ? 15_000 : false),
+    refetchInterval: (q) => ((q.state.data ?? []).some((j) => LIVE.has(j.status)) ? 15_000 : false),
   });
 }
 
@@ -80,7 +82,7 @@ export function useRepoWork(repo: string, playbook: string) {
     queryKey: ["work", "repo", repo, playbook],
     queryFn: () => api.get<AgentJob[]>(`/api/work?everyone=true&days=1&repo=${encodeURIComponent(repo)}&playbook=${playbook}`),
     enabled: !!repo,
-    refetchInterval: (q) => ((q.state.data ?? []).some((j) => ACTIVE.has(j.status)) ? 15_000 : false),
+    refetchInterval: (q) => ((q.state.data ?? []).some((j) => LIVE.has(j.status)) ? 15_000 : false),
   });
 }
 
@@ -226,7 +228,7 @@ function useJob(id: string | null) {
     // event stream, with a slow poll in case the stream drops.
     retry: (n, e) => e instanceof ApiError && e.status === 404 && n < 20,
     retryDelay: 600,
-    refetchInterval: (q) => (q.state.data && ACTIVE.has(q.state.data.status) ? 10_000 : false),
+    refetchInterval: (q) => (q.state.data && LIVE.has(q.state.data.status) ? 10_000 : false),
   });
 }
 
@@ -243,10 +245,11 @@ export function WorkRow({ job, me }: { job: AgentJob; me: string }) {
   const pb = PLAYBOOK[job.playbook] ?? { label: job.playbook, icon: "activity" as IconName };
   const last = job.last_step;
   const active = ACTIVE.has(job.status);
+  const live = LIVE.has(job.status);
   const waitingOnMe = needsMe(job, me);
   return (
     <button className="work-row" onClick={() => openJob(job.id)}>
-      <span className={`work-icon ${active ? "live" : ""}`}>
+      <span className={`work-icon ${live ? "live" : ""}`}>
         <Icon name={pb.icon} size={16} />
       </span>
       <span className="main">
@@ -274,8 +277,8 @@ export function WorkRow({ job, me }: { job: AgentJob; me: string }) {
         <span className="meta">
           {agentName(job.agent) || t("Default agent")}
           {job.by ? ` · ${job.by === me ? t("you") : job.by}` : ""} · <When at={job.updated_at} />
-          {job.status === "queued" && job.slot ? ` · ${slotLine(job.slot, !!job.by, t)}` : active && last ? ` · ${stepLine(last, t)}` : ""}
-          {!active && job.error ? ` · ${job.error}` : ""}
+          {job.status === "queued" && job.slot ? ` · ${slotLine(job.slot, !!job.by, t)}` : live && last ? ` · ${stepLine(last, t)}` : ""}
+          {(!active || job.status === "paused") && job.error ? ` · ${job.error}` : ""}
         </span>
       </span>
       {!active && job.status === "done" && TALKS.has(job.playbook) && (
@@ -378,7 +381,19 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
   const questions = useQuestions("pending");
   const proposals = useProposals();
   const failedFixes = useFailedFixProposals();
+  const pause = useAct(() => api.post<AgentJob>(`/api/jobs/${job.data?.id ?? id}/pause`), [["job"], ["work"], ["prs"]]);
+  const resume = useAct(
+    (instruction: string) =>
+      api.post<AgentJob>(`/api/jobs/${job.data?.id ?? id}/resume`, instruction.trim() ? { instruction: instruction.trim() } : {}),
+    [["job"], ["work"], ["prs"]],
+  );
+  const steer = useAct(
+    (text: string) => api.post<{ job: AgentJob; delivered: boolean }>(`/api/jobs/${job.data?.id ?? id}/steer`, { text }),
+    [["job"], ["work"]],
+  );
   const stop = useAct(() => api.post<AgentJob>(`/api/jobs/${job.data?.id ?? id}/stop`), [["job"], ["work"], ["prs"]]);
+  const [steerText, setSteerText] = useState("");
+  const [resumeNote, setResumeNote] = useState("");
   const body = useRef<HTMLDivElement>(null);
   const steps = job.data?.steps ?? [];
   useFollowBottom(body);
@@ -389,6 +404,9 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
   const produced = (proposals.data ?? []).filter((p) => d?.produced.some((x) => x.id === p.action_id));
   const failedProduced = (failedFixes.data ?? []).filter((p) => d?.produced.some((x) => x.id === p.action_id));
   const active = !!d && ACTIVE.has(d.status);
+  const paused = d?.status === "paused";
+  const instructions = d?.instructions ?? [];
+  const pendingInstructions = instructions.filter((ins) => !ins.delivered);
   return (
     <>
       <div className="agent-head">
@@ -471,6 +489,40 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
                 <span className="muted">{t("Note")}:</span> {d.note}
               </div>
             )}
+            {paused && (
+              <div className="notice row" style={{ gap: 8, flexWrap: "nowrap", alignItems: "flex-start" }} role="status">
+                <span style={{ flex: "none", paddingTop: 2 }}>
+                  <Icon name="pause" size={14} />
+                </span>
+                <span className="small">
+                  <strong>{t("Paused")}</strong>
+                  {d.error ? ` · ${d.error}` : ""}
+                  <span className="muted">
+                    {" "}
+                    · {t("Existing progress and agent session are kept. Add instructions or resume when ready; newly added lessons will also be applied.")}
+                  </span>
+                </span>
+              </div>
+            )}
+            {instructions.length > 0 && (!TALKS.has(d.playbook) || pendingInstructions.length > 0) && (
+              <section className="stack" style={{ gap: 6 }}>
+                <span className="kind-chip">
+                  <Icon name="message" size={13} /> {t("Steering instructions")}
+                </span>
+                {instructions.map((ins) => (
+                  <div key={ins.id} className="notice small stack" style={{ gap: 2 }}>
+                    <div className="row" style={{ gap: 6 }}>
+                      <strong>{ins.by === me?.login ? t("you") : ins.by}</strong>
+                      <span className="muted">· <When at={ins.at} /></span>
+                      <span className="pill" style={{ marginLeft: "auto" }}>
+                        {ins.delivered ? t("Delivered") : t("Queued for next step")}
+                      </span>
+                    </div>
+                    <span style={{ whiteSpace: "pre-wrap" }}>{ins.text}</span>
+                  </div>
+                ))}
+              </section>
+            )}
             {waiting.length > 0 && (
               <section className="stack" style={{ gap: 8 }}>
                 <span className="kind-chip warn">{t("The agent is waiting for an answer")}</span>
@@ -497,28 +549,160 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
                 ))}
               </section>
             )}
-            {TALKS.has(d.playbook) && <ReviewTalk job={d} me={me?.login ?? ""} active={active} />}
+            {TALKS.has(d.playbook) ? (
+              <ReviewTalk job={d} me={me?.login ?? ""} active={active} />
+            ) : (
+              active && (
+                <section className="stack" style={{ gap: 8 }}>
+                  <span className="kind-chip">
+                    <Icon name="message" size={13} /> {t("Guide the agent")}
+                  </span>
+                  <span className="small muted">
+                    {paused
+                      ? t("Add instructions while paused; they will be applied together with any newly added lessons when you resume.")
+                      : d.listening
+                        ? t("Send guidance to the running agent without restarting it.")
+                        : t("Add instructions to be applied on the agent's next step or resume.")}
+                  </span>
+                  <form
+                    className="composer"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const clean = steerText.trim();
+                      if (!clean || steer.isPending) return;
+                      steer.mutate(clean, {
+                        onSuccess: (res) => {
+                          setSteerText("");
+                          toast({
+                            title: res.delivered ? t("Sent to running agent") : t("Queued for next step"),
+                            icon: "check",
+                          });
+                        },
+                      });
+                    }}
+                  >
+                    <GrowingTextarea
+                      value={steerText}
+                      minRows={2}
+                      placeholder={t("Append instructions or rules for this job…")}
+                      aria-label={t("Instruction")}
+                      onChange={(e) => setSteerText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          const clean = steerText.trim();
+                          if (!clean || steer.isPending) return;
+                          steer.mutate(clean, {
+                            onSuccess: (res) => {
+                              setSteerText("");
+                              toast({
+                                title: res.delivered ? t("Sent to running agent") : t("Queued for next step"),
+                                icon: "check",
+                              });
+                            },
+                          });
+                        }
+                      }}
+                    />
+                    <button className="primary icon" disabled={!steerText.trim() || steer.isPending} aria-label={t("Send")}>
+                      <Icon name="send" size={15} />
+                    </button>
+                  </form>
+                  <ErrorBox error={steer.error} />
+                </section>
+              )
+            )}
           </>
         ) : null}
       </div>
       {active && d && (
         <div className="agent-foot">
-          <div className="row">
-            <span className="small muted">{d.status === "waiting" ? t("Nothing runs while it waits.") : t("The agent is working; you can leave this open or come back later.")}</span>
-            <button
-              className="ghost danger-text right"
-              disabled={stop.isPending}
-              onClick={() =>
-                stop.mutate(undefined, {
-                  onSuccess: () => toast({ title: t("Stopped"), icon: "pause" }),
-                })
-              }
-            >
-              <Icon name="pause" size={14} />
-              {t("Stop")}
-            </button>
-          </div>
-          <ErrorBox error={stop.error} />
+          {paused ? (
+            <div className="stack" style={{ gap: 8 }}>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <input
+                  type="text"
+                  value={resumeNote}
+                  placeholder={t("Optional instruction to apply on resume…")}
+                  aria-label={t("Optional instruction to apply on resume")}
+                  style={{ flex: "1 1 14rem" }}
+                  onChange={(e) => setResumeNote(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing && !resume.isPending) {
+                      e.preventDefault();
+                      resume.mutate(resumeNote, {
+                        onSuccess: () => {
+                          setResumeNote("");
+                          toast({ title: t("Resumed"), icon: "play" });
+                        },
+                      });
+                    }
+                  }}
+                />
+                <button
+                  className="primary"
+                  disabled={resume.isPending || stop.isPending}
+                  onClick={() =>
+                    resume.mutate(resumeNote, {
+                      onSuccess: () => {
+                        setResumeNote("");
+                        toast({ title: t("Resumed"), icon: "play" });
+                      },
+                    })
+                  }
+                >
+                  <Icon name="play" size={14} />
+                  {t("Resume")}
+                </button>
+                <button
+                  className="ghost danger-text"
+                  disabled={stop.isPending || resume.isPending}
+                  onClick={() =>
+                    stop.mutate(undefined, {
+                      onSuccess: () => toast({ title: t("Stopped"), icon: "stop" }),
+                    })
+                  }
+                >
+                  <Icon name="stop" size={14} />
+                  {t("Stop")}
+                </button>
+              </div>
+              <ErrorBox error={resume.error || stop.error} />
+            </div>
+          ) : (
+            <>
+              <div className="row" style={{ gap: 6 }}>
+                <span className="small muted">{d.status === "waiting" ? t("Nothing runs while it waits.") : t("The agent is working; you can leave this open or come back later.")}</span>
+                <button
+                  className="ghost right"
+                  disabled={pause.isPending || stop.isPending}
+                  title={t("Pause and keep the current analysis session so you can resume later")}
+                  onClick={() =>
+                    pause.mutate(undefined, {
+                      onSuccess: () => toast({ title: t("Paused"), icon: "pause" }),
+                    })
+                  }
+                >
+                  <Icon name="pause" size={14} />
+                  {t("Pause")}
+                </button>
+                <button
+                  className="ghost danger-text"
+                  disabled={stop.isPending || pause.isPending}
+                  title={t("Stop and discard the current session")}
+                  onClick={() =>
+                    stop.mutate(undefined, {
+                      onSuccess: () => toast({ title: t("Stopped"), icon: "stop" }),
+                    })
+                  }
+                >
+                  <Icon name="stop" size={14} />
+                  {t("Stop")}
+                </button>
+              </div>
+              <ErrorBox error={pause.error || stop.error} />
+            </>
+          )}
         </div>
       )}
     </>
@@ -826,6 +1010,8 @@ export function PrWork({ repo, number, me }: { repo: string; number: number; me:
   const [all, setAll] = useState(false);
   const jobs = work.data ?? [];
   const active = jobs.filter((j) => ACTIVE.has(j.status));
+  const running = active.filter((j) => j.status !== "paused");
+  const pausedCount = active.length - running.length;
   const ended = jobs.filter((j) => !ACTIVE.has(j.status));
   const drafts = (proposals.data ?? []).filter((p) => p.action?.action.repo === repo && p.action?.action.number === number);
   const failedDrafts = (failedFixes.data ?? []).filter((p) => p.action?.action.repo === repo && p.action?.action.number === number);
@@ -835,9 +1021,15 @@ export function PrWork({ repo, number, me }: { repo: string; number: number; me:
     <section className="card pr-work">
       <div className="row" style={{ marginBottom: 6 }}>
         <h2>{t("On this PR")}</h2>
-        {active.length > 0 && (
+        {running.length > 0 && (
           <span className="small muted">
-            <span className="pulse" /> {active.length} {t(active.length === 1 ? "agent working" : "agents working")}
+            <span className="pulse" /> {running.length} {t(running.length === 1 ? "agent working" : "agents working")}
+          </span>
+        )}
+        {pausedCount > 0 && (
+          <span className="small muted">
+            {running.length > 0 ? "· " : ""}
+            {pausedCount} {t("paused")}
           </span>
         )}
         {drafts.length > 0 && (
