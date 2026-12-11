@@ -737,6 +737,60 @@ async def test_an_agent_resolves_conflicts_and_the_merge_is_pushed_as_the_approv
     assert pushed["author"][0] == "maria"
 
 
+async def test_a_merge_agent_deleting_a_conflicted_file_records_deleted_and_publishes(
+    demo,
+) -> None:
+    """When the agent resolves a conflict by removing a file (e.g. ``git rm``),
+    post-processing skips reading the deleted path, records it in ``deleted`` and
+    ``files``, and passes ``deleted`` to the publisher on approval."""
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h, app = demo
+    pr = h.forge.prs[(REPO, 42)]
+    h.forge.prs[(REPO, 42)] = pr.model_copy(update={"mergeable": Mergeable.CONFLICTING})
+    removed = "docs/source-en/rst_source/extending/session_server_runner.rst"
+    h.service.a.workspace.merge_conflicts = {  # type: ignore[attr-defined]
+        "src/loader.py": "<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> main\n",
+        removed: "<<<<<<< HEAD\nold doc\n=======\n>>>>>>> main\n",
+    }
+
+    def resolve(task: Any) -> Any:
+        (Path(task.workdir) / "src" / "loader.py").write_text("mine and theirs\n")
+        (Path(task.workdir) / removed).unlink()
+        return AgentResult(
+            runtime="scripted",
+            ok=True,
+            text=f"Resolved src/loader.py and removed {removed}.",
+        )
+
+    h.runner.on("fix", resolve)
+    await h.service.a.user_tokens.set("maria", UserToken(token="t"))
+    async with _as(app, "maria") as maria:
+        out = (await maria.post(f"/api/prs/{REPO}/42/merge-base", json={})).json()
+        assert out["run"] == "resolve"
+        await h.settle()
+        [draft] = [
+            p
+            for p in (await maria.get("/api/proposals")).json()
+            if p["action"]["action"]["kind"] == "pr.fix"
+        ]
+        payload = draft["action"]["action"]["payload"]
+        assert payload["resolved"] == {"src/loader.py": "mine and theirs\n"}
+        assert payload["deleted"] == [removed]
+        assert payload["files"] == [removed, "src/loader.py"]
+        ok = await maria.post(
+            f"/api/proposals/{draft['id']}/approve", json={"as_me": True}
+        )
+        assert ok.status_code == 200, ok.text
+        await h.settle()
+    publisher = h.service.a.publisher
+    assert publisher is not None
+    [pushed] = publisher.published
+    assert pushed["merge_sha"] == "d" * 40 and pushed["branch"] == pr.head_ref
+    assert pushed["resolved"] == {"src/loader.py": "mine and theirs\n"}
+    assert pushed["deleted"] == [removed]
+
+
 async def test_watched_repo_merge_base_still_blocks_steering_file_conflicts(
     demo,
 ) -> None:
@@ -825,6 +879,54 @@ async def test_talking_with_the_merge_agent_changes_only_its_resolution(demo) ->
     assert payload["merge_sha"] == "d" * 40 and payload["merge_ref"] == "main"
     assert payload["title"] == "Merge main into #42", "the schedule reads the title"
     assert "OTHER.md" not in payload["patch"]
+
+
+async def test_talking_with_the_merge_agent_can_delete_a_conflicted_file(demo) -> None:
+    """A follow-up turn on a merge draft may delete a conflicted file instead of
+    leaving text on disk, updating ``deleted`` and ``resolved`` on the pending draft."""
+    from auto_maintainer.domain.snapshot import Mergeable
+
+    h, app = demo
+    pr = h.forge.prs[(REPO, 42)]
+    h.forge.prs[(REPO, 42)] = pr.model_copy(update={"mergeable": Mergeable.CONFLICTING})
+    h.service.a.workspace.merge_conflicts = {  # type: ignore[attr-defined]
+        "docs/obsolete.rst": "<<<<<<< HEAD\nold doc\n=======\n>>>>>>> main\n",
+        "src/loader.py": "<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> main\n",
+    }
+
+    def resolve(task: Any) -> Any:
+        workdir = Path(task.workdir)
+        if task.activity == "fix_talk":
+            (workdir / "docs" / "obsolete.rst").unlink()
+            return AgentResult(
+                runtime="scripted", ok=True, text="Removed obsolete doc."
+            )
+        (workdir / "docs" / "obsolete.rst").write_text("old doc\n")
+        (workdir / "src" / "loader.py").write_text("mine and theirs\n")
+        return AgentResult(runtime="scripted", ok=True, text="Kept both files.")
+
+    h.runner.on("fix", resolve)
+    await h.service.a.user_tokens.set("maria", UserToken(token="t"))
+    async with _as(app, "maria") as maria:
+        await maria.post(f"/api/prs/{REPO}/42/merge-base", json={})
+        await h.settle()
+        [draft] = [
+            p
+            for p in (await maria.get("/api/proposals")).json()
+            if p["action"]["action"]["kind"] == "pr.fix"
+        ]
+        job = draft["action"]["action"]["provenance"]["job_id"]
+        said = await maria.post(
+            f"/api/jobs/{job}/talk", json={"text": "Delete docs/obsolete.rst."}
+        )
+        assert said.status_code == 200, said.text
+    assert said.json()["proposals"] == [draft["action_id"]]
+    record = await h.store.get_action(draft["action_id"])
+    assert record is not None
+    payload = record.action.payload
+    assert payload["resolved"] == {"src/loader.py": "mine and theirs\n"}
+    assert payload["deleted"] == ["docs/obsolete.rst"]
+    assert payload["files"] == ["docs/obsolete.rst", "src/loader.py"]
 
 
 async def test_a_merge_goes_as_a_pr_into_the_pr_when_its_fork_refuses_pushes(
