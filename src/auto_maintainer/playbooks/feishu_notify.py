@@ -28,7 +28,7 @@ import logging
 from datetime import datetime
 from typing import Any, ClassVar, Literal
 
-from ..domain.actions import ActionKind
+from ..domain.actions import ActionKind, ActionStatus
 from ..domain.ci_notify import (
     ci_notify_key,
     is_flaky_or_retry_merge_alert,
@@ -36,6 +36,7 @@ from ..domain.ci_notify import (
 )
 from ..domain.events import Event, EventKind
 from ..domain.feishu_prefs import (
+    FEISHU_SELF_IMPROVE_GROUPS_KEY,
     FeishuUserPrefs,
     allows_notification,
     build_proactive_card,
@@ -49,6 +50,7 @@ from ..domain.feishu_prefs import (
 from ..domain.ports import Store
 from ..domain.records import JobStatus
 from ..domain.secrets import redact_secrets
+from ..domain.snapshot import PrState
 from .base import Playbook, PlaybookContext, PlaybookResult
 from .dispatch_plan import load_digest_config, resolve_feishu_group_target
 
@@ -56,10 +58,122 @@ log = logging.getLogger(__name__)
 
 _MERGE_PROBLEM_EVENTS = frozenset({"merge.failed", "merge.stalled", "merge.blocked"})
 GROUP_MERGE_ALERT_COOLDOWN_SECONDS = 2 * 3600
+_SI_GROUP_MAX = 50
 
 
 def _group_merge_alert_key(repo: str, number: int) -> str:
     return f"feishu-group-merge-alert:{repo}#{number}"
+
+
+async def _load_si_group_records(store: Store) -> list[dict[str, Any]]:
+    raw = await store.get_state(FEISHU_SELF_IMPROVE_GROUPS_KEY)
+    if not isinstance(raw, list):
+        return []
+    return [dict(item) for item in raw if isinstance(item, dict)]
+
+
+async def _save_si_group_records(store: Store, items: list[dict[str, Any]]) -> None:
+    await store.set_state(FEISHU_SELF_IMPROVE_GROUPS_KEY, items[-_SI_GROUP_MAX:])
+
+
+async def _thread_feishu_group(store: Store, thread_id: str) -> tuple[str, str | None]:
+    """Return ``(feishu_chat_id, thread_repo)`` when ``thread_id`` is a Feishu group thread."""
+    tid = (thread_id or "").strip()
+    if not tid:
+        return "", None
+    thread = await store.get_thread(tid)
+    if thread is None or thread.kind != "group":
+        return "", None
+    cid = (thread.feishu_chat_id or "").strip()
+    return (cid, thread.repo) if cid else ("", None)
+
+
+async def _group_is_zh(store: Store, repo: str | None, requested_by: str = "") -> bool:
+    if repo:
+        dcfg = await load_digest_config(store, repo)
+        return str(dcfg.get("language") or "zh").lower().startswith("zh")
+    if requested_by:
+        return pref_is_zh(await load_user_feishu_prefs(store, requested_by))
+    return True
+
+
+async def _send_group_card(
+    ctx: PlaybookContext, chat_id: str, card: dict[str, Any]
+) -> bool:
+    cid = (chat_id or "").strip()
+    if not cid or ctx.feishu is None:
+        return False
+    st = await ctx.feishu.status()
+    if not st.get("app_configured"):
+        return False
+    try:
+        return bool(await ctx.feishu.send_card(card, chat_id=cid))
+    except Exception:
+        log.warning("Feishu group notification to %s failed", cid, exc_info=True)
+        return False
+
+
+def _to_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, str) and val.strip().isdigit():
+        return int(val.strip())
+    return None
+
+
+async def _find_si_group_origin(
+    ctx: PlaybookContext, code_repo: str, pr_number: int | None
+) -> tuple[list[dict[str, Any]], int | None]:
+    """Find the Feishu group tracking entry for ``(code_repo, pr_number)``, falling back
+    to executed ``code.pr`` action records if not yet cached in state."""
+    items = await _load_si_group_records(ctx.store)
+    if pr_number is None:
+        return items, None
+    for idx in range(len(items) - 1, -1, -1):
+        it = items[idx]
+        if _to_int(it.get("pr_number")) != pr_number:
+            continue
+        if code_repo and it.get("repo") and it.get("repo") != code_repo:
+            continue
+        if str(it.get("feishu_chat_id") or "").strip():
+            return items, idx
+    actions = await ctx.store.list_actions(
+        repo=code_repo or None,
+        kinds=[ActionKind.CODE_PR],
+        statuses=[ActionStatus.EXECUTED],
+        limit=200,
+    )
+    for act_rec in actions:
+        ext = act_rec.external_ref
+        if not isinstance(ext, dict) or _to_int(ext.get("pr")) != pr_number:
+            continue
+        tid = str(act_rec.action.payload.get("thread_id") or "").strip()
+        cid, grp_repo = await _thread_feishu_group(ctx.store, tid)
+        if not cid:
+            return items, None
+        entry: dict[str, Any] = {
+            "repo": act_rec.action.repo or code_repo,
+            "pr_number": pr_number,
+            "pr_url": str(ext.get("url") or "").strip(),
+            "title": str(act_rec.action.payload.get("title") or "").strip(),
+            "branch": str(act_rec.action.payload.get("branch") or "").strip(),
+            "requested_by": str(
+                act_rec.action.payload.get("requested_by")
+                or act_rec.action.provenance.requested_by
+                or ""
+            ).strip(),
+            "thread_id": tid,
+            "group_repo": grp_repo or "",
+            "feishu_chat_id": cid,
+            "opened_at": act_rec.updated_at.isoformat(),
+            "merged_at": None,
+            "merge_sha": None,
+            "deployed_at": None,
+            "deploy_sha": None,
+        }
+        items.append(entry)
+        return items, len(items) - 1
+    return items, None
 
 
 _REVIEW_WORK_PLAYBOOKS = frozenset(
@@ -221,6 +335,8 @@ class FeishuProactiveNotify(Playbook):
             kind = str(event.payload.get("kind") or "")
             return kind in (
                 str(ActionKind.CODE_PR),
+                str(ActionKind.CODE_MERGE),
+                str(ActionKind.SERVICE_DEPLOY),
                 str(ActionKind.PR_MERGE),
                 str(ActionKind.NOTIFY),
             )
@@ -323,7 +439,16 @@ class FeishuProactiveNotify(Playbook):
                 )
 
             sent = await _send_to_users(ctx, recipients, "self_improve", _build_si)
-            return PlaybookResult(result={"sent": sent})
+            group_sent = False
+            group_cid, group_repo = await _thread_feishu_group(ctx.store, thread_id)
+            if group_cid:
+                zh_grp = await _group_is_zh(
+                    ctx.store, group_repo, requesters[0] if requesters else ""
+                )
+                group_sent = await _send_group_card(
+                    ctx, group_cid, _build_si("", zh_grp)
+                )
+            return PlaybookResult(result={"sent": sent, "group_sent": group_sent})
 
         # Review / Follow-up / Fix / Merge-base / Reproduce / CI root-cause
         # Never announce completion when the playbook skipped or handed off
@@ -472,6 +597,8 @@ class FeishuProactiveNotify(Playbook):
             recipients: list[str] = []
             title = ""
             branch = ""
+            thread_id = ""
+            requested_by = ""
             if rec is not None:
                 for who in (
                     rec.action.provenance.requested_by,
@@ -484,21 +611,52 @@ class FeishuProactiveNotify(Playbook):
                         recipients.append(str(who))
                 title = str(rec.action.payload.get("title") or "")
                 branch = str(rec.action.payload.get("branch") or "")
+                thread_id = str(rec.action.payload.get("thread_id") or "").strip()
+                requested_by = str(
+                    rec.action.payload.get("requested_by")
+                    or rec.action.provenance.requested_by
+                    or ""
+                ).strip()
                 if rec.action.provenance.job_id:
                     job = await ctx.store.get_job(rec.action.provenance.job_id)
                     if job is not None:
                         recipients.extend(_job_requesters(job))
+                        if not thread_id:
+                            for ev_raw in reversed(job.events or []):
+                                ep = (
+                                    ev_raw.get("payload")
+                                    if isinstance(ev_raw, dict)
+                                    else None
+                                )
+                                if isinstance(ep, dict) and ep.get("thread_id"):
+                                    thread_id = str(ep["thread_id"]).strip()
+                                    break
             owner = str(getattr(ctx.service, "owner", "") or "").strip()
             if owner:
                 recipients.append(owner)
 
             service_url = f"{base_url}/service" if base_url else ""
+            req_oid = (
+                (await resolve_user_feishu_target(ctx.store, requested_by))[0]
+                if requested_by
+                else ""
+            )
 
-            def _build_pr(_lg: str, zh: bool) -> dict[str, Any]:
+            def _build_pr(
+                _lg: str, zh: bool, *, for_group: bool = False
+            ) -> dict[str, Any]:
+                who_line = ""
+                if for_group and requested_by:
+                    who = feishu_mention(req_oid, f"@{requested_by}")
+                    who_line = (
+                        f"**发起人：** {who}" if zh else f"**Requested by:** {who}"
+                    )
                 if zh:
                     lines = [
                         f"自我改进已通过全部检查并成功开启 PR：**{title or ref_label or '新 PR'}**"
                     ]
+                    if who_line:
+                        lines.append(who_line)
                     if branch:
                         lines.append(f"**分支：** `{branch}`")
                     if pr_url:
@@ -517,6 +675,8 @@ class FeishuProactiveNotify(Playbook):
                 lines = [
                     f"Self-improvement passed all checks and opened a PR: **{title or ref_label or 'New PR'}**"
                 ]
+                if who_line:
+                    lines.append(who_line)
                 if branch:
                     lines.append(f"**Branch:** `{branch}`")
                 if pr_url:
@@ -532,7 +692,324 @@ class FeishuProactiveNotify(Playbook):
                 )
 
             sent = await _send_to_users(ctx, recipients, "self_improve", _build_pr)
-            return PlaybookResult(result={"sent": sent})
+            group_sent = False
+            group_cid, group_repo = await _thread_feishu_group(ctx.store, thread_id)
+            if group_cid:
+                code_repo = (
+                    (rec.action.repo if rec else "")
+                    or event.repo
+                    or str(getattr(ctx.service, "code_repo", "") or "")
+                )
+                pr_num_int = (
+                    _to_int(raw_ref.get("pr")) if isinstance(raw_ref, dict) else None
+                )
+                if pr_num_int is not None:
+                    items = await _load_si_group_records(ctx.store)
+                    items = [
+                        it
+                        for it in items
+                        if not (
+                            _to_int(it.get("pr_number")) == pr_num_int
+                            and (not code_repo or it.get("repo") == code_repo)
+                        )
+                    ]
+                    items.append(
+                        {
+                            "repo": code_repo,
+                            "pr_number": pr_num_int,
+                            "pr_url": pr_url,
+                            "title": title,
+                            "branch": branch,
+                            "requested_by": requested_by,
+                            "thread_id": thread_id,
+                            "group_repo": group_repo or "",
+                            "feishu_chat_id": group_cid,
+                            "opened_at": ctx.clock.now().isoformat(),
+                            "merged_at": None,
+                            "merge_sha": None,
+                            "deployed_at": None,
+                            "deploy_sha": None,
+                        }
+                    )
+                    await _save_si_group_records(ctx.store, items)
+                zh_grp = await _group_is_zh(ctx.store, group_repo, requested_by)
+                group_sent = await _send_group_card(
+                    ctx, group_cid, _build_pr("", zh_grp, for_group=True)
+                )
+            return PlaybookResult(result={"sent": sent, "group_sent": group_sent})
+
+        if kind == str(ActionKind.CODE_MERGE):
+            code_repo = (
+                event.repo
+                or (rec.action.repo if rec else "")
+                or str(getattr(ctx.service, "code_repo", "") or "")
+            )
+            raw_num = (
+                event.number
+                if event.number is not None
+                else (
+                    rec.action.number
+                    if rec is not None and rec.action.number is not None
+                    else (rec.action.payload.get("number") if rec else None)
+                )
+            )
+            pr_num_int = _to_int(raw_num)
+            merge_sha = (
+                str(raw_ref.get("sha") or "").strip()
+                if isinstance(raw_ref, dict)
+                else ""
+            )
+            approved_by = str(
+                (raw_ref.get("approved_by") if isinstance(raw_ref, dict) else "")
+                or (rec.action.payload.get("approved_by") if rec else "")
+                or (rec.action.provenance.requested_by if rec else "")
+                or ""
+            ).strip()
+            items, idx = await _find_si_group_origin(ctx, code_repo, pr_num_int)
+            if idx is None:
+                return PlaybookResult(
+                    result={"skipped": "code.merge not from feishu group"}
+                )
+            entry = items[idx]
+            group_cid = str(entry.get("feishu_chat_id") or "").strip()
+            entry["merged_at"] = ctx.clock.now().isoformat()
+            if merge_sha:
+                entry["merge_sha"] = merge_sha
+            if approved_by:
+                entry["merged_by"] = approved_by
+            await _save_si_group_records(ctx.store, items)
+
+            title = str(entry.get("title") or "").strip()
+            entry_url = str(entry.get("pr_url") or "").strip()
+            requested_by = str(entry.get("requested_by") or "").strip()
+            group_repo = str(entry.get("group_repo") or "").strip() or None
+            service_url = f"{base_url}/service" if base_url else ""
+            req_oid = (
+                (await resolve_user_feishu_target(ctx.store, requested_by))[0]
+                if requested_by
+                else ""
+            )
+            zh_grp = await _group_is_zh(ctx.store, group_repo, requested_by)
+            pr_label = f"#{pr_num_int}" if pr_num_int is not None else "PR"
+            pr_md = f"[{pr_label}]({entry_url})" if entry_url else f"**{pr_label}**"
+            if zh_grp:
+                lines = [
+                    f"自我改进 PR {pr_md} 已合入主分支"
+                    + (f"：**{title}**" if title else "。")
+                ]
+                if requested_by:
+                    who = feishu_mention(req_oid, f"@{requested_by}")
+                    lines.append(f"**发起人：** {who}")
+                if approved_by:
+                    lines.append(f"**合并审批：** @{approved_by}")
+                if merge_sha:
+                    lines.append(f"**合并提交：** `{merge_sha[:12]}`")
+                lines.append("可由服务维护者部署上线。")
+                card = build_proactive_card(
+                    title=f"✅ 自我改进 PR 已合并 · {pr_label}",
+                    markdown="\n".join(lines),
+                    template="green",
+                    link_url=entry_url or service_url,
+                    link_label="查看 PR" if entry_url else "前往服务页",
+                    secondary_url=service_url if entry_url else "",
+                    secondary_label="前往服务页部署" if entry_url else "",
+                )
+            else:
+                lines = [
+                    f"Self-improvement PR {pr_md} has been merged"
+                    + (f": **{title}**" if title else ".")
+                ]
+                if requested_by:
+                    who = feishu_mention(req_oid, f"@{requested_by}")
+                    lines.append(f"**Requested by:** {who}")
+                if approved_by:
+                    lines.append(f"**Approved by:** @{approved_by}")
+                if merge_sha:
+                    lines.append(f"**Merge commit:** `{merge_sha[:12]}`")
+                lines.append("Ready for a service maintainer to deploy.")
+                card = build_proactive_card(
+                    title=f"✅ Self-improvement PR Merged · {pr_label}",
+                    markdown="\n".join(lines),
+                    template="green",
+                    link_url=entry_url or service_url,
+                    link_label="Open PR" if entry_url else "Open Service",
+                    secondary_url=service_url if entry_url else "",
+                    secondary_label="Deploy on Service" if entry_url else "",
+                )
+            group_sent = await _send_group_card(ctx, group_cid, card)
+            return PlaybookResult(
+                result={"group_sent": group_sent, "chat_id": group_cid}
+            )
+
+        if kind == str(ActionKind.SERVICE_DEPLOY):
+            code_repo = (
+                event.repo
+                or (rec.action.repo if rec else "")
+                or str(getattr(ctx.service, "code_repo", "") or "")
+            )
+            deploy_sha = (
+                str(raw_ref.get("sha") or "").strip()
+                if isinstance(raw_ref, dict)
+                else ""
+            )
+            prev_sha = (
+                str(raw_ref.get("previous_sha") or "").strip()
+                if isinstance(raw_ref, dict)
+                else ""
+            )
+            approved_by = str(
+                (raw_ref.get("approved_by") if isinstance(raw_ref, dict) else "")
+                or (rec.action.payload.get("approved_by") if rec else "")
+                or (rec.action.provenance.requested_by if rec else "")
+                or ""
+            ).strip()
+            checked = (
+                str(raw_ref.get("checked") or "").strip()
+                if isinstance(raw_ref, dict)
+                else ""
+            )
+            rolled_back = (
+                bool(raw_ref.get("rolled_back")) if isinstance(raw_ref, dict) else False
+            )
+            items = await _load_si_group_records(ctx.store)
+            now_iso = ctx.clock.now().isoformat()
+            by_chat: dict[str, list[dict[str, Any]]] = {}
+            dirty = False
+            for it in items:
+                cid = str(it.get("feishu_chat_id") or "").strip()
+                if not cid or it.get("deployed_at"):
+                    continue
+                if code_repo and it.get("repo") and it.get("repo") != code_repo:
+                    continue
+                if not it.get("merged_at"):
+                    pr_num = _to_int(it.get("pr_number"))
+                    it_repo = str(it.get("repo") or code_repo).strip()
+                    if pr_num is not None and it_repo:
+                        try:
+                            pr_snap = await ctx.forge.get_pr(it_repo, pr_num)
+                        except Exception:
+                            pr_snap = None
+                        if pr_snap is not None and pr_snap.state == PrState.MERGED:
+                            it["merged_at"] = now_iso
+                            dirty = True
+                if it.get("merged_at"):
+                    by_chat.setdefault(cid, []).append(it)
+            if not by_chat:
+                if dirty:
+                    await _save_si_group_records(ctx.store, items)
+                return PlaybookResult(
+                    result={"skipped": "no pending group improve prs for deploy"}
+                )
+
+            service_url = f"{base_url}/service" if base_url else ""
+            sent_chats: list[str] = []
+            for cid, group_items in by_chat.items():
+                first = group_items[0]
+                group_repo = str(first.get("group_repo") or "").strip() or None
+                first_req = str(first.get("requested_by") or "").strip()
+                zh_grp = await _group_is_zh(ctx.store, group_repo, first_req)
+                pr_bullets: list[str] = []
+                for it in group_items:
+                    pnum = _to_int(it.get("pr_number"))
+                    ptitle = str(it.get("title") or "").strip()
+                    purl = str(it.get("pr_url") or "").strip()
+                    plab = f"#{pnum}" if pnum is not None else "PR"
+                    pmd = f"[{plab}]({purl})" if purl else f"**{plab}**"
+                    pr_bullets.append(f"- {pmd}" + (f" — {ptitle}" if ptitle else ""))
+                if rolled_back:
+                    if zh_grp:
+                        lines = [
+                            "本次自我改进部署启动异常，服务已自动回滚。",
+                            *(
+                                [
+                                    f"**回滚版本：** `{deploy_sha[:12]}` → `{prev_sha[:12]}`"
+                                ]
+                                if deploy_sha and prev_sha
+                                else []
+                            ),
+                            "**涉及改进 PR：**\n" + "\n".join(pr_bullets),
+                        ]
+                        card = build_proactive_card(
+                            title="⚠️ 自我改进部署已回滚",
+                            markdown="\n".join(lines),
+                            template="red",
+                            link_url=service_url,
+                            link_label="查看服务日志",
+                        )
+                    else:
+                        lines = [
+                            "The self-improvement deploy failed to stay healthy and was rolled back.",
+                            *(
+                                [
+                                    f"**Rollback:** `{deploy_sha[:12]}` → `{prev_sha[:12]}`"
+                                ]
+                                if deploy_sha and prev_sha
+                                else []
+                            ),
+                            "**Included PR(s):**\n" + "\n".join(pr_bullets),
+                        ]
+                        card = build_proactive_card(
+                            title="⚠️ Self-improvement Deploy Rolled Back",
+                            markdown="\n".join(lines),
+                            template="red",
+                            link_url=service_url,
+                            link_label="View Service Logs",
+                        )
+                elif zh_grp:
+                    lines = ["服务已完成部署并正在重启上线："]
+                    if deploy_sha:
+                        ver = (
+                            f"`{prev_sha[:12]}` → `{deploy_sha[:12]}`"
+                            if prev_sha
+                            else f"`{deploy_sha[:12]}`"
+                        )
+                        lines.append(f"**版本：** {ver}")
+                    if approved_by:
+                        lines.append(f"**部署审批：** @{approved_by}")
+                    if checked:
+                        lines.append(f"**校验方式：** `{checked}`")
+                    lines.append("**包含改进 PR：**\n" + "\n".join(pr_bullets))
+                    card = build_proactive_card(
+                        title="🎉 自我改进已部署上线",
+                        markdown="\n".join(lines),
+                        template="green",
+                        link_url=service_url,
+                        link_label="查看服务状态",
+                    )
+                else:
+                    lines = [
+                        "Service deploy succeeded and is restarting with the update:"
+                    ]
+                    if deploy_sha:
+                        ver = (
+                            f"`{prev_sha[:12]}` → `{deploy_sha[:12]}`"
+                            if prev_sha
+                            else f"`{deploy_sha[:12]}`"
+                        )
+                        lines.append(f"**Commit:** {ver}")
+                    if approved_by:
+                        lines.append(f"**Approved by:** @{approved_by}")
+                    if checked:
+                        lines.append(f"**Checks:** `{checked}`")
+                    lines.append("**Included PR(s):**\n" + "\n".join(pr_bullets))
+                    card = build_proactive_card(
+                        title="🎉 Self-improvement Deployed",
+                        markdown="\n".join(lines),
+                        template="green",
+                        link_url=service_url,
+                        link_label="Open Service",
+                    )
+                if await _send_group_card(ctx, cid, card):
+                    sent_chats.append(cid)
+                    if not rolled_back:
+                        for it in group_items:
+                            it["deployed_at"] = now_iso
+                            if deploy_sha:
+                                it["deploy_sha"] = deploy_sha
+                        dirty = True
+            if dirty:
+                await _save_si_group_records(ctx.store, items)
+            return PlaybookResult(result={"group_chats": sent_chats})
 
         if kind == str(ActionKind.PR_MERGE):
             recipients = []
@@ -842,7 +1319,48 @@ class FeishuProactiveNotify(Playbook):
             _build_fail,
             repo_hint=rec.action.repo,
         )
-        return PlaybookResult(result={"sent": sent})
+        group_chats: list[str] = []
+        if rec.action.kind == ActionKind.CODE_MERGE:
+            items, idx = await _find_si_group_origin(
+                ctx, rec.action.repo, rec.action.number
+            )
+            if idx is not None:
+                entry = items[idx]
+                cid = str(entry.get("feishu_chat_id") or "").strip()
+                zh_grp = await _group_is_zh(
+                    ctx.store,
+                    str(entry.get("group_repo") or "").strip() or None,
+                    str(entry.get("requested_by") or "").strip(),
+                )
+                if cid and await _send_group_card(ctx, cid, _build_fail("", zh_grp)):
+                    group_chats.append(cid)
+        elif rec.action.kind == ActionKind.SERVICE_DEPLOY:
+            items = await _load_si_group_records(ctx.store)
+            seen_cids: set[str] = set()
+            for it in items:
+                cid = str(it.get("feishu_chat_id") or "").strip()
+                if (
+                    not cid
+                    or cid in seen_cids
+                    or not it.get("merged_at")
+                    or it.get("deployed_at")
+                ):
+                    continue
+                if (
+                    rec.action.repo
+                    and it.get("repo")
+                    and it.get("repo") != rec.action.repo
+                ):
+                    continue
+                seen_cids.add(cid)
+                zh_grp = await _group_is_zh(
+                    ctx.store,
+                    str(it.get("group_repo") or "").strip() or None,
+                    str(it.get("requested_by") or "").strip(),
+                )
+                if await _send_group_card(ctx, cid, _build_fail("", zh_grp)):
+                    group_chats.append(cid)
+        return PlaybookResult(result={"sent": sent, "group_chats": group_chats})
 
     async def _on_question_asked(
         self, ctx: PlaybookContext, event: Event, base_url: str

@@ -1248,11 +1248,18 @@ async def _handle_feishu_decision_command(
         )
         parts.append(header_line + "\n" + "\n".join(decided_rows))
         if decision == "approve" and started_jobs:
-            parts.append(
-                "完成后我会主动在飞书私聊把 PR 链接和结果发给你。"
-                if zh
-                else "I will proactively DM you in Feishu once each PR is opened or if anything fails."
-            )
+            if thread.feishu_chat_id:
+                parts.append(
+                    "改进 PR 开启、合并及部署后，我会自动把状态反馈到本群（同时私聊通知你）。"
+                    if zh
+                    else "I will post status feedback back to this group chat (and DM you) when the PR is opened, merged, and deployed."
+                )
+            else:
+                parts.append(
+                    "完成后我会主动在飞书私聊把 PR 链接和结果发给你。"
+                    if zh
+                    else "I will proactively DM you in Feishu once each PR is opened or if anything fails."
+                )
     if errors:
         parts.append(
             (
@@ -1963,6 +1970,8 @@ async def handle_feishu_message(
                 "lesson (repository rule) / preference (personal note), "
                 "add_repo (onboard a repository — waits on a request card), "
                 "improve (change to auto-maintainer's own code — waits on a request card that the user can approve directly in Feishu by replying '批准'/'approve' or clicking the card button; multiple improve requests can be proposed and approved at once and execute sequentially), "
+                "code_merge (service owner/maintainer ONLY, checked via `code_maintainer`: merge an open self-improvement PR on auto-maintainer's own repo — pass `number`, check `am-read /api/service` first; refuses conflicts or unpassed CI; never deploys by itself), "
+                "service_deploy (service owner/maintainer ONLY, checked via `code_maintainer`: deploy auto-maintainer's default branch commit — optional `sha` or omit for latest tip; only emit code_merge/service_deploy when the user explicitly asks to merge or deploy; when asked to merge and then deploy, emit both and merge runs first), "
                 "or label / comment / rerun / request_reviewers / nudge / close. "
                 "Never invent data: use `am-read /api/...` to inspect PRs, dispatch, merge schedule, mainlines, CI, settings, or Feishu docs (`am-read '/api/feishu/docs?repo=<owner>/<repo>'` for configured Scrum/Plan docs, or `am-read '/api/feishu/doc?url=<url>'` for any Feishu doc/wiki/bitable/sheet link). "
                 "Internal priority scores are private when posting to GitHub.",
@@ -2089,7 +2098,15 @@ async def handle_feishu_message(
                 not p.repo
                 and target_repo
                 and p.kind
-                not in ("improve", "preference", "configure", "add_repo", "bind_feishu")
+                not in (
+                    "improve",
+                    "preference",
+                    "configure",
+                    "add_repo",
+                    "bind_feishu",
+                    "code_merge",
+                    "service_deploy",
+                )
             ):
                 filled_proposals.append(p.model_copy(update={"repo": target_repo}))
             else:
