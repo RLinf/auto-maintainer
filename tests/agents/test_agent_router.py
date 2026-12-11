@@ -805,3 +805,160 @@ async def test_reset_breakers_clears_output_and_runtime_breakers_on_sign_in() ->
     )
     router.reconfigure({"a": _own("a", [])})
     assert ("a", "review") not in router.output_breakers
+
+
+async def test_succeeded_clears_open_output_breaker_for_that_kind() -> None:
+    """A succeeding run clears an open per-kind output breaker (e.g. opened by a
+    concurrent failure) without disturbing other task kinds' breakers."""
+    from datetime import timedelta
+
+    from auto_maintainer.agents.router import BreakerState
+
+    clock = FixedClock()
+    router_ref: list[AgentRouter] = []
+
+    def succeed_after_concurrent_open(task: AgentTask) -> AgentResult:
+        r = router_ref[0]
+        until = clock.now() + timedelta(minutes=30)
+        r.output_breakers[("a", "review")] = BreakerState(
+            open_until=until, reason="invalid output twice in a row", invalid_streak=2
+        )
+        r.output_breakers[("a", "reproduce")] = BreakerState(
+            open_until=until, reason="timeout"
+        )
+        return _ok(structured={"ok": True})
+
+    a = ScriptedAgentRuntime("a", [succeed_after_concurrent_open], default={"ok": True})
+    b = ScriptedAgentRuntime("b", default={"ok": True})
+    router, _ = _router(a, b, clock=clock)
+    router_ref.append(router)
+    route = Route(primary="a", fallback=["b"])
+
+    first = await router.run(_task(), route, Verdict)
+    assert first.ok and first.runtime == "a"
+    assert ("a", "review") not in router.output_breakers
+    assert ("a", "reproduce") in router.output_breakers
+
+    second = await router.run(_task(), route, Verdict)
+    assert second.ok and second.runtime == "a" and not b.tasks
+    [health_a, _] = await router.health()
+    assert "review paused" not in health_a.detail
+    assert "reproduce paused" in health_a.detail
+
+
+async def test_resumed_invalid_output_defers_breaker_until_fresh_retry_finishes() -> (
+    None
+):
+    """When a resumed session fails structured validation and ``fresh_prompt`` is
+    available, the output breaker does not open before the fresh retry finishes; if
+    the fresh retry succeeds, the breaker stays clear, and if it also fails with a
+    usable fallback, the breaker opens."""
+    clock = FixedClock()
+    saw_breaker_open = False
+    router_ref: list[AgentRouter] = []
+
+    def fresh_ok(task: AgentTask) -> AgentResult:
+        nonlocal saw_breaker_open
+        held = router_ref[0].output_breakers.get(("a", "review"))
+        saw_breaker_open = bool(held and held.open_until)
+        return _ok(structured={"ok": True})
+
+    a = ScriptedAgentRuntime(
+        "a",
+        [
+            _ok(text="not json", session="s-old"),
+            _ok(text="still not json", session="s-old"),
+            fresh_ok,
+        ],
+        default={"ok": True},
+    )
+    b = ScriptedAgentRuntime("b", default={"ok": True})
+    router, _ = _router(a, b, clock=clock)
+    router_ref.append(router)
+    route = Route(primary="a", fallback=["b"])
+    resumed = _task(
+        prompt="Continue.", resume_session="s-old", fresh_prompt="Judge it."
+    )
+
+    result = await router.run(resumed, route, Verdict)
+    assert result.ok and result.runtime == "a" and not b.tasks
+    assert not saw_breaker_open, "output breaker must not open before fresh retry"
+    assert ("a", "review") not in router.output_breakers
+
+    next_run = await router.run(_task(), route, Verdict)
+    assert next_run.ok and next_run.runtime == "a" and not b.tasks
+
+    # If the fresh retry also fails structured validation, the breaker opens and falls back.
+    a2 = ScriptedAgentRuntime(
+        "a",
+        [
+            _ok(text="bad 1", session="s-old"),
+            _ok(text="bad 2", session="s-old"),
+            _ok(text="bad fresh 1"),
+            _ok(text="bad fresh 2"),
+        ],
+        default={"ok": True},
+    )
+    b2 = ScriptedAgentRuntime("b", default={"ok": True})
+    router2, _ = _router(a2, b2, clock=clock)
+    failed_fresh = await router2.run(resumed, route, Verdict)
+    assert failed_fresh.ok and failed_fresh.runtime == "b"
+    assert len(a2.tasks) == 4
+    held = router2.output_breakers.get(("a", "review"))
+    assert held is not None and held.open_until is not None
+    after = await router2.run(_task(), route, Verdict)
+    assert after.ok and after.runtime == "b" and len(a2.tasks) == 4
+
+
+async def test_invalid_output_without_usable_fallback_does_not_open_breaker() -> None:
+    """When the primary runtime returns invalid structured output and no fallback is
+    usable, do not open an output breaker that would lock out the sole usable runtime."""
+    clock = FixedClock()
+    a = ScriptedAgentRuntime(
+        "a", [_ok(text="nope"), _ok(text="still nope")], default={"ok": True}
+    )
+    b = ScriptedAgentRuntime("b", default={"ok": True})
+    c = ScriptedAgentRuntime("c", default={"ok": True})
+    router, records = _router(a, b, c, clock=clock, disabled=["c"])
+
+    async def check(name: str) -> bool | None:
+        return name == "a"
+
+    router.signed_in_check = check
+    route = Route(primary="a", fallback=["b", "c"])
+
+    first = await router.run(_task(), route, Verdict)
+    assert not first.ok and first.error_kind == "invalid_output"
+    assert [r.runtime for r in records] == ["a", "a"] and not b.tasks and not c.tasks
+    assert ("a", "review") not in router.output_breakers
+
+    second = await router.run(_task(), route, Verdict)
+    assert second.ok and second.runtime == "a"
+
+    # Without an output_model, two consecutive invalid_output errors on a sole runtime
+    # also avoid opening the breaker, while with a usable fallback they open it.
+    solo = ScriptedAgentRuntime(
+        "a",
+        [_fail("invalid_output"), _fail("invalid_output")],
+        default=_ok(text="ok"),
+    )
+    solo_router, _ = _router(solo, clock=clock)
+    assert not (await solo_router.run(_task(), Route(primary="a"))).ok
+    assert not (await solo_router.run(_task(), Route(primary="a"))).ok
+    assert ("a", "review") not in solo_router.output_breakers
+    assert (await solo_router.run(_task(), Route(primary="a"))).ok
+
+    pair_a = ScriptedAgentRuntime(
+        "a",
+        [_fail("invalid_output"), _fail("invalid_output")],
+        default=_ok(text="ok"),
+    )
+    pair_b = ScriptedAgentRuntime("b", default=_ok(text="ok"))
+    pair_router, _ = _router(pair_a, pair_b, clock=clock)
+    pair_route = Route(primary="a", fallback=["b"])
+    assert (await pair_router.run(_task(), pair_route)).runtime == "b"
+    assert pair_router.output_breakers[("a", "review")].open_until is None
+    assert (await pair_router.run(_task(), pair_route)).runtime == "b"
+    assert pair_router.output_breakers[("a", "review")].open_until is not None
+    assert (await pair_router.run(_task(), pair_route)).runtime == "b"
+    assert len(pair_a.tasks) == 2

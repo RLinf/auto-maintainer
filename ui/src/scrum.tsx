@@ -225,7 +225,7 @@ export function ReleaseBanner({
           <Icon name="compass" size={12} />
           {scrum.release.version || t("Release")}
         </span>
-        <div className="stack tax-grow" style={{ gap: 2, minWidth: 200 }}>
+        <div className="stack tax-grow" style={{ gap: 2, flex: "1 1 200px", minWidth: 0 }}>
           <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <strong>{scrum.release.theme || (hasInfo ? t("Active release") : t("Set release theme & milestones"))}</strong>
             {scrum.release.release_manager && (
@@ -1348,7 +1348,7 @@ function ScrumPrRow({
             </span>
           )}
           {isEditingNote ? (
-            <div className="row" style={{ gap: 4, flex: 1, minWidth: 200 }}>
+            <div className="row" style={{ gap: 4, flex: "1 1 200px", minWidth: 0 }}>
               <input
                 className="tax-grow"
                 value={noteDraft}

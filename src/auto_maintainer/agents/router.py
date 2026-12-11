@@ -19,11 +19,13 @@ skips a runtime that is unknown, disabled, not installed (its ``installed()`` sa
 so), over its daily budget, or whose circuit breaker is open. A missing CLI opens
 no breaker, so installing it makes it usable at once. A breaker opens for the whole
 runtime after an ``auth``, ``quota``, or ``crash`` failure, and for one task kind on
-that runtime after two invalid structured answers in a row, or after a ``timeout``
-when another runtime in the route is usable (a long reproduction that runs out of
-time leaves the other task kinds running, never locks out the sole usable runtime,
-and skips unusable fallbacks). A timed-out task holding a test-machine session stops
-without trying fallbacks on the expired session. Breakers close after the cool-down. ``route.model`` applies to the primary runtime only, since
+that runtime after two invalid structured answers in a row (evaluated after any
+fresh-session retry) or after a ``timeout``, only when another runtime in the route
+is usable (a long reproduction that runs out of time or a bad structured answer
+leaves the other task kinds running, never locks out the sole usable runtime, and
+skips unusable fallbacks). A timed-out task holding a test-machine session stops
+without trying fallbacks on the expired session. Breakers close on the next success
+or after the cool-down. ``route.model`` applies to the primary runtime only, since
 model names differ between CLIs; ``route.effort`` (unless the agent has its own
 ``effort``) and ``route.timeout_seconds`` apply to every attempt.
 
@@ -243,7 +245,7 @@ class AgentRouter:
         and ``runs_on`` pass over them."""
         self.breakers: dict[str, BreakerState] = {}
         self.output_breakers: dict[tuple[str, str], BreakerState] = {}
-        """Breakers opened by invalid answers, per runtime and task kind."""
+        """Breakers opened by invalid answers or timeouts, per runtime and task kind."""
         self.questions: AgentQuestions | None = None
         self.progress: ProgressObserver | None = None
         self.inbox = Inbox()
@@ -443,6 +445,15 @@ class AgentRouter:
                     breaker.open_until = self.clock.now() + min(
                         self.cooldown, SOLE_CRASH_COOLDOWN
                     )
+            if result.error_kind == "invalid_output":
+                if await self._has_other_usable(name, names, whole, on_service):
+                    self._record_invalid_output(
+                        await self._breaker_key(runtime, attempt),
+                        str(attempt.kind),
+                        streak=2 if output_model is not None else 1,
+                    )
+                else:
+                    return result
             if result.error_kind == "timeout":
                 if await self._has_other_usable(name, names, whole, on_service):
                     self._open_timeout_breaker(
@@ -732,13 +743,11 @@ class AgentRouter:
         key = await self._breaker_key(runtime, task)
         result = await self._attempt(runtime, task)
         if not result.ok and result.error_kind != "invalid_output":
-            self._failed(key, result, kind=str(task.kind))
+            self._failed(key, result)
             return result
         if output_model is None:
             if result.ok:
                 self._succeeded(key, str(task.kind))
-            else:
-                self._failed(key, result, kind=str(task.kind))
             return result
 
         checked, error = self._check(result, output_model)
@@ -760,7 +769,7 @@ class AgentRouter:
         repair = repair.model_copy(update={"id": f"{task.id}-repair"})
         second = await self._attempt(runtime, repair)
         if not second.ok and second.error_kind != "invalid_output":
-            self._failed(key, second, kind=str(task.kind))
+            self._failed(key, second)
             return second
         checked, error = self._check(second, output_model)
         if checked is not None:
@@ -773,7 +782,6 @@ class AgentRouter:
                 "error_kind": "invalid_output",
             }
         )
-        self._failed(key, failure, streak=2, kind=str(task.kind))
         return failure
 
     def _check(
@@ -988,21 +996,19 @@ class AgentRouter:
         breaker.open_until = self.clock.now() + self.cooldown
         breaker.reason = "timeout"
 
+    def _record_invalid_output(self, name: str, kind: str, streak: int = 1) -> None:
+        breaker = self.output_breakers.setdefault((name, kind), BreakerState())
+        breaker.invalid_streak += streak
+        if breaker.invalid_streak >= 2:
+            breaker.open_until = self.clock.now() + self.cooldown
+            breaker.reason = "invalid output twice in a row"
+
     def _succeeded(self, name: str, kind: str = "") -> None:
-        self.output_breakers.setdefault((name, kind), BreakerState()).invalid_streak = 0
+        self.output_breakers.pop((name, kind), None)
         self.breakers.pop(name, None)
 
-    def _failed(
-        self, name: str, result: AgentResult, streak: int = 1, kind: str = ""
-    ) -> None:
+    def _failed(self, name: str, result: AgentResult) -> None:
         if result.error_kind in _BREAKING_KINDS:
             breaker = self.breakers.setdefault(name, BreakerState())
             breaker.open_until = self.clock.now() + self.cooldown
             breaker.reason = str(result.error_kind)
-            return
-        if result.error_kind == "invalid_output":
-            breaker = self.output_breakers.setdefault((name, kind), BreakerState())
-            breaker.invalid_streak += streak
-            if breaker.invalid_streak >= 2:
-                breaker.open_until = self.clock.now() + self.cooldown
-                breaker.reason = "invalid output twice in a row"
