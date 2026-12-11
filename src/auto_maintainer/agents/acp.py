@@ -412,6 +412,8 @@ class AcpConversation(Conversation):
         self.loading = False
         """Whether ``session/load`` is under way: the agent replays the session's
         history, which is not this run's work and is not reported again."""
+        self.resumed = False
+        """Whether ``session/load`` succeeded for ``task.resume_session``."""
         self.background_launched = 0
         """Background subagents, workflows, or timers launched during the current turn."""
         self.background_active = False
@@ -630,6 +632,7 @@ class AcpConversation(Conversation):
                     send=[self._new_session()],
                 )
             result = msg.get("result") or {}
+            self.resumed = True
             self.session_id = str(result.get("sessionId") or self.task.resume_session)
             self.setup = list(self.runtime.session_setup(self.task, result))
             return Step(
@@ -787,7 +790,14 @@ class AcpConversation(Conversation):
             self.session_id is not None
             and "session/prompt" not in self.pending.values()
         ):
-            first = "\n\n".join([self.runtime.prompt_text(self.task), *self.told])
+            task = (
+                self.task.model_copy(update={"prompt": self.task.fresh_prompt})
+                if self.task.resume_session
+                and not self.resumed
+                and self.task.fresh_prompt
+                else self.task
+            )
+            first = "\n\n".join([self.runtime.prompt_text(task), *self.told])
             self.told = []
             if self.files is not None:
                 first = self.runtime.fitted_prompt(first, self.files)

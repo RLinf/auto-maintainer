@@ -28,22 +28,52 @@ log = logging.getLogger(__name__)
 
 M = TypeVar("M", bound=BaseModel)
 
-_FENCE_RE = re.compile(r"```(?:json|JSON)?[ \t]*\n(.*?)\n?```", re.DOTALL)
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*```([^\r\n]*)\r?\n", re.MULTILINE)
+_FENCE_CLOSE_RE = re.compile(r"[ \t]*```[ \t]*(?:\r?\n|$)")
+_FENCE_CLOSE_LINE_RE = re.compile(r"^[ \t]*```[ \t]*(?:\r?\n|$)", re.MULTILINE)
 
 
 def extract_json(text: str) -> dict[str, Any] | None:
     """Return the JSON object in an agent's final message, or ``None``.
 
     A fenced ``json`` block wins; the last parseable fenced block is used when there
-    are several. Otherwise the last top-level JSON object in the text is used.
+    are several. Fenced blocks are parsed with ``JSONDecoder.raw_decode`` so triple
+    backticks inside JSON string values do not end the block early. Otherwise the
+    last top-level JSON object in the text is used.
     """
     if not text:
         return None
-    for block in reversed(_FENCE_RE.findall(text)):
-        parsed = _loads_object(block)
-        if parsed is not None:
-            return parsed
     decoder = json.JSONDecoder()
+    fenced: dict[str, Any] | None = None
+    pos = 0
+    while True:
+        match = _FENCE_OPEN_RE.search(text, pos)
+        if match is None:
+            break
+        lang = match.group(1).strip().lower()
+        if lang in ("", "json"):
+            start = match.end()
+            while start < len(text) and text[start] in " \t\r\n":
+                start += 1
+            if start < len(text) and text[start] == "{":
+                try:
+                    value, end = decoder.raw_decode(text, start)
+                except json.JSONDecodeError:
+                    pass
+                else:
+                    if isinstance(value, dict):
+                        tail = end
+                        while tail < len(text) and text[tail] in " \t\r\n":
+                            tail += 1
+                        close = _FENCE_CLOSE_RE.match(text, tail)
+                        if close is not None:
+                            fenced = value
+                            pos = close.end()
+                            continue
+        close_in_block = _FENCE_CLOSE_LINE_RE.search(text, match.end())
+        pos = close_in_block.end() if close_in_block is not None else match.end()
+    if fenced is not None:
+        return fenced
     found: dict[str, Any] | None = None
     pos = text.find("{")
     while pos != -1:
@@ -56,14 +86,6 @@ def extract_json(text: str) -> dict[str, Any] | None:
             found = value
         pos = text.find("{", end)
     return found
-
-
-def _loads_object(candidate: str) -> dict[str, Any] | None:
-    try:
-        value = json.loads(candidate)
-    except (json.JSONDecodeError, ValueError):
-        return None
-    return value if isinstance(value, dict) else None
 
 
 def validate(

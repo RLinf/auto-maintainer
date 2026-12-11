@@ -59,6 +59,30 @@ def test_extract_skips_unparseable_fences_and_non_objects() -> None:
     assert extract_json("") is None
 
 
+def test_extract_handles_code_fences_inside_json_strings() -> None:
+    """A fenced JSON answer whose strings embed markdown code blocks (such as review
+    suggestions) is extracted whole, even when an earlier fenced JSON block exists."""
+    text = (
+        "Config example:\n"
+        '```json\n{"timeout": 30}\n```\n'
+        "Review:\n"
+        "```json\n"
+        '{\n  "ok": true,\n'
+        '  "summary": "Fix:\\n```python\\nx = 1\\n```\\nAnd:\\n```json\\n{\\"a\\": 1}\\n```"\n'
+        "}\n"
+        "```\n"
+    )
+    parsed = extract_json(text)
+    assert parsed is not None and parsed["ok"] is True
+    assert "```python" in parsed["summary"] and "```json" in parsed["summary"]
+
+    # Closing fence of a non-JSON block must not be misread as opening a fenced JSON block.
+    with_code = (
+        '```python\nx = 1\n```\n{"ok": false}\n```python\ny = 2\n```\n{"ok": true}\n'
+    )
+    assert extract_json(with_code) == {"ok": True}
+
+
 def test_validate_reports_expected_and_found() -> None:
     obj, err = validate({"ok": True, "items": [{"name": "a"}]}, Answer)
     assert err is None and obj is not None and obj.items[0].name == "a"

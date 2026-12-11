@@ -991,6 +991,149 @@ def test_a_prompt_longer_than_the_cli_takes_points_at_the_whole_task(
     assert json.loads(short._next_setup()[0])["params"]["prompt"][0]["text"] == "Short."
 
 
+def test_fitted_prompt_keeps_output_format_and_repair_suffix(tmp_path: Path) -> None:
+    """When a long prompt is cut to ``max_prompt_bytes``, a trailing ``## Output format``
+    or repair section stays visible so structured runs do not lose their schema."""
+    from auto_maintainer.agents.exec import RunFiles
+    from auto_maintainer.agents.structured import repair_prompt, schema_instructions
+
+    runtime = AntigravityRuntime(runs_dir=tmp_path)
+    runtime.max_prompt_bytes = 2_400  # type: ignore[misc]
+    files = RunFiles.create(tmp_path / "runs", "run_schema_long")
+
+    with_schema = (
+        "Review this PR.\n" + "diff line\n" * 500 + schema_instructions(SCHEMA)
+    )
+    sent = runtime.fitted_prompt(with_schema, files)
+    assert len(sent.encode()) <= 2_400
+    assert sent.startswith("Review this PR.")
+    assert str(files.dir / "task.md") in sent
+    assert "## Output format" in sent and '"ok"' in sent
+
+    with_repair = (
+        "Review this PR.\n"
+        + "diff line\n" * 500
+        + "\n\n"
+        + repair_prompt("missing field ok", "partial prose", SCHEMA)
+    )
+    sent_repair = runtime.fitted_prompt(with_repair, files)
+    assert len(sent_repair.encode()) <= 2_400
+    assert "Your previous answer could not be used: missing field ok" in sent_repair
+    assert "## Output format" in sent_repair and '"ok"' in sent_repair
+    assert (files.dir / "task.md").read_text() == with_repair
+
+
+async def test_acp_uses_fresh_prompt_when_session_cannot_be_loaded(
+    tmp_path: Path, talking_cli
+) -> None:
+    """When ``resume_session`` is set and the ACP server either lacks ``loadSession``
+    or rejects ``session/load``, the new session receives ``fresh_prompt`` rather than
+    the contextless continuation/repair prompt."""
+    no_load = talking_cli(
+        [
+            {
+                "wait": '"initialize"',
+                "emit": [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": {"loadSession": False},
+                        },
+                    }
+                ],
+            },
+            {
+                "wait": '"session/new"',
+                "emit": [{"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s-new"}}],
+            },
+            {
+                "wait": '"session/set_mode"',
+                "emit": [{"jsonrpc": "2.0", "id": 3, "result": {}}],
+            },
+            {
+                "wait": '"session/prompt"',
+                "emit": [
+                    _chunk('{"ok": true}'),
+                    {"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "end_turn"}},
+                ],
+            },
+        ]
+    )
+    rt = AntigravityRuntime(binary=str(no_load.path), runs_dir=tmp_path / "runs")
+    _, result = await _run(
+        rt,
+        _task(
+            tmp_path,
+            prompt="Only the repair snippet.",
+            resume_session="s-old",
+            fresh_prompt="Full task context.\n\nOnly the repair snippet.",
+            output_schema=SCHEMA,
+        ),
+    )
+    assert result.ok and result.structured == {"ok": True}
+    [prompt] = _sent(no_load, "method", "session/prompt")
+    assert prompt["params"]["prompt"][0]["text"].startswith("Full task context.")
+
+    load_err = talking_cli(
+        [
+            {
+                "wait": '"initialize"',
+                "emit": [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": {"loadSession": True},
+                        },
+                    }
+                ],
+            },
+            {
+                "wait": '"session/load"',
+                "emit": [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "error": {"code": -32602, "message": "session expired"},
+                    }
+                ],
+            },
+            {
+                "wait": '"session/new"',
+                "emit": [{"jsonrpc": "2.0", "id": 3, "result": {"sessionId": "s2"}}],
+            },
+            {
+                "wait": '"session/set_mode"',
+                "emit": [{"jsonrpc": "2.0", "id": 4, "result": {}}],
+            },
+            {
+                "wait": '"session/prompt"',
+                "emit": [
+                    _chunk('{"ok": true}'),
+                    {"jsonrpc": "2.0", "id": 5, "result": {"stopReason": "end_turn"}},
+                ],
+            },
+        ]
+    )
+    rt2 = AntigravityRuntime(binary=str(load_err.path), runs_dir=tmp_path / "runs")
+    _, result2 = await _run(
+        rt2,
+        _task(
+            tmp_path,
+            prompt="Only the repair snippet.",
+            resume_session="s-old",
+            fresh_prompt="Full task context.\n\nOnly the repair snippet.",
+            output_schema=SCHEMA,
+        ),
+    )
+    assert result2.ok and result2.structured == {"ok": True}
+    [prompt2] = _sent(load_err, "method", "session/prompt")
+    assert prompt2["params"]["prompt"][0]["text"].startswith("Full task context.")
+
+
 async def test_a_question_the_agent_asks_with_its_own_tool_reaches_a_person(
     tmp_path: Path, talking_cli
 ) -> None:
