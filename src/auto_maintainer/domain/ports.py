@@ -315,6 +315,11 @@ class ForgeWriter(Protocol):
         self, repo: str, number: int, method: str = "merge"
     ) -> str: ...
 
+    async def ensure_fork(self, repo: str) -> str:
+        """Return the authenticated person's personal fork of ``repo`` (creating
+        it if needed), so new branches are never created on the main repository."""
+        ...
+
 
 @runtime_checkable
 class CiProvider(Protocol):
@@ -592,6 +597,7 @@ class BranchPublisher(Protocol):
         resolved: dict[str, str] | None = None,
         deleted: list[str] | None = None,
         push_to: str | None = None,
+        allow_create: bool = True,
     ) -> str:
         """Apply ``patch`` on ``base_sha`` (or, with ``merge_sha``, merge that commit
         into ``base_sha``, writing ``resolved`` and removing ``deleted``), commit it
@@ -752,6 +758,17 @@ class FeishuPort(Protocol):
         markdown: str,
         rows: list[dict[str, str]],
         sync_block_id: str | None = None,
+    ) -> dict[str, Any]: ...
+    async def write_scrum_sections(
+        self,
+        ref: FeishuDocRef,
+        *,
+        expected_revision: str | None = None,
+        force: bool = False,
+        release_lines: list[dict[str, Any]] | None = None,
+        pr_lines: list[dict[str, Any]] | None = None,
+        day_heading: str | None = None,
+        day_lines: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]: ...
 
 

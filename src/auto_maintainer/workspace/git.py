@@ -804,6 +804,7 @@ class GitWorkspace:
         resolved: dict[str, str] | None = None,
         deleted: list[str] | None = None,
         push_to: str | None = None,
+        allow_create: bool = True,
     ) -> str:
         """Apply ``patch`` on ``base_sha`` in a fresh worktree (or merge ``merge_sha``
         into it, writing ``resolved`` and removing ``deleted``), commit (as
@@ -893,6 +894,21 @@ class GitWorkspace:
             remote = (
                 self.remote_url(push_to) if push_to and push_to != repo else "origin"
             )
+            if not allow_create:
+                check_ref = await self._in(
+                    path,
+                    "ls-remote",
+                    "--heads",
+                    remote,
+                    f"refs/heads/{branch}",
+                    repo=repo,
+                    timeout=120,
+                    check=True,
+                )
+                if not check_ref.stdout.strip():
+                    raise RuntimeError(
+                        f"refusing to create a new branch {branch!r} on {push_to or repo}"
+                    )
             await self._in(
                 path,
                 "push",

@@ -1895,16 +1895,70 @@ async def test_a_refused_fix_push_returns_draft_to_pending_for_retry(
     await harness.settle()
 
     assert len(publisher.published) == 1
-    assert publisher.published[0]["push_to"] == "acme/widget"
+    assert publisher.published[0]["push_to"] == "maria/widget"
     assert publisher.published[0]["branch"].startswith("am/fix-42-")
     [created] = harness.forge.writes_of("create_pr")
     assert created["repo"] == "fork/widget"
+    assert created["head"] == f"maria:{publisher.published[0]['branch']}"
     done = await harness.store.get_proposal(proposal.id)
     assert done is not None and done.state == ProposalState.EXECUTED
     assert not any(w.startswith("not done: ") for w in done.warnings)
     rec = await harness.store.get_action(action.id)
     assert rec is not None and rec.status == ActionStatus.EXECUTED
     assert rec.error is None
+
+
+async def test_pr_fix_refuses_creating_branch_on_main_repo(harness: Harness) -> None:
+    """Creating a new branch on the main repository is forbidden: if no separate
+    personal fork exists, pr.fix refuses without pushing; pushing to an existing
+    main-repo PR branch passes allow_create=False."""
+    from auto_maintainer.domain.actions import ActionKind, FixPrPayload, make_action
+    from auto_maintainer.domain.settings import UserToken
+
+    await _auto(harness, pr_fix="propose")
+    harness.forge.put_pr(_pr(head_repo="acme/widget", head_ref="existing-branch"))
+    await harness.service.a.user_tokens.set("maria", UserToken(token="t"))
+    publisher = await harness.service.a.publisher_for_user("maria", None)  # type: ignore[misc]
+    assert publisher is not None
+
+    # 1. If ensure_fork returns the main repo itself, opening a PR refuses cleanly.
+    harness.forge.forks[("maria", "acme/widget")] = "acme/widget"
+    action = make_action(
+        ActionKind.PR_FIX,
+        "acme/widget",
+        FixPrPayload(
+            title="Fix bug",
+            body="Fixes it.",
+            patch="diff --git a/a.py b/a.py\n",
+            base_sha="a" * 40,
+            target="pr",
+            requested_by="maria",
+        ),
+        number=42,
+        head_sha="a" * 40,
+        draft_for="maria",
+    )
+    await harness.service.pipeline.submit(action)
+    [proposal] = await harness.store.list_proposals(ProposalState.PENDING)
+    await harness.service.pipeline.approve(proposal.id, "maria", post_as="maria")
+    await harness.settle()
+    assert publisher.published == []
+    back = await harness.store.get_proposal(proposal.id)
+    assert back is not None and back.state == ProposalState.PENDING
+    assert any("main repository" in w for w in back.warnings), back.warnings
+
+    # 2. Updating an existing branch on the main repo passes allow_create=False.
+    await harness.service.pipeline.approve(
+        proposal.id,
+        "maria",
+        {**action.payload, "target": "branch"},
+        post_as="maria",
+    )
+    await harness.settle()
+    assert len(publisher.published) == 1
+    assert publisher.published[0]["push_to"] == "acme/widget"
+    assert publisher.published[0]["branch"] == "existing-branch"
+    assert publisher.published[0]["allow_create"] is False
 
 
 async def test_a_timed_out_fix_push_stays_failed(harness: Harness) -> None:

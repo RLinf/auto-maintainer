@@ -92,6 +92,8 @@ class FakeForge:
         self.acting_as: str | None = None
         """The person an ``ActingAs`` writer is writing as, while it does."""
         self.repos: dict[str, RepoInfo] = {}
+        self.forks: dict[tuple[str, str], str] = {}
+        """Optional explicit fork override by ``(login, repo) -> fork_repo``."""
         self.prs: dict[tuple[str, int], PrSnapshot] = {}
         self.issues: dict[tuple[str, int], IssueSnapshot] = {}
         self.files: dict[tuple[str, str], str] = {}
@@ -661,6 +663,17 @@ class FakeForge:
         self._record("merge_service_pr", repo=repo, number=number, method=method)
         return "s" * 40
 
+    async def ensure_fork(self, repo: str) -> str:
+        override = self.forks.get((self.login, repo))
+        if override is not None:
+            self._record("ensure_fork", repo=repo, fork=override, author=self.login)
+            return override
+        project = repo.rsplit("/", 1)[-1]
+        prefix = f"{repo.split(':', 1)[0]}:" if ":" in repo else ""
+        fork = f"{prefix}{self.login}/{project}"
+        self._record("ensure_fork", repo=repo, fork=fork, author=self.login)
+        return fork
+
     # -- CiProvider ---------------------------------------------------------------------
 
     async def get_job_log(self, repo: str, job_id: int) -> str | None:
@@ -1074,6 +1087,7 @@ class FakePublisher:
         resolved: dict[str, str] | None = None,
         deleted: list[str] | None = None,
         push_to: str | None = None,
+        allow_create: bool = True,
     ) -> str:
         if self.fail_next is not None:
             err, self.fail_next = self.fail_next, None
@@ -1090,6 +1104,7 @@ class FakePublisher:
                 "resolved": resolved or {},
                 "deleted": list(deleted or ()),
                 "push_to": push_to or repo,
+                "allow_create": allow_create,
             }
         )
         return "c" * 40
@@ -1544,6 +1559,64 @@ class FakeFeishu:
             "kind": ref.kind,
             "sync_block_id": bid,
             "updated_rows": len(rows),
+        }
+
+    async def write_scrum_sections(
+        self,
+        ref: FeishuDocRef,
+        *,
+        expected_revision: str | None = None,
+        force: bool = False,
+        release_lines: list[dict[str, Any]] | None = None,
+        pr_lines: list[dict[str, Any]] | None = None,
+        day_heading: str | None = None,
+        day_lines: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if not self.app_configured:
+            raise RuntimeError("Feishu app credentials are not configured")
+        doc = self.docs.get(ref.token) or self.docs.get(ref.url)
+        current_rev = doc.revision if doc is not None else "1"
+        if (
+            expected_revision
+            and not force
+            and current_rev
+            and current_rev != expected_revision
+        ):
+            return {
+                "ok": False,
+                "conflict": True,
+                "expected_revision": expected_revision,
+                "current_revision": current_rev,
+                "reason": "Feishu document changed since last sync",
+            }
+        try:
+            new_rev = str(int(current_rev) + 1)
+        except ValueError:
+            new_rev = f"{current_rev}+1"
+        if doc is not None:
+            self.docs[ref.token] = doc.model_copy(update={"revision": new_rev})
+        updated: list[str] = []
+        if release_lines is not None:
+            updated.append("release")
+        if pr_lines is not None:
+            updated.append("pr")
+        if day_heading and day_lines is not None:
+            updated.append(f"day:{day_heading}")
+        self.doc_writebacks[f"scrum:{ref.token}"] = {
+            "kind": ref.kind,
+            "revision": new_rev,
+            "release_lines": release_lines,
+            "pr_lines": pr_lines,
+            "day_heading": day_heading,
+            "day_lines": day_lines,
+            "updated_sections": updated,
+        }
+        return {
+            "ok": True,
+            "conflict": False,
+            "kind": ref.kind,
+            "revision": new_rev,
+            "updated_sections": updated,
         }
 
 

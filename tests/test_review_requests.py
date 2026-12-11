@@ -453,10 +453,13 @@ async def test_a_fix_is_drafted_for_the_reviewer_and_opened_as_them(demo) -> Non
     publisher = h.service.a.publisher
     assert publisher is not None
     [pushed] = [p for p in publisher.published if p["branch"].startswith("am/fix-42-")]
+    assert pushed["push_to"] == "maria/widget"
     assert pushed["author"] == ("maria", "maria@users.noreply.github.com")
     assert pushed["base"] == pr.head_sha and "Signed-off-by: maria" in pushed["message"]
     [opened] = h.forge.writes_of("create_pr")
-    assert opened["base"] == pr.head_ref and opened["head"] == pushed["branch"]
+    assert (
+        opened["base"] == pr.head_ref and opened["head"] == f"maria:{pushed['branch']}"
+    )
     assert (
         opened["author"] == "maria"
         and opened["title"] == "test(loader): cover a batch of one"
@@ -868,12 +871,13 @@ async def test_a_merge_goes_as_a_pr_into_the_pr_when_its_fork_refuses_pushes(
     publisher = h.service.a.publisher
     assert publisher is not None
     [pushed] = publisher.published
+    assert pushed["push_to"] == "maria/widget"
     assert pushed["branch"].startswith("am/merge-42-")
     assert pushed["merge_sha"] == "d" * 40
     assert pushed["resolved"] == {"src/loader.py": "mine and theirs\n"}
     [opened] = h.forge.writes_of("create_pr")
     assert opened["repo"] == "alice/widget" and opened["base"] == pr.head_ref
-    assert opened["head"] == f"acme:{pushed['branch']}"
+    assert opened["head"] == f"maria:{pushed['branch']}"
 
 
 # -- labels the review suggests ----------------------------------------------------------
@@ -1793,6 +1797,7 @@ async def test_chat_change_opens_new_or_draft_pr_against_default_branch(
 
     assert publisher is not None
     [pushed] = publisher.published
+    assert pushed["push_to"] == "maria/widget"
     assert pushed["branch"] == f"am/pr-{action['id'][-6:]}"
     assert pushed["base"] == "d" * 40
     assert pushed["author"] == ("maria", "maria@users.noreply.github.com")
@@ -1800,7 +1805,7 @@ async def test_chat_change_opens_new_or_draft_pr_against_default_branch(
     [opened] = h.forge.writes_of("create_pr")
     assert opened["repo"] == REPO
     assert opened["base"] == "main"
-    assert opened["head"] == pushed["branch"]
+    assert opened["head"] == f"maria:{pushed['branch']}"
     assert opened["author"] == "maria"
     assert opened["title"] == "docs(skills): add write-doc skill"
     assert opened["draft"] is draft_pr
@@ -2073,9 +2078,10 @@ async def test_failed_fix_proposal_can_be_viewed_recovered_and_retried(demo) -> 
 
     publisher = await h.service.a.publisher_for_user("maria", None)  # type: ignore[misc]
     assert publisher is not None and len(publisher.published) == 1
-    assert publisher.published[0]["push_to"] == REPO
+    assert publisher.published[0]["push_to"] == "maria/widget"
     assert publisher.published[0]["branch"].startswith("am/fix-42-")
     [created] = h.forge.writes_of("create_pr")
     assert created["repo"] == "fork/widget"
+    assert created["head"] == f"maria:{publisher.published[0]['branch']}"
     done = await h.store.get_proposal(fix_proposal.id)
     assert done is not None and done.state == ProposalState.EXECUTED

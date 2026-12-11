@@ -27,7 +27,7 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-from ...domain.forges import check_repo, parse_person
+from ...domain.forges import RepoRef, check_repo, parse_person, parse_repo
 from ...domain.ports import ReviewCommentSpec
 from ...domain.snapshot import CommentRef
 from ...domain.visibility import PublicText
@@ -382,3 +382,19 @@ class GitLabWriter:
         return str(
             (data or {}).get("merge_commit_sha") or (data or {}).get("sha") or ""
         )
+
+    async def ensure_fork(self, repo: str) -> str:
+        """Return the authenticated user's fork of ``repo`` on GitLab."""
+        parsed = parse_repo(repo)
+        existing = await self._client.get(
+            f"/projects/{project_id(repo)}/forks", params={"owned": "true"}
+        )
+        if isinstance(existing, list) and existing:
+            path = str(existing[0].get("path_with_namespace") or "").strip()
+            if path:
+                return RepoRef(forge=parsed.forge, path=path).name
+        created = await self._client.post(f"/projects/{project_id(repo)}/fork", {})
+        path = str((created or {}).get("path_with_namespace") or "").strip()
+        if not path:
+            raise GitLabError(502, f"GitLab did not return a fork for {repo}", created)
+        return RepoRef(forge=parsed.forge, path=path).name

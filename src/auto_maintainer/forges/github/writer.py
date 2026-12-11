@@ -21,9 +21,11 @@ already gone succeeds, so retries are harmless.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Literal
 from urllib.parse import quote
 
+from ...domain.forges import RepoRef, parse_repo
 from ...domain.ports import ReviewCommentSpec
 from ...domain.snapshot import CommentRef
 from ...domain.visibility import PublicText
@@ -373,3 +375,26 @@ class GitHubWriter:
         if not data or not data.get("merged"):
             raise GitHubError(200, f"merging {repo}#{number} did not complete", data)
         return data["sha"]
+
+    async def ensure_fork(self, repo: str) -> str:
+        """Return the authenticated user's fork of ``repo`` (idempotent on GitHub)."""
+        parsed = parse_repo(repo)
+        data = await self._client.post(
+            f"/repos/{parsed.path}/forks",
+            repo=repo,
+            json={"default_branch_only": True},
+        )
+        full_name = str((data or {}).get("full_name") or "").strip()
+        if not full_name:
+            raise GitHubError(502, f"GitHub did not return a fork for {repo}", data)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 20.0
+        while True:
+            try:
+                await self._client.get(f"/repos/{full_name}", repo=repo)
+                break
+            except GitHubError as exc:
+                if exc.status != 404 or loop.time() >= deadline:
+                    raise
+                await asyncio.sleep(1.5)
+        return RepoRef(forge=parsed.forge, path=full_name).name

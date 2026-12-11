@@ -58,7 +58,7 @@ from ..domain.actions import (
 )
 from ..domain.approvals import approved_at_head
 from ..domain.diffs import commentable, fits
-from ..domain.forges import info_of
+from ..domain.forges import info_of, parse_repo
 from ..domain.ids import same_commit
 from ..domain.labs import LabProgress
 from ..domain.markers import parse_markers
@@ -1011,6 +1011,26 @@ async def _publish_fix(x: ExecContext, *args: Any, **kwargs: Any) -> str:
         raise NotWritten(f"push failed: {e}") from e
 
 
+async def _approver_fork(x: ExecContext, repo: str, approver: str) -> str:
+    """Resolve the approving person's personal fork of ``repo``.
+
+    Hard rule: never create a new branch on the main/upstream repository.
+    """
+    try:
+        fork_repo = await x.writer.ensure_fork(repo)
+    except Exception as exc:
+        raise NotWritten(
+            f"could not resolve {approver}'s personal fork of {repo} "
+            f"(creating branches on the main repository is forbidden): {exc}"
+        ) from exc
+    if not fork_repo or fork_repo.lower() == repo.lower():
+        raise NotWritten(
+            f"creating a new branch on the main repository ({repo}) is forbidden; "
+            f"please fork {repo} under your personal account first"
+        )
+    return fork_repo
+
+
 async def _pr_fix(
     x: ExecContext,
     action: Action,
@@ -1063,6 +1083,8 @@ async def _pr_fix(
             bare=True,
             also_mention=allowed,
         )
+        fork_repo = await _approver_fork(x, action.repo, approver)
+        fork_owner = parse_repo(fork_repo).namespace
         branch = f"am/pr-{action.id[-6:]}"
         sha = await _publish_fix(
             x,
@@ -1074,11 +1096,18 @@ async def _pr_fix(
             author=(approver, email),
             merge_sha=p.merge_sha,
             resolved=p.resolved,
+            push_to=fork_repo,
         )
         ref = await x.writer.create_pr(
-            action.repo, branch, base_ref, title, body, draft=p.draft
+            action.repo,
+            f"{fork_owner}:{branch}",
+            base_ref,
+            title,
+            body,
+            draft=p.draft,
         )
         return {
+            "fork": fork_repo,
             "branch": branch,
             "sha": sha,
             "pr": ref.id,
@@ -1095,7 +1124,6 @@ async def _pr_fix(
             (p.pr_title or "").strip() or pr.title,
             pr.body if p.pr_body is None else p.pr_body,
         )
-    owner = action.repo.split("/", 1)[0]
     head_repo = pr.head_repo or action.repo
     if p.target == "branch":
         if not same_commit(pr.head_sha, p.base_sha):
@@ -1103,6 +1131,7 @@ async def _pr_fix(
                 f"the PR moved from {p.base_sha[:7]} to {pr.head_sha[:7]} since this "
                 "was drafted; ask for it again"
             )
+        is_main_repo = head_repo.lower() == action.repo.lower()
         sha = await _publish_fix(
             x,
             action.repo,
@@ -1114,6 +1143,7 @@ async def _pr_fix(
             merge_sha=p.merge_sha,
             resolved=p.resolved,
             push_to=head_repo,
+            allow_create=not is_main_repo,
         )
         return {
             "pushed": f"{head_repo}:{pr.head_ref}",
@@ -1126,6 +1156,8 @@ async def _pr_fix(
     title = await x.public(
         action, profile, p.title, marker_kind="fix", pr=pr, bare=True
     )
+    fork_repo = await _approver_fork(x, action.repo, approver)
+    fork_owner = parse_repo(fork_repo).namespace
     branch = f"am/{'merge' if p.merge_ref else 'fix'}-{pr.number}-{action.id[-6:]}"
     sha = await _publish_fix(
         x,
@@ -1137,17 +1169,19 @@ async def _pr_fix(
         author=(approver, email),
         merge_sha=p.merge_sha,
         resolved=p.resolved,
+        push_to=fork_repo,
     )
-    same_repo = pr.head_repo in (None, "", action.repo)
+    same_fork = head_repo.lower() == fork_repo.lower()
     ref = await x.writer.create_pr(
-        action.repo if same_repo else str(pr.head_repo),
-        branch if same_repo else f"{owner}:{branch}",
+        head_repo,
+        branch if same_fork else f"{fork_owner}:{branch}",
         pr.head_ref,
         title,
         body,
         draft=p.draft,
     )
     return {
+        "fork": fork_repo,
         "branch": branch,
         "sha": sha,
         "pr": ref.id,
