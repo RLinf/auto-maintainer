@@ -55,7 +55,7 @@ from ..domain.scrum import (
     scrum_board_key,
 )
 from ..domain.secrets import redact_secrets
-from ..domain.snapshot import PrSnapshot, PrState, ReviewEventState
+from ..domain.snapshot import Mergeable, PrSnapshot, PrState, ReviewEventState
 from ..playbooks.dispatch_plan import load_digest_config
 from ..playbooks.mainline_sync import (
     DOC_CACHE_STATE,
@@ -297,13 +297,130 @@ async def _bootstrap_from_cache(
     return board
 
 
+_INTERNAL_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_MERGE_TODAY_TOKENS = ("merge today", "今日 merge", "今日合入", "ready to merge")
+_PENDING_DOC_TOKENS = ("pending", "排队", "未 ready", "待 review", "待评审")
+
+
+def _size_bucket(additions: int, deletions: int) -> str:
+    total = max(0, additions) + max(0, deletions)
+    if total < 50:
+        return "XS"
+    if total < 250:
+        return "S"
+    if total < 800:
+        return "M"
+    if total < 2500:
+        return "L"
+    return "XL"
+
+
+def _is_internal_pr(
+    pr: PrSnapshot | None,
+    internal_logins: set[str],
+    doc_status: str,
+) -> bool:
+    if "内部" in (doc_status or ""):
+        return True
+    if pr is None:
+        return False
+    if pr.author_association.upper() in _INTERNAL_ASSOCIATIONS:
+        return True
+    return bool(pr.author and pr.author.lower() in internal_logins)
+
+
+def _compute_pr_alerts(
+    pr: PrSnapshot | None,
+    *,
+    doc_status: str,
+    rstate: ReviewState,
+    ci_state: str,
+    merge_phase: str,
+    armed: bool,
+    has_conflict: bool,
+    idle_hours: float,
+) -> tuple[list[dict[str, str]], bool, bool]:
+    """Compare live GitHub status against Feishu Scrum table status to flag drift & blockers."""
+    alerts: list[dict[str, str]] = []
+    has_drift = False
+    needs_attention = False
+    if pr is None:
+        return alerts, has_drift, needs_attention
+
+    ds = (doc_status or "").strip().lower()
+    if pr.state == PrState.MERGED:
+        alerts.append(
+            {"code": "merged_in_table", "label": "GitHub 已合入", "tone": "ok"}
+        )
+        return alerts, True, False
+    if pr.state == PrState.CLOSED:
+        alerts.append(
+            {"code": "closed_in_table", "label": "GitHub 已关闭", "tone": "muted"}
+        )
+        return alerts, True, False
+
+    approved = rstate == ReviewState.UP_TO_DATE and any(
+        r.state == ReviewEventState.APPROVED for r in pr.reviews
+    )
+    wants_merge_today = any(tok in ds for tok in _MERGE_TODAY_TOKENS)
+    doc_is_pending = any(tok in ds for tok in _PENDING_DOC_TOKENS)
+    ci_failed = ci_state == "failed" or merge_phase == "failed"
+
+    if wants_merge_today and (ci_failed or has_conflict or pr.is_draft or not approved):
+        reason = (
+            "CI 失败"
+            if ci_failed
+            else "有冲突"
+            if has_conflict
+            else "仍为 Draft"
+            if pr.is_draft
+            else "尚未批准"
+        )
+        alerts.append(
+            {
+                "code": "merge_blocked",
+                "label": f"今日合入受阻·{reason}",
+                "tone": "bad",
+            }
+        )
+        has_drift = True
+        needs_attention = True
+    else:
+        if ci_failed:
+            alerts.append({"code": "ci_failed", "label": "CI 失败", "tone": "bad"})
+            needs_attention = True
+        if has_conflict:
+            alerts.append({"code": "conflicting", "label": "有冲突", "tone": "bad"})
+            needs_attention = True
+
+    if doc_is_pending and (approved or armed):
+        alerts.append(
+            {
+                "code": "ready_to_advance",
+                "label": "已入队可推进" if armed else "已批准可推进",
+                "tone": "accent",
+            }
+        )
+        has_drift = True
+
+    if idle_hours >= 72.0 and not armed:
+        days = int(idle_hours // 24)
+        alerts.append({"code": "stale", "label": f"{days}d 未更新", "tone": "warn"})
+        needs_attention = True
+
+    return alerts, has_drift, needs_attention
+
+
 async def _build_focus_prs(
     service: Service,
     repo: str,
     board: ScrumBoardState,
     roadmap: MainlineRoadmap | None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Build enriched focus PR rows for the Scrum ``# PR`` standup table + picker."""
+    *,
+    include_scores: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build enriched focus PR rows for the Scrum ``# PR`` planning table,
+    open PR picker, and unlisted high-priority PR suggestions."""
     now = service.a.clock.now()
     profile = await service.profiles.active(repo)
     open_prs = await service.store.list_snapshots(repo, open_only=True)
@@ -314,6 +431,11 @@ async def _build_focus_prs(
 
     alignments = await load_alignments(service.store, repo)
     cls_map = {c.number: c for c in await service.store.list_pr_classifications(repo)}
+    evaluations = (
+        {ev.number: ev for ev in await service.store.list_evaluations(repo)}
+        if include_scores
+        else {}
+    )
     assignees = await service.store.list_assignees(repo)
     by_pr: dict[int, list[dict[str, str]]] = {}
     for a in assignees:
@@ -324,6 +446,22 @@ async def _build_focus_prs(
     )
     own = await service.posted_as_people(repo)
     gate_label = profile.label_for("ci_gate") if profile else None
+
+    internal_logins: set[str] = set()
+    try:
+        internal_logins |= {
+            m.lower() for m in await service.governance.members_of(repo)
+        }
+    except Exception:
+        pass
+    try:
+        for dp in await service.store.list_member_dispatch(repo):
+            if dp.login:
+                internal_logins.add(dp.login.lower())
+    except Exception:
+        pass
+    if profile is not None:
+        internal_logins |= {m.lower() for m in profile.people.review_identities}
 
     tracked_map = {tp.number: tp for tp in board.tracked_prs}
     # Strictly align with the Scrum PR table (embedded Bitable or explicit tracked PRs)
@@ -362,6 +500,7 @@ async def _build_focus_prs(
         if pr is not None and pr.state != PrState.OPEN and tp is None:
             continue
         cls = cls_map.get(num)
+        ev = evaluations.get(num)
         ml_row = pr_mainline_row(
             num,
             roadmap,
@@ -399,14 +538,37 @@ async def _build_focus_prs(
 
         age_hours = (
             max(0.0, round((now - pr.created_at).total_seconds() / 3600.0, 1))
-            if pr is not None
+            if (pr is not None and pr.created_at is not None)
             else 0.0
         )
+        ref_time = (pr.updated_at or pr.created_at) if pr is not None else None
+        idle_hours = (
+            max(0.0, round((now - ref_time).total_seconds() / 3600.0, 1))
+            if ref_time is not None
+            else 0.0
+        )
+        has_conflict = bool(pr is not None and pr.mergeable == Mergeable.CONFLICTING)
+        doc_status = tp.doc_status if tp else ""
+        ci_state = cview.state if cview else ""
         status_label = (
-            _pr_status_label(pr, rstate, cview.state if cview else "", merge_phase)
+            _pr_status_label(pr, rstate, ci_state, merge_phase)
             if pr is not None
             else "未知"
         )
+        alerts, has_drift, needs_attention = _compute_pr_alerts(
+            pr,
+            doc_status=doc_status,
+            rstate=rstate,
+            ci_state=ci_state,
+            merge_phase=merge_phase,
+            armed=arm is not None,
+            has_conflict=has_conflict,
+            idle_hours=idle_hours,
+        )
+        additions = pr.additions if pr is not None else 0
+        deletions = pr.deletions if pr is not None else 0
+        files_count = len(pr.files) if pr is not None else 0
+        is_internal = _is_internal_pr(pr, internal_logins, doc_status)
         rows.append(
             {
                 "number": num,
@@ -421,6 +583,19 @@ async def _build_focus_prs(
                     if tp and tp.summary
                     else (pr.title if pr is not None else "")
                 ),
+                "ai_summary": (ev.summary or "").strip() if ev is not None else "",
+                "tier": ev.tier if ev is not None else None,
+                "priority_score": round(float(ev.total), 1) if ev is not None else None,
+                "matched_goals": list(ev.matched_goals) if ev is not None else [],
+                "is_internal": is_internal,
+                "author_association": pr.author_association if pr is not None else "",
+                "additions": additions,
+                "deletions": deletions,
+                "files_count": files_count,
+                "size_bucket": _size_bucket(additions, deletions)
+                if (additions or deletions)
+                else "",
+                "has_conflict": has_conflict,
                 "url": pr.url
                 if pr is not None
                 else f"https://github.com/{repo}/pull/{num}",
@@ -428,21 +603,25 @@ async def _build_focus_prs(
                 "state": str(pr.state) if pr is not None else "open",
                 "is_draft": pr.is_draft if pr is not None else False,
                 "age_hours": age_hours,
+                "idle_hours": idle_hours,
                 "review_state": str(rstate),
-                "ci_state": cview.state if cview else "",
+                "ci_state": ci_state,
                 "armed": arm is not None,
                 "merge_phase": merge_phase,
                 "status_label": status_label,
-                "doc_status": tp.doc_status if tp else "",
+                "doc_status": doc_status,
                 "owner_text": tp.owner_text if tp else "",
                 "reviewer_text": tp.reviewer_text if tp else "",
-                "score_text": tp.score_text if tp else "",
+                "score_text": (tp.score_text if tp else "") if include_scores else "",
                 "assignees": by_pr.get(num, []),
                 "mainline": ml_row,
                 "tracked": tp is not None,
                 "note": tp.note if tp else "",
                 "priority_tag": tp.priority_tag if tp else "",
                 "dirty": bool(tp and tp.dirty),
+                "alerts": alerts,
+                "has_drift": has_drift,
+                "needs_attention": needs_attention,
             }
         )
 
@@ -458,11 +637,76 @@ async def _build_focus_prs(
                 -int(r["number"]),
             )
         )
+
+    # Identify unlisted open PRs that are P0, on a mainline critical path, or armed for merge,
+    # so maintainers can spot planning gaps without polluting the 1:1 Scrum PR table.
+    unlisted_candidates: list[
+        tuple[tuple[int, int, int, float, int], dict[str, Any]]
+    ] = []
+    for pr in open_prs:
+        if pr.number in seen or pr.is_draft:
+            continue
+        ev = evaluations.get(pr.number)
+        cls = cls_map.get(pr.number)
+        ml_row = pr_mainline_row(
+            pr.number,
+            roadmap,
+            alignments,
+            category_id=cls.effective_category if cls else None,
+            topic_id=cls.effective_topic if cls else None,
+        )
+        is_armed = pr.number in arms
+        is_p0 = bool(ev is not None and ev.tier == "P0")
+        is_crit = bool(
+            ml_row is not None and ml_row.get("alignment") == "critical_path"
+        )
+        if not (is_armed or is_p0 or is_crit):
+            continue
+        reasons: list[str] = []
+        if is_armed:
+            reasons.append("已入合并队列")
+        if is_p0:
+            reasons.append("P0 高优")
+        if is_crit:
+            reasons.append("主线核心路径")
+        age_hours = (
+            max(0.0, round((now - pr.created_at).total_seconds() / 3600.0, 1))
+            if pr.created_at is not None
+            else 0.0
+        )
+        unlisted_candidates.append(
+            (
+                (
+                    0 if is_armed else 1,
+                    0 if is_p0 else 1,
+                    0 if is_crit else 1,
+                    -(float(ev.total) if ev is not None else 0.0),
+                    -pr.number,
+                ),
+                {
+                    "number": pr.number,
+                    "title": pr.title,
+                    "ai_summary": (ev.summary or "").strip() if ev is not None else "",
+                    "author": pr.author,
+                    "is_internal": _is_internal_pr(pr, internal_logins, ""),
+                    "tier": ev.tier if ev is not None else None,
+                    "priority_score": round(float(ev.total), 1)
+                    if ev is not None
+                    else None,
+                    "mainline": ml_row,
+                    "age_hours": age_hours,
+                    "reasons": reasons,
+                },
+            )
+        )
+    unlisted_candidates.sort(key=lambda item: item[0])
+    unlisted_high_prio = [item[1] for item in unlisted_candidates[:12]]
+
     picker = [
         {"number": p.number, "title": p.title, "author": p.author}
         for p in sorted(open_prs, key=lambda x: -x.number)
     ]
-    return rows, picker
+    return rows, picker, unlisted_high_prio
 
 
 def _pr_status_label(
@@ -588,7 +832,7 @@ async def _push_scrum_to_feishu(
                         }
                     )
         else:
-            focus_prs, _ = await _build_focus_prs(service, repo, board, roadmap)
+            focus_prs, _, _ = await _build_focus_prs(service, repo, board, roadmap)
             chosen = [r for r in focus_prs if r["tracked"] or r["state"] == "open"][:25]
             pr_payload = [
                 {
@@ -721,8 +965,11 @@ def build_router() -> APIRouter:
             )
         ) or today
         day = board.days.get(selected) or ScrumDay(date=selected)
-        focus_prs, open_prs_picker = await _build_focus_prs(
-            service, repo, board, roadmap
+        acc = await access_of(service, user, repo)
+        can_edit = acc.can(Grant.PROPOSE)
+        can_see_scores = acc.can(Grant.SEE_SCORES)
+        focus_prs, open_prs_picker, unlisted_high_prio = await _build_focus_prs(
+            service, repo, board, roadmap, include_scores=can_see_scores
         )
         _, _, _, members = await _member_maps(service, repo)
 
@@ -752,8 +999,6 @@ def build_router() -> APIRouter:
             if service.a.feishu is not None
             else {"app_configured": False, "webhook_configured": False}
         )
-        acc = await access_of(service, user, repo)
-        can_edit = acc.can(Grant.PROPOSE)
 
         return {
             "repo": repo,
@@ -767,6 +1012,7 @@ def build_router() -> APIRouter:
             if board.embedded_bitable
             else None,
             "focus_prs": focus_prs,
+            "unlisted_high_prio": unlisted_high_prio,
             "open_prs_picker": open_prs_picker,
             "members": members,
             "auto_sync_feishu": board.auto_sync_feishu,
@@ -782,6 +1028,7 @@ def build_router() -> APIRouter:
             if board.last_synced_at
             else None,
             "can_edit": can_edit,
+            "can_see_scores": can_see_scores,
         }
 
     @r.put("/repos/{repo:path}/scrum/day/{date}")

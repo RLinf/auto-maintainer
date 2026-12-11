@@ -20,6 +20,7 @@ import {
   type ScrumFocusPr,
   type ScrumPushResult,
   type ScrumTrackedPr,
+  type ScrumUnlistedPr,
 } from "./api";
 import { Person } from "./avatar";
 import { ErrorBox, prPath, Section, useAct, When } from "./components";
@@ -304,6 +305,13 @@ export function ScrumBoardTab({
   const [feishuDirty, setFeishuDirty] = useState(false);
   const [conflictInfo, setConflictInfo] = useState<ScrumPushResult | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [originFilter, setOriginFilter] = useState<"all" | "internal" | "external">("all");
+  const [tierFilter, setTierFilter] = useState<string>("all");
+  const [alignFilter, setAlignFilter] = useState<string>("all");
+  const [quickLens, setQuickLens] = useState<"none" | "drift" | "high_impact" | "attention">("none");
+  const [sortMode, setSortMode] = useState<"doc" | "priority" | "mainline" | "alerts" | "age">("doc");
+  const [showUnlisted, setShowUnlisted] = useState<boolean>(false);
+  const [expandedSummaries, setExpandedSummaries] = useState<Record<number, boolean>>({});
   const [openOnly, setOpenOnly] = useState<boolean>(false);
   const [prSearch, setPrSearch] = useState<string>("");
   const [mlFilter, setMlFilter] = useState<string>("all");
@@ -505,12 +513,48 @@ export function ScrumBoardTab({
     [focusPrs],
   );
 
-  // Filtered focus PRs (aligned 1:1 with the Scrum PR table)
+  const unlistedHighPrio = data?.unlisted_high_prio ?? [];
+
+  const planningStats = useMemo(() => {
+    let drift = 0;
+    let highImpact = 0;
+    let attention = 0;
+    let internal = 0;
+    let external = 0;
+    for (const p of focusPrs) {
+      if (p.has_drift) drift += 1;
+      if (p.tier === "P0" || p.mainline?.alignment === "critical_path") highImpact += 1;
+      if (p.needs_attention) attention += 1;
+      if (p.is_internal) internal += 1;
+      else external += 1;
+    }
+    return { drift, highImpact, attention, internal, external };
+  }, [focusPrs]);
+
+  // Filtered & sorted focus PRs (aligned 1:1 with the Scrum PR table, enriched for planning)
   const filteredPrs = useMemo(() => {
     const q = prSearch.trim().toLowerCase();
-    return focusPrs.filter((p) => {
+    const matched = focusPrs.filter((p) => {
       if (openOnly && p.state !== "open") return false;
       if (statusFilter !== "all" && (p.doc_status ?? "").trim() !== statusFilter) return false;
+      if (originFilter === "internal" && !p.is_internal) return false;
+      if (originFilter === "external" && p.is_internal) return false;
+      if (tierFilter !== "all") {
+        if (tierFilter === "unscored" && p.tier) return false;
+        if (tierFilter !== "unscored" && (p.tier ?? "") !== tierFilter) return false;
+      }
+      if (alignFilter !== "all") {
+        const al = p.mainline?.alignment ?? "off_track";
+        if (alignFilter !== al) return false;
+      }
+      if (quickLens === "drift" && !p.has_drift) return false;
+      if (
+        quickLens === "high_impact" &&
+        !(p.tier === "P0" || p.mainline?.alignment === "critical_path")
+      ) {
+        return false;
+      }
+      if (quickLens === "attention" && !p.needs_attention) return false;
       if (mlFilter !== "all") {
         if (mlFilter === "unlinked" && p.mainline !== null) return false;
         if (mlFilter !== "unlinked" && p.mainline?.mainline_id !== mlFilter) return false;
@@ -520,13 +564,16 @@ export function ScrumBoardTab({
           `#${p.number}`,
           String(p.number),
           p.summary ?? "",
+          p.ai_summary ?? "",
           p.title,
+          p.tier ?? "",
           p.doc_status ?? "",
           p.owner_text ?? "",
           p.reviewer_text ?? "",
           p.author,
           p.note ?? "",
           p.mainline?.mainline_title ?? "",
+          p.mainline?.deliverable_title ?? "",
         ]
           .join(" ")
           .toLowerCase();
@@ -534,7 +581,52 @@ export function ScrumBoardTab({
       }
       return true;
     });
-  }, [focusPrs, openOnly, statusFilter, mlFilter, prSearch]);
+
+    if (sortMode === "doc") return matched;
+    const tierRank = (tier?: string | null) =>
+      tier === "P0" ? 0 : tier === "P1" ? 1 : tier === "P2" ? 2 : tier === "P3" ? 3 : 4;
+    const alignRank = (al?: string) =>
+      al === "critical_path" ? 0 : al === "on_track" ? 1 : 2;
+
+    return [...matched].sort((a, b) => {
+      if (sortMode === "priority") {
+        return (
+          tierRank(a.tier) - tierRank(b.tier) ||
+          (b.priority_score ?? -1) - (a.priority_score ?? -1) ||
+          alignRank(a.mainline?.alignment) - alignRank(b.mainline?.alignment) ||
+          b.number - a.number
+        );
+      }
+      if (sortMode === "mainline") {
+        return (
+          alignRank(a.mainline?.alignment) - alignRank(b.mainline?.alignment) ||
+          tierRank(a.tier) - tierRank(b.tier) ||
+          (a.mainline?.mainline_title ?? "zzz").localeCompare(b.mainline?.mainline_title ?? "zzz") ||
+          b.number - a.number
+        );
+      }
+      if (sortMode === "alerts") {
+        const scoreA = (a.has_drift ? 0 : 2) + (a.needs_attention ? 0 : 1);
+        const scoreB = (b.has_drift ? 0 : 2) + (b.needs_attention ? 0 : 1);
+        return scoreA - scoreB || tierRank(a.tier) - tierRank(b.tier) || b.age_hours - a.age_hours;
+      }
+      if (sortMode === "age") {
+        return b.age_hours - a.age_hours;
+      }
+      return 0;
+    });
+  }, [
+    focusPrs,
+    openOnly,
+    statusFilter,
+    originFilter,
+    tierFilter,
+    alignFilter,
+    quickLens,
+    mlFilter,
+    prSearch,
+    sortMode,
+  ]);
 
   // Group Scrum entries by mainline (preserving roadmap order first)
   const groupedEntries = useMemo(() => {
@@ -725,6 +817,32 @@ export function ScrumBoardTab({
     } else {
       setAddPrNum("");
     }
+  };
+
+  const handleAddUnlistedPr = (u: ScrumUnlistedPr) => {
+    if (data.tracked_prs.some((tp) => tp.number === u.number)) return;
+    saveTrackedPrs.mutate(
+      [
+        {
+          number: u.number,
+          summary: u.title,
+          doc_status: statusOptions[0] || "",
+          owner_text: u.author,
+          reviewer_text: "",
+          score_text: u.priority_score !== null ? String(Math.round(u.priority_score)) : "",
+          note: "",
+          priority_tag: u.tier || "",
+          pinned: true,
+        },
+        ...data.tracked_prs,
+      ],
+      {
+        onSuccess: () => {
+          toast({ title: `#${u.number} ${t("Add to table")}`, icon: "check" });
+          scheduleAutoPush(activeDate);
+        },
+      },
+    );
   };
 
   // Scrum entry operations
@@ -1010,7 +1128,122 @@ export function ScrumBoardTab({
           ) : undefined
         }
       >
-        {/* Filter & Search Bar */}
+        {/* Planning Pulse Strip: auto-maintainer unique intelligence for 3-second decisions */}
+        <div className="scrum-pulse-strip">
+          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <button
+              type="button"
+              className={`scrum-pulse-pill${quickLens === "drift" ? " is-active" : ""}${planningStats.drift > 0 ? " has-signal tone-accent" : ""}`}
+              onClick={() => setQuickLens(quickLens === "drift" ? "none" : "drift")}
+            >
+              <span>⚡ {t("Status drift")}</span>
+              <strong className="num">{planningStats.drift}</strong>
+            </button>
+            <button
+              type="button"
+              className={`scrum-pulse-pill${quickLens === "high_impact" ? " is-active" : ""}${planningStats.highImpact > 0 ? " has-signal tone-bad" : ""}`}
+              onClick={() => setQuickLens(quickLens === "high_impact" ? "none" : "high_impact")}
+            >
+              <span>🔥 {t("P0 / Critical path")}</span>
+              <strong className="num">{planningStats.highImpact}</strong>
+            </button>
+            <button
+              type="button"
+              className={`scrum-pulse-pill${quickLens === "attention" ? " is-active" : ""}${planningStats.attention > 0 ? " has-signal tone-warn" : ""}`}
+              onClick={() => setQuickLens(quickLens === "attention" ? "none" : "attention")}
+            >
+              <span>🚧 {t("Blockers & stale")}</span>
+              <strong className="num">{planningStats.attention}</strong>
+            </button>
+
+            <div className="scrum-seg-switch" role="group" aria-label={t("All origins")}>
+              <button
+                type="button"
+                className={originFilter === "all" ? "on" : ""}
+                onClick={() => setOriginFilter("all")}
+              >
+                {t("All origins")}
+              </button>
+              <button
+                type="button"
+                className={originFilter === "internal" ? "on" : ""}
+                onClick={() => setOriginFilter("internal")}
+              >
+                {t("Internal")} <span className="num">{planningStats.internal}</span>
+              </button>
+              <button
+                type="button"
+                className={originFilter === "external" ? "on" : ""}
+                onClick={() => setOriginFilter("external")}
+              >
+                {t("External")} <span className="num">{planningStats.external}</span>
+              </button>
+            </div>
+          </div>
+
+          {unlistedHighPrio.length > 0 && (
+            <button
+              type="button"
+              className={`scrum-unlisted-toggle${showUnlisted ? " is-open" : ""}`}
+              onClick={() => setShowUnlisted((v) => !v)}
+            >
+              <span>💡 +{unlistedHighPrio.length} {t("unlisted high-priority PRs")}</span>
+              <Icon name={showUnlisted ? "chevronDown" : "chevronRight"} size={12} />
+            </button>
+          )}
+        </div>
+
+        {/* Collapsible Unlisted High-Priority PRs Drawer (keeps main table 1:1 clean!) */}
+        {showUnlisted && unlistedHighPrio.length > 0 && (
+          <div className="scrum-unlisted-drawer">
+            <div className="small muted" style={{ marginBottom: 6 }}>
+              {t("High-priority / critical-path Open PRs not yet in your Scrum table")}
+            </div>
+            <div className="stack" style={{ gap: 6 }}>
+              {unlistedHighPrio.map((u) => (
+                <div key={u.number} className="scrum-unlisted-item">
+                  <div className="stack tax-grow" style={{ gap: 2, minWidth: 0 }}>
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                      <Link to={prPath(repo, u.number)} className="scrum-pr-num-link">
+                        <strong>#{u.number}</strong>
+                      </Link>
+                      {u.tier && (
+                        <span className={`scrum-tier-badge tier-${u.tier.toLowerCase()}`}>
+                          {u.tier}
+                          {u.priority_score !== null ? ` · ${Math.round(u.priority_score)}` : ""}
+                        </span>
+                      )}
+                      <span className={`scrum-origin-tag ${u.is_internal ? "is-internal" : "is-external"}`}>
+                        {u.is_internal ? t("Internal") : t("External")}
+                      </span>
+                      {u.reasons.map((r) => (
+                        <span key={r} className="pill small status-warn">{r}</span>
+                      ))}
+                      <Link to={prPath(repo, u.number)} className="scrum-pr-link">
+                        {u.title}
+                      </Link>
+                    </div>
+                    {u.ai_summary && (
+                      <div className="small muted scrum-unlisted-summary">{u.ai_summary}</div>
+                    )}
+                  </div>
+                  {data.can_edit && (
+                    <button
+                      type="button"
+                      className="sm"
+                      onClick={() => handleAddUnlistedPr(u)}
+                    >
+                      <Icon name="plus" size={12} />
+                      {t("Add to table")}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Filter, Sort & Search Bar */}
         <div className="scrum-table-toolbar">
           <div className="row" style={{ gap: 5, flexWrap: "wrap", alignItems: "center" }}>
             <button
@@ -1037,22 +1270,32 @@ export function ScrumBoardTab({
             })}
           </div>
 
-          <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <input
-              type="search"
-              className="scrum-table-search"
-              value={prSearch}
-              onChange={(e) => setPrSearch(e.target.value)}
-              placeholder={t("Search PR #, summary, owner, comments…")}
-            />
-            <label className="row small muted" style={{ gap: 4, cursor: "pointer", whiteSpace: "nowrap" }}>
-              <input
-                type="checkbox"
-                checked={openOnly}
-                onChange={(e) => setOpenOnly(e.target.checked)}
-              />
-              <span>{t("Open only")}</span>
-            </label>
+          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {data.can_see_scores !== false && (
+              <select
+                className="scrum-inline-select"
+                value={tierFilter}
+                onChange={(e) => setTierFilter(e.target.value)}
+                aria-label={t("All priorities")}
+              >
+                <option value="all">{t("All priorities")}</option>
+                <option value="P0">P0</option>
+                <option value="P1">P1</option>
+                <option value="P2">P2</option>
+                <option value="P3">P3</option>
+              </select>
+            )}
+            <select
+              className="scrum-inline-select"
+              value={alignFilter}
+              onChange={(e) => setAlignFilter(e.target.value)}
+              aria-label={t("All alignments")}
+            >
+              <option value="all">{t("All alignments")}</option>
+              <option value="critical_path">★ {t("Critical path")}</option>
+              <option value="on_track">{t("On track")}</option>
+              <option value="off_track">{t("Off track / unlinked")}</option>
+            </select>
             {mainlines.length > 0 && (
               <select
                 className="scrum-inline-select"
@@ -1068,6 +1311,32 @@ export function ScrumBoardTab({
                 <option value="unlinked">{t("Unlinked")}</option>
               </select>
             )}
+            <select
+              className="scrum-inline-select"
+              value={sortMode}
+              onChange={(e) => setSortMode(e.target.value as typeof sortMode)}
+            >
+              <option value="doc">{t("Feishu order")}</option>
+              <option value="priority">{t("Sort: Priority")}</option>
+              <option value="mainline">{t("Sort: Mainline")}</option>
+              <option value="alerts">{t("Sort: Alerts first")}</option>
+              <option value="age">{t("Sort: Oldest first")}</option>
+            </select>
+            <label className="row small muted" style={{ gap: 4, cursor: "pointer", whiteSpace: "nowrap" }}>
+              <input
+                type="checkbox"
+                checked={openOnly}
+                onChange={(e) => setOpenOnly(e.target.checked)}
+              />
+              <span>{t("Open only")}</span>
+            </label>
+            <input
+              type="search"
+              className="scrum-table-search"
+              value={prSearch}
+              onChange={(e) => setPrSearch(e.target.value)}
+              placeholder={t("Search PR #, summary, owner, comments…")}
+            />
           </div>
         </div>
 
@@ -1080,12 +1349,12 @@ export function ScrumBoardTab({
             <table className="scrum-pr-table">
               <thead>
                 <tr>
-                  <th style={{ width: 120 }}>PR</th>
-                  <th style={{ minWidth: 220 }}>{t("PR Summary")}</th>
-                  <th style={{ width: 158 }}>{t("Doc Status")}</th>
-                  <th style={{ width: 170 }}>{t("Owner / Reviewer")}</th>
-                  <th style={{ minWidth: 260 }}>{t("Progress Comments")}</th>
-                  {data.can_edit && <th style={{ width: 34 }} aria-label={t("Actions")} />}
+                  <th style={{ width: 158 }}>{t("PR & Priority")}</th>
+                  <th style={{ minWidth: 300 }}>{t("Title, AI Summary & Mainline")}</th>
+                  <th style={{ width: 148 }}>{t("Doc Status")}</th>
+                  <th style={{ width: 164 }}>{t("Owner / Reviewer")}</th>
+                  <th style={{ minWidth: 230 }}>{t("Progress Comments")}</th>
+                  {data.can_edit && <th style={{ width: 32 }} aria-label={t("Actions")} />}
                 </tr>
               </thead>
               <tbody>
@@ -1096,6 +1365,10 @@ export function ScrumBoardTab({
                     pr={pr}
                     canEdit={data.can_edit}
                     statusOptions={statusOptions}
+                    summaryExpanded={!!expandedSummaries[pr.number]}
+                    onToggleSummary={() =>
+                      setExpandedSummaries((prev) => ({ ...prev, [pr.number]: !prev[pr.number] }))
+                    }
                     isEditingNote={editingNotePr === pr.number}
                     noteDraft={noteDraft}
                     onStartEditNote={() => {
@@ -1462,6 +1735,8 @@ function ScrumPrTableRow({
   pr,
   canEdit,
   statusOptions,
+  summaryExpanded,
+  onToggleSummary,
   isEditingNote,
   noteDraft,
   onStartEditNote,
@@ -1483,6 +1758,8 @@ function ScrumPrTableRow({
   pr: ScrumFocusPr;
   canEdit: boolean;
   statusOptions: string[];
+  summaryExpanded: boolean;
+  onToggleSummary: () => void;
   isEditingNote: boolean;
   noteDraft: string;
   onStartEditNote: () => void;
@@ -1516,57 +1793,141 @@ function ScrumPrTableRow({
   const opts = currentStatus && !statusOptions.includes(currentStatus)
     ? [currentStatus, ...statusOptions]
     : statusOptions;
-  const displaySummary = (pr.summary ?? "").trim() || pr.title;
-  const hasSeparateTitle = !!(pr.summary && pr.title && pr.summary.trim() !== pr.title.trim() && pr.title !== `PR #${pr.number}`);
+
+  // Prefer real GitHub PR title as headline, and real AI summary (or distinct Feishu summary) below it.
+  const headline =
+    pr.title && pr.title !== `PR #${pr.number}`
+      ? pr.title
+      : (pr.summary ?? "").trim() || pr.title;
+  const aiSummary = (pr.ai_summary ?? "").trim();
+  const docSummary = (pr.summary ?? "").trim();
+  const secondarySummary =
+    aiSummary || (docSummary && docSummary !== headline ? docSummary : "");
+  const isLongSummary = secondarySummary.length > 105;
+
   const ownerDisplay = (pr.owner_text ?? "").trim() || pr.author;
   const reviewerDisplay =
     (pr.reviewer_text ?? "").trim() || pr.assignees.map((a) => a.login).join(", ");
+  const alerts = pr.alerts ?? [];
+  const diffTooltip =
+    pr.additions || pr.deletions
+      ? `+${pr.additions ?? 0} / -${pr.deletions ?? 0}${pr.files_count ? ` · ${pr.files_count} files` : ""}`
+      : undefined;
 
   return (
-    <tr className={`scrum-pr-tr${pr.dirty ? " is-dirty" : ""}${pr.state !== "open" ? " is-closed" : ""}`}>
-      {/* Col 1: PR # + Live GitHub status */}
+    <tr
+      className={`scrum-pr-tr${pr.dirty ? " is-dirty" : ""}${pr.state !== "open" ? " is-closed" : ""}${pr.has_drift ? " has-drift" : ""}`}
+    >
+      {/* Col 1: PR # + Priority Tier + Internal/External + GitHub Live + Drift Alerts */}
       <td className="scrum-td-pr">
-        <div className="stack" style={{ gap: 4 }}>
-          <div className="row" style={{ gap: 5, alignItems: "center" }}>
+        <div className="stack" style={{ gap: 5 }}>
+          <div className="row" style={{ gap: 5, alignItems: "center", flexWrap: "wrap" }}>
             <Link to={prPath(repo, pr.number)} className="scrum-pr-num-link">
               <strong>#{pr.number}</strong>
             </Link>
+            {pr.tier ? (
+              <span
+                className={`scrum-tier-badge tier-${pr.tier.toLowerCase()}`}
+                title={
+                  pr.priority_score !== null && pr.priority_score !== undefined
+                    ? `Score: ${pr.priority_score}`
+                    : undefined
+                }
+              >
+                {pr.tier}
+                {pr.priority_score !== null && pr.priority_score !== undefined
+                  ? `·${Math.round(pr.priority_score)}`
+                  : ""}
+              </span>
+            ) : pr.score_text ? (
+              <span className="scrum-tier-badge tier-muted">{pr.score_text}</span>
+            ) : null}
+            <span
+              className={`scrum-origin-tag ${pr.is_internal ? "is-internal" : "is-external"}`}
+              title={pr.author_association || undefined}
+            >
+              {pr.is_internal ? t("Internal") : t("External")}
+            </span>
             {pr.dirty && (
               <span className="scrum-dirty-dot" title={t("Pending Feishu sync")} />
             )}
+          </div>
+
+          <div className="row" style={{ gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+            <span className={`pill small ${liveCls}`}>{pr.status_label}</span>
             {pr.age_hours > 0 && (
               <span className="small muted num">{fmtAge(pr.age_hours)}</span>
             )}
           </div>
-          <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
-            <span className={`pill small ${liveCls}`}>{pr.status_label}</span>
-          </div>
+
+          {alerts.length > 0 && (
+            <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+              {alerts.slice(0, 2).map((al) => (
+                <span key={al.code} className={`scrum-alert-chip tone-${al.tone}`}>
+                  {al.label}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       </td>
 
-      {/* Col 2: PR Summary + Mainline + Score */}
+      {/* Col 2: Title + Diff Size + AI Core Summary + Mainline & Relevance */}
       <td className="scrum-td-summary">
         <div className="stack" style={{ gap: 4 }}>
-          <Link
-            to={prPath(repo, pr.number)}
-            className="scrum-pr-link"
-            title={hasSeparateTitle ? pr.title : undefined}
-          >
-            {displaySummary}
-          </Link>
-          {(pr.mainline || pr.score_text) && (
-            <div className="row" style={{ gap: 5, flexWrap: "wrap", alignItems: "center" }}>
-              {pr.mainline && (
+          <div className="row" style={{ gap: 6, alignItems: "baseline" }}>
+            <Link to={prPath(repo, pr.number)} className="scrum-pr-link">
+              {headline}
+            </Link>
+            {pr.size_bucket && (
+              <span
+                className={`scrum-size-tag size-${pr.size_bucket.toLowerCase()}`}
+                title={diffTooltip}
+              >
+                {pr.size_bucket}
+              </span>
+            )}
+          </div>
+
+          {secondarySummary && (
+            <div
+              className={`scrum-ai-summary${summaryExpanded ? " is-expanded" : ""}${isLongSummary ? " is-clickable" : ""}`}
+              onClick={isLongSummary ? onToggleSummary : undefined}
+              title={isLongSummary && !summaryExpanded ? secondarySummary : undefined}
+            >
+              {secondarySummary}
+            </div>
+          )}
+
+          <div className="row" style={{ gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+            {pr.mainline ? (
+              <>
                 <span className={`cat-pill compact cat-${pr.mainline.mainline_color}`}>
                   <span className="cat-dot" aria-hidden="true" />
                   <span>{pr.mainline.mainline_title}</span>
                 </span>
-              )}
-              {pr.score_text && (
-                <span className="pill small muted num">{pr.score_text}</span>
-              )}
-            </div>
-          )}
+                <span
+                  className={`scrum-align-tag align-${pr.mainline.alignment}`}
+                  title={pr.mainline.reason || undefined}
+                >
+                  {pr.mainline.alignment === "critical_path"
+                    ? `★ ${t("Critical path")}`
+                    : pr.mainline.alignment === "on_track"
+                      ? t("On track")
+                      : t("Off track / unlinked")}
+                </span>
+                {pr.mainline.deliverable_title && (
+                  <span className="small muted scrum-deliv-tag">
+                    · {pr.mainline.deliverable_title}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="scrum-align-tag align-off_track">
+                {t("Off track / unlinked")}
+              </span>
+            )}
+          </div>
         </div>
       </td>
 
@@ -1639,8 +2000,10 @@ function ScrumPrTableRow({
             </div>
             <div className="scrum-person-line">
               <span className="scrum-role-tag">R</span>
-              <span className={`scrum-person-val${reviewerDisplay ? "" : " muted"}`}>
-                {reviewerDisplay || "—"}
+              <span
+                className={`scrum-person-val${reviewerDisplay ? "" : pr.state === "open" ? " is-unassigned" : " muted"}`}
+              >
+                {reviewerDisplay || (pr.state === "open" ? t("Unassigned") : "—")}
               </span>
             </div>
           </div>

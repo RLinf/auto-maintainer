@@ -34,13 +34,14 @@ from auto_maintainer.domain.mainlines import (
     dump_mainlines_yaml,
 )
 from auto_maintainer.domain.permissions import Permission
+from auto_maintainer.domain.scoring import Evaluation
 from auto_maintainer.domain.scrum import (
     format_feishu_date_heading,
     parse_embedded_bitable_for_repo,
     parse_feishu_scrum_markdown,
     render_feishu_scrum_day_lines,
 )
-from auto_maintainer.domain.snapshot import PrState, Review, ReviewEventState
+from auto_maintainer.domain.snapshot import Mergeable, PrState, Review, ReviewEventState
 from auto_maintainer.notify.feishu import docx_blocks_to_markdown
 from auto_maintainer.playbooks.mainline_sync import DOC_CACHE_STATE
 from auto_maintainer.profiles.knowledge import mainlines_path
@@ -602,5 +603,140 @@ async def test_scrum_board_aligns_with_embedded_bitable_and_writes_back(
             # Verify # PR Docx section was untouched (pr_lines=None)
             wb = h.feishu.doc_writebacks["scrum:Z8U3wQrOeiRmB4kYEV2c1CqGnub"]
             assert wb["pr_lines"] is None
+    finally:
+        await h.close()
+
+
+async def test_scrum_table_enriches_planning_signals_and_unlisted_high_prio(
+    tmp_path: Path,
+) -> None:
+    h = await Harness.create(tmp_path)
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+
+        roadmap = MainlineRoadmap(
+            mainlines=[
+                Mainline(
+                    id="ml_vla",
+                    title="VLA 训练主线",
+                    priority="P0",
+                    deliverables=[
+                        MainlineDeliverable(
+                            id="d1", title="RMBench SFT", linked_prs=[101, 202]
+                        )
+                    ],
+                )
+            ]
+        )
+        h.memory.files[mainlines_path(REPO)] = dump_mainlines_yaml(roadmap)
+
+        # Seed #101 (internal, conflicting, marked Merge Today in Scrum table)
+        # Seed #102 (external contributor, in Scrum table)
+        # Seed #202 (open P0 on critical path, NOT in Scrum table -> surfaces in unlisted_high_prio)
+        await h.service.store.save_snapshot(
+            make_pr(
+                number=101,
+                title="feat(embodiment): support RMBench SFT",
+                author="bob",
+                author_association="COLLABORATOR",
+                additions=900,
+                deletions=120,
+                mergeable=Mergeable.CONFLICTING,
+            )
+        )
+        await h.service.store.save_snapshot(
+            make_pr(
+                number=102,
+                title="docs: fix typo",
+                author="community_dev",
+                author_association="CONTRIBUTOR",
+                additions=12,
+                deletions=4,
+            )
+        )
+        await h.service.store.save_snapshot(
+            make_pr(
+                number=202,
+                title="fix(core): unblock distributed rollout crash",
+                author="maria",
+                author_association="OWNER",
+                additions=180,
+                deletions=40,
+            )
+        )
+        await h.service.store.save_evaluation(
+            Evaluation(
+                repo=REPO,
+                number=101,
+                title="feat(embodiment): support RMBench SFT",
+                total=78.5,
+                tier="P1",
+                summary="为 OpenPI 新增 RMBench SFT 训练与闭环评测流水线，补齐数据集转换脚本。",
+            )
+        )
+        await h.service.store.save_evaluation(
+            Evaluation(
+                repo=REPO,
+                number=202,
+                title="fix(core): unblock distributed rollout crash",
+                total=92.0,
+                tier="P0",
+                summary="修复多机 rollout 死锁问题，解除 v0.5 发布阻塞。",
+            )
+        )
+
+        async with _client(h, tmp_path, "maria") as c:
+            # Pin #101 (Merge Today) and #102 (Pending Review) into the Scrum table
+            await c.put(
+                f"/api/repos/{REPO}/scrum/tracked-prs",
+                json={
+                    "tracked_prs": [
+                        {
+                            "number": 101,
+                            "doc_status": "Merge Today",
+                            "note": "今日重点推进合入",
+                            "priority_tag": "",
+                            "pinned": True,
+                        },
+                        {
+                            "number": 102,
+                            "doc_status": "Pending Review",
+                            "note": "",
+                            "priority_tag": "",
+                            "pinned": True,
+                        },
+                    ]
+                },
+            )
+            res = await c.get(f"/api/repos/{REPO}/scrum")
+            assert res.status_code == 200, res.text
+            view = res.json()
+            assert view["can_see_scores"] is True
+            by_num = {p["number"]: p for p in view["focus_prs"]}
+            # Main table strictly mirrors tracked PRs (#202 is NOT dumped in!)
+            assert set(by_num.keys()) == {101, 102}
+
+            p101 = by_num[101]
+            assert p101["is_internal"] is True
+            assert p101["tier"] == "P1"
+            assert p101["priority_score"] == 78.5
+            assert "RMBench SFT" in p101["ai_summary"]
+            assert p101["size_bucket"] == "L"
+            assert p101["has_drift"] is True
+            assert p101["needs_attention"] is True
+            assert any(a["code"] == "merge_blocked" for a in p101["alerts"])
+
+            p102 = by_num[102]
+            assert p102["is_internal"] is False
+            assert p102["size_bucket"] == "XS"
+
+            # Unlisted high-priority PR #202 surfaces cleanly in unlisted_high_prio!
+            unlisted = view["unlisted_high_prio"]
+            assert len(unlisted) == 1
+            assert unlisted[0]["number"] == 202
+            assert unlisted[0]["tier"] == "P0"
+            assert "P0 高优" in unlisted[0]["reasons"]
+            assert "死锁" in unlisted[0]["ai_summary"]
     finally:
         await h.close()
