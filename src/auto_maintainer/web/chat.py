@@ -43,7 +43,9 @@ from ..domain.access import Grant
 from ..domain.actions import (
     Action,
     ActionKind,
+    ActionStatus,
     ApproveRunsPayload,
+    CodeMergePayload,
     CommentUpsertPayload,
     IssueCommentPayload,
     LabelPayload,
@@ -53,6 +55,7 @@ from ..domain.actions import (
     PrStatePayload,
     RequestReviewersPayload,
     RerunPayload,
+    ServiceDeployPayload,
     make_action,
 )
 from ..domain.agent_options import options_of
@@ -74,7 +77,7 @@ from ..domain.feishu_prefs import (
     feishu_user_prefs_key,
     parse_feishu_user_prefs,
 )
-from ..domain.ids import check_repo, new_id
+from ..domain.ids import check_repo, new_id, same_commit
 from ..domain.labs import owns
 from ..domain.mainlines import (
     classify_feishu_error,
@@ -112,7 +115,7 @@ from ..domain.records import (
     clean_alias,
 )
 from ..domain.review import review_quality
-from ..domain.run_ci import latest_checks, plan_run_ci
+from ..domain.run_ci import latest_checks, plan_run_ci, service_pr_merge_blocker
 from ..domain.secrets import redact_secrets
 from ..domain.settings import (
     DEPLOY_CHECKS,
@@ -138,6 +141,8 @@ from ..profiles.knowledge import LESSONS, PRIORITY_LESSONS
 from ..profiles.layers import ProfileError, parse_yaml
 from ..service import Service
 from .api import (
+    _outcome,
+    _run_now,
     access_of,
     code_maintainer,
     require_grant,
@@ -817,6 +822,8 @@ class ProposedAction(BaseModel):
         "exclude_reviewer",
         "schedule_merge",
         "bind_feishu",
+        "code_merge",
+        "service_deploy",
     ]
     repo: str = Field(
         default="",
@@ -942,6 +949,10 @@ class ProposedAction(BaseModel):
     feishu_name: str = Field(
         default="",
         description="For kind=bind_feishu: Feishu display / Chinese name (e.g. '潘鹤') to save as a PersonAlias and/or look up in the Feishu group member list.",
+    )
+    sha: str = Field(
+        default="",
+        description="For kind=service_deploy: optional commit SHA (7-40 hex characters) on the service's code repository default branch; omit to deploy the latest fetched tip (or the commit just created by a preceding code_merge in the same turn).",
     )
 
     @field_validator("number", "run_id", mode="after")
@@ -1712,7 +1723,15 @@ async def _run_turn(
                 "PR on its own repository, which only the owner merges and deploys. Multiple "
                 "improve requests can be proposed and approved at the same time — the service "
                 "queues them and executes each self-improvement sequentially without overwriting "
-                "earlier ones.",
+                "earlier ones. "
+                "code_merge (merge a self-improvement PR on the service's own repository: pass `number`; "
+                "refuses conflicting PRs or PRs whose CI has not passed; never deploys by itself) and "
+                "service_deploy (deploy the service's code repository default branch: optional `sha`, or "
+                "omit to deploy the latest tip) are strictly gated on the service's owner (`code_maintainer`): "
+                "only emit them when the person explicitly asks to merge a service PR or deploy the service "
+                "(check `am-read /api/service` first for PR numbers, readiness, and commits); when they ask "
+                "to merge and then deploy, emit both and the service merges first and deploys the merged commit "
+                "only if the merge succeeds.",
                 await _guide(service),
                 f"Your working directory is {where}.",
                 "Files attached by the user are mounted read-only at the paths listed under "
@@ -3479,6 +3498,124 @@ async def _chat_bind_feishu(
     return f"Updated @{target_login}: " + "; ".join(parts) + "."
 
 
+_DEPLOY_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.IGNORECASE)
+
+
+async def _chat_code_merge(
+    service: Any, user: User, p: ProposedAction
+) -> tuple[bool, str | None, str]:
+    """Merge an open PR on ``code_repo`` from chat, strictly gated on ``code_maintainer``."""
+    allowed, reason = await code_maintainer(service, user)
+    if not allowed:
+        return False, None, f"Permission denied: {reason}"
+    repo = service.settings.code_repo
+    if not repo:
+        return False, None, "This service has no code repository configured."
+    if not isinstance(p.number, int) or p.number <= 0:
+        return False, None, "Specify a PR number on the service repository to merge."
+    pr = await service.a.forge.get_pr(repo, p.number)
+    if pr is None or pr.state != PrState.OPEN:
+        return False, None, f"{repo}#{p.number} is not an open PR."
+    blocker = service_pr_merge_blocker(pr)
+    if blocker is not None:
+        return False, None, f"Cannot merge {repo}#{p.number}: {blocker}."
+    action = make_action(
+        ActionKind.CODE_MERGE,
+        repo,
+        CodeMergePayload(number=p.number, approved_by=user.login),
+        number=p.number,
+        head_sha=pr.head_sha,
+    )
+    action.provenance.requested_by = user.login
+    action.rationale = f"{user.login} approved merging {repo}#{p.number} in chat"
+    try:
+        record = await _run_now(service, user, action)
+    except HTTPException as e:
+        return False, None, f"Cannot merge {repo}#{p.number}: {e.detail}."
+    record = await _outcome(service, record)
+    if record.status == ActionStatus.EXECUTED:
+        merge_sha = str((record.external_ref or {}).get("sha") or "").strip()
+        sha_part = f" ({merge_sha[:12]})" if merge_sha else ""
+        return (
+            True,
+            merge_sha or None,
+            f"Merged {repo}#{p.number}{sha_part} (approved by @{user.login}).",
+        )
+    if record.status in (
+        ActionStatus.FAILED,
+        ActionStatus.DENIED,
+        ActionStatus.SUPERSEDED,
+    ):
+        return (
+            False,
+            None,
+            f"Failed to merge {repo}#{p.number}: {record.error or record.status}.",
+        )
+    return (
+        False,
+        None,
+        f"Queued merge of {repo}#{p.number} (approved by @{user.login}; action {record.action.id}).",
+    )
+
+
+async def _chat_service_deploy(
+    service: Any,
+    user: User,
+    p: ProposedAction,
+    *,
+    default_sha: str | None = None,
+    merge_blocked: bool = False,
+) -> str:
+    """Deploy a commit on ``code_repo``'s default branch from chat, strictly gated on ``code_maintainer``."""
+    allowed, reason = await code_maintainer(service, user)
+    if not allowed:
+        return f"Permission denied: {reason}"
+    if service.a.updater is None:
+        return "This service does not run from a git checkout it can update."
+    repo = service.settings.code_repo
+    if not repo:
+        return "This service has no code repository configured."
+    raw_sha = (p.sha or "").strip()
+    if raw_sha:
+        if not _DEPLOY_SHA_RE.fullmatch(raw_sha):
+            return f"Invalid commit SHA {raw_sha!r} for deploy."
+        target_sha = raw_sha.lower()
+    elif merge_blocked:
+        return "Skipped deploy because the preceding merge did not finish."
+    elif default_sha:
+        target_sha = default_sha
+    else:
+        status = await service.a.updater.status(refresh=True)
+        if status.error:
+            return f"Cannot check latest commits to deploy: {status.error}"
+        target_sha = (status.upstream_sha or "").strip()
+        if not target_sha:
+            return (
+                "Could not determine the latest commit on the default branch to deploy."
+            )
+        if status.running_sha and same_commit(status.running_sha, target_sha):
+            return (
+                f"Service is already running the latest commit {target_sha[:12]} on "
+                f"{status.branch or service.settings.code_branch}; no deploy needed."
+            )
+    action = make_action(
+        ActionKind.SERVICE_DEPLOY,
+        repo,
+        ServiceDeployPayload(sha=target_sha, approved_by=user.login),
+        discriminator=f"{target_sha}:{service.clock.now().timestamp()}",
+    )
+    action.provenance.requested_by = user.login
+    action.rationale = f"{user.login} approved deploying {target_sha[:12]} in chat"
+    try:
+        record = await _run_now(service, user, action)
+    except HTTPException as e:
+        return f"Cannot deploy {repo}@{target_sha[:12]}: {e.detail}."
+    return (
+        f"Queued deploy of {repo}@{target_sha[:12]} "
+        f"(approved by @{user.login}; action {record.action.id})."
+    )
+
+
 async def apply_chat_proposals(
     service: Any,
     user: User,
@@ -3502,7 +3639,17 @@ async def apply_chat_proposals(
             "reading it. Set API keys in the key field on the Settings page: they "
             "stay on the service host and never pass through a conversation."
         )
-    for p in answer.proposals:
+    proposals = list(answer.proposals)
+    if any(p.kind == "code_merge" for p in proposals) and any(
+        p.kind == "service_deploy" for p in proposals
+    ):
+        proposals = [
+            *(p for p in proposals if p.kind != "service_deploy"),
+            *(p for p in proposals if p.kind == "service_deploy"),
+        ]
+    last_merged_sha: str | None = None
+    merge_blocked_deploy = False
+    for p in proposals:
         if p.kind == "improve":
             job, note = await _improve_request(service, p, thread_id)
             if job:
@@ -3610,6 +3757,26 @@ async def apply_chat_proposals(
         if p.kind == "bind_feishu":
             note = await _chat_bind_feishu(
                 service, user, p, feishu_chat_id=feishu_chat_id
+            )
+            if note:
+                notes.append(note)
+            continue
+        if p.kind == "code_merge":
+            merged_ok, merged_sha, note = await _chat_code_merge(service, user, p)
+            if merged_ok and merged_sha:
+                last_merged_sha = merged_sha
+            if not merged_ok:
+                merge_blocked_deploy = True
+            if note:
+                notes.append(note)
+            continue
+        if p.kind == "service_deploy":
+            note = await _chat_service_deploy(
+                service,
+                user,
+                p,
+                default_sha=last_merged_sha,
+                merge_blocked=merge_blocked_deploy,
             )
             if note:
                 notes.append(note)

@@ -92,6 +92,77 @@ async def test_a_resolved_merge_lands_on_the_forks_branch(tmp_path: Path) -> Non
     assert git(fork, "log", "-1", "--format=%an", sha) == "maria"
 
 
+async def test_a_resolved_merge_with_deleted_conflicted_files_lands_cleanly(
+    tmp_path: Path,
+) -> None:
+    """Modify/delete and delete/modify conflicts resolved with ``git rm`` produce a
+    valid merge commit when published with ``deleted``."""
+    from auto_maintainer.playbooks.merge_base import only_files
+
+    forge = tmp_path / "forge"
+    upstream = forge / "acme" / "widget.git"
+    fork = forge / "alice" / "widget.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(upstream))
+    work = tmp_path / "work"
+    git(tmp_path, "clone", "-q", str(upstream), str(work))
+    (work / "docs").mkdir()
+    (work / "docs" / "mod_del.rst").write_text("seed mod_del\n")
+    (work / "docs" / "del_mod.rst").write_text("seed del_mod\n")
+    _commit(work, "one\n", "seed")
+    git(work, "push", "-q", "origin", "HEAD:main")
+    git(tmp_path, "clone", "-q", "--bare", str(upstream), str(fork))
+
+    # PR modifies mod_del.rst, deletes del_mod.rst, and modifies loader.py.
+    git(work, "checkout", "-q", "-b", "feature")
+    (work / "docs" / "mod_del.rst").write_text("PR edited mod_del\n")
+    git(work, "rm", "-q", "docs/del_mod.rst")
+    head = _commit(work, "one, from the PR\n", "pr change")
+    git(work, "push", "-q", str(fork), "feature")
+    git(work, "push", "-q", "origin", "feature:refs/pull/7/head")
+
+    # Main deletes mod_del.rst, modifies del_mod.rst, and modifies loader.py.
+    git(work, "checkout", "-q", "main")
+    git(work, "rm", "-q", "docs/mod_del.rst")
+    (work / "docs" / "del_mod.rst").write_text("main edited del_mod\n")
+    main = _commit(work, "one, on main\n", "main change")
+    git(work, "push", "-q", "origin", "main")
+
+    ws = GitWorkspace(tmp_path / "data", forge_url=f"file://{forge}")
+    path = await ws.prepare("acme/widget", 7, head, "main")
+    attempt = await ws.merge(path, "main")
+    assert sorted(attempt.conflicts) == [
+        "docs/del_mod.rst",
+        "docs/mod_del.rst",
+        "loader.py",
+    ]
+    # Agent resolves loader.py and removes both conflicted docs with git rm.
+    (path / "loader.py").write_text("one, from the PR and main\n")
+    git(path, "rm", "-f", "docs/mod_del.rst", "docs/del_mod.rst")
+    changes = await ws.changes(path)
+    touched = {"loader.py", "docs/mod_del.rst", "docs/del_mod.rst"}
+    shown = only_files(changes.patch, touched)
+    assert "loader.py" in shown and "docs/mod_del.rst" in shown
+    await ws.release(path)
+
+    sha = await ws.publish(
+        "acme/widget",
+        head,
+        "",
+        "feature",
+        "Merge main into #7\n",
+        ("maria", "maria@x"),
+        merge_sha=main,
+        resolved={"loader.py": "one, from the PR and main\n"},
+        deleted=["docs/del_mod.rst", "docs/mod_del.rst"],
+        push_to="alice/widget",
+    )
+    assert git(fork, "rev-parse", "refs/heads/feature") == sha
+    assert git(fork, "log", "-1", "--format=%P", sha).split() == [head, main]
+    assert git(fork, "show", f"{sha}:loader.py") == "one, from the PR and main"
+    tree = git(fork, "ls-tree", "-r", "--name-only", sha).splitlines()
+    assert "docs/mod_del.rst" not in tree and "docs/del_mod.rst" not in tree
+
+
 def _repo_with_pr(tmp_path: Path) -> tuple[Path, Path, str]:
     """An upstream whose PR #7 branched from a seed with ``AGENTS.md``; returns the
     forge, a work clone on ``main``, and the PR's head."""

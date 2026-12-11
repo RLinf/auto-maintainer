@@ -231,9 +231,10 @@ class Engine:
             job.error = "the service stopped while it ran"
             job.lease_until = None
             job.updated_at = now
-            await self.store.save_job(job)
             if job.status == JobStatus.FAILED:
-                await self._release_job(job.id)
+                await self._finish_terminal(job)
+            else:
+                await self.store.save_job(job)
         return len(left)
 
     def start(self) -> None:
@@ -378,8 +379,8 @@ class Engine:
         job.wait = None
         job.not_before = None
         job.updated_at = self.clock.now()
-        await self.store.save_job(job)
         await self._mark_sessions_paused(job.id)
+        await self.store.save_job(job)
         self._changed(job)
         return job
 
@@ -425,8 +426,7 @@ class Engine:
         job.lease_until = None
         job.wait = None
         job.updated_at = self.clock.now()
-        await self.store.save_job(job)
-        await self._release_job(job.id)
+        await self._finish_terminal(job)
         self._changed(job)
         return job
 
@@ -439,6 +439,28 @@ class Engine:
         except Exception:
             log.exception("releasing lab sessions for ended job %s failed", job_id)
 
+    async def _finish_terminal(self, job: Job) -> None:
+        """Release a terminal job's resources before saving its terminal status,
+        completing both even if ``Engine.stop`` cancels the worker task."""
+
+        async def _work() -> None:
+            await self._release_job(job.id)
+            await self.store.save_job(job)
+
+        work = asyncio.ensure_future(_work())
+        cancelled = False
+        while True:
+            try:
+                await asyncio.shield(work)
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+                current = asyncio.current_task()
+                if current is not None:
+                    current.uncancel()
+        if cancelled:
+            raise asyncio.CancelledError
+
     async def run_job(self, job: Job) -> PlaybookResult | None:
         current = asyncio.current_task()
         if current is not None:
@@ -447,6 +469,13 @@ class Engine:
             return await self._run_job(job)
         except asyncio.CancelledError:
             paused_by = self._paused.pop(job.id, None)
+            by = self._stopped.pop(job.id, None)
+            if job.status in (JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED):
+                if paused_by is not None or by is not None:
+                    if current is not None:
+                        current.uncancel()
+                    return None
+                raise
             if paused_by is not None:
                 if current is not None:
                     current.uncancel()
@@ -457,11 +486,10 @@ class Engine:
                 job.wait = None
                 job.not_before = None
                 job.updated_at = self.clock.now()
-                await self.store.save_job(job)
                 await self._mark_sessions_paused(job.id)
+                await self.store.save_job(job)
                 self._changed(job)
                 return None
-            by = self._stopped.pop(job.id, None)
             if by is None:
                 if self._stopping:
                     await self._requeue_for_restart(job)
@@ -472,8 +500,7 @@ class Engine:
             job.error = f"stopped by {by}"
             job.lease_until = None
             job.updated_at = self.clock.now()
-            await self.store.save_job(job)
-            await self._release_job(job.id)
+            await self._finish_terminal(job)
             self._changed(job)
             return None
         finally:
@@ -520,9 +547,10 @@ class Engine:
                 job.status = JobStatus.FAILED
             job.lease_until = None
             job.updated_at = self.clock.now()
-            await self.store.save_job(job)
             if job.status == JobStatus.FAILED:
-                await self._release_job(job.id)
+                await self._finish_terminal(job)
+            else:
+                await self.store.save_job(job)
             self._changed(job)
             await self._finished(job)
             return None
@@ -572,9 +600,10 @@ class Engine:
             job.not_before = now + timedelta(seconds=result.retry_after)
         else:
             job.status = JobStatus.DONE
-        await self.store.save_job(job)
         if job.status in (JobStatus.DONE, JobStatus.FAILED):
-            await self._release_job(job.id)
+            await self._finish_terminal(job)
+        else:
+            await self.store.save_job(job)
         self._changed(job)
         for e in result.events:
             await self.bus.publish(e)

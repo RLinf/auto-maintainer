@@ -1096,6 +1096,7 @@ async def _pr_fix(
             author=(approver, email),
             merge_sha=p.merge_sha,
             resolved=p.resolved,
+            deleted=p.deleted,
             push_to=fork_repo,
         )
         ref = await x.writer.create_pr(
@@ -1142,6 +1143,7 @@ async def _pr_fix(
             author=(approver, email),
             merge_sha=p.merge_sha,
             resolved=p.resolved,
+            deleted=p.deleted,
             push_to=head_repo,
             allow_create=not is_main_repo,
         )
@@ -1169,6 +1171,7 @@ async def _pr_fix(
         author=(approver, email),
         merge_sha=p.merge_sha,
         resolved=p.resolved,
+        deleted=p.deleted,
         push_to=fork_repo,
     )
     same_fork = head_repo.lower() == fork_repo.lower()

@@ -460,6 +460,45 @@ export function ScrumBoardTab({
     };
   }, []);
 
+  const activeDay: ScrumDay | null = dayDraft ?? data?.day ?? null;
+  const focusPrs = data?.focus_prs ?? [];
+  const dayEntries = activeDay?.entries ?? [];
+
+  // Filtered focus PRs (must run before any early return to satisfy Rules of Hooks)
+  const filteredPrs = useMemo(() => {
+    return focusPrs.filter((p) => {
+      if (mlFilter !== "all") {
+        if (mlFilter === "unlinked" && p.mainline !== null) return false;
+        if (mlFilter !== "unlinked" && p.mainline?.mainline_id !== mlFilter) return false;
+      }
+      if (prFilter === "tracked") return p.tracked;
+      if (prFilter === "review")
+        return ["NEW_REVIEW", "FOLLOWUP_REVIEW", "APPROVED_NEW_COMMITS"].includes(p.review_state);
+      if (prFilter === "ci") return p.ci_state === "failed" || p.merge_phase === "failed";
+      if (prFilter === "merge") return p.armed;
+      return true;
+    });
+  }, [focusPrs, prFilter, mlFilter]);
+
+  // Group Scrum entries by mainline (preserving roadmap order first)
+  const groupedEntries = useMemo(() => {
+    const mlOrder = new Map(mainlines.map((m, i) => [m.id, i]));
+    const map = new Map<string, { key: string; title: string; ml: Mainline | null; items: ScrumEntry[] }>();
+    for (const e of dayEntries) {
+      const ml = e.mainline_id ? mainlines.find((m) => m.id === e.mainline_id) ?? null : null;
+      const key = ml ? `ml:${ml.id}` : e.mainline_title ? `custom:${e.mainline_title.toLowerCase()}` : "general";
+      const title = ml ? ml.title : e.mainline_title || t("General updates");
+      const bucket = map.get(key) ?? { key, title, ml, items: [] };
+      bucket.items.push(e);
+      map.set(key, bucket);
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      const oa = a.ml ? mlOrder.get(a.ml.id) ?? 999 : a.key === "general" ? 2000 : 1000;
+      const ob = b.ml ? mlOrder.get(b.ml.id) ?? 999 : b.key === "general" ? 2000 : 1000;
+      return oa - ob || a.title.localeCompare(b.title);
+    });
+  }, [dayEntries, mainlines, t]);
+
   if (scrumQuery.isLoading && !data) {
     return (
       <div className="card">
@@ -470,9 +509,8 @@ export function ScrumBoardTab({
   if (scrumQuery.error) {
     return <ErrorBox error={scrumQuery.error} />;
   }
-  if (!data) return null;
+  if (!data || !activeDay) return null;
 
-  const activeDay = dayDraft ?? data.day;
   const activeDate = selectedDate || data.selected_date;
 
   const persistDay = (next: ScrumDay, toastMsg?: string) => {
@@ -663,44 +701,9 @@ export function ScrumBoardTab({
     );
   };
 
-  // Filtered focus PRs
-  const filteredPrs = useMemo(() => {
-    return data.focus_prs.filter((p) => {
-      if (mlFilter !== "all") {
-        if (mlFilter === "unlinked" && p.mainline !== null) return false;
-        if (mlFilter !== "unlinked" && p.mainline?.mainline_id !== mlFilter) return false;
-      }
-      if (prFilter === "tracked") return p.tracked;
-      if (prFilter === "review")
-        return ["NEW_REVIEW", "FOLLOWUP_REVIEW", "APPROVED_NEW_COMMITS"].includes(p.review_state);
-      if (prFilter === "ci") return p.ci_state === "failed" || p.merge_phase === "failed";
-      if (prFilter === "merge") return p.armed;
-      return true;
-    });
-  }, [data.focus_prs, prFilter, mlFilter]);
-
-  // Group Scrum entries by mainline (preserving roadmap order first)
-  const groupedEntries = useMemo(() => {
-    const mlOrder = new Map(mainlines.map((m, i) => [m.id, i]));
-    const map = new Map<string, { key: string; title: string; ml: Mainline | null; items: ScrumEntry[] }>();
-    for (const e of activeDay.entries) {
-      const ml = e.mainline_id ? mainlines.find((m) => m.id === e.mainline_id) ?? null : null;
-      const key = ml ? `ml:${ml.id}` : e.mainline_title ? `custom:${e.mainline_title.toLowerCase()}` : "general";
-      const title = ml ? ml.title : e.mainline_title || t("General updates");
-      const bucket = map.get(key) ?? { key, title, ml, items: [] };
-      bucket.items.push(e);
-      map.set(key, bucket);
-    }
-    return Array.from(map.values()).sort((a, b) => {
-      const oa = a.ml ? mlOrder.get(a.ml.id) ?? 999 : a.key === "general" ? 2000 : 1000;
-      const ob = b.ml ? mlOrder.get(b.ml.id) ?? 999 : b.key === "general" ? 2000 : 1000;
-      return oa - ob || a.title.localeCompare(b.title);
-    });
-  }, [activeDay.entries, mainlines, t]);
-
-  const todoTotal = activeDay.entries.filter((e) => e.kind === "todo").length;
-  const todoDone = activeDay.entries.filter((e) => e.kind === "todo" && e.done).length;
-  const blockerCount = activeDay.entries.filter((e) => e.kind === "blocker").length;
+  const todoTotal = dayEntries.filter((e) => e.kind === "todo").length;
+  const todoDone = dayEntries.filter((e) => e.kind === "todo" && e.done).length;
+  const blockerCount = dayEntries.filter((e) => e.kind === "blocker").length;
 
   return (
     <div className="stack" style={{ gap: 14 }}>

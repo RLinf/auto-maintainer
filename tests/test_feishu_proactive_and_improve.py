@@ -948,12 +948,15 @@ async def test_shared_group_chat_system_with_strict_permission_isolation(
             )
             assert wh.status_code == 200
             assert wh.json().get("ignored") == "group message without bot mention"
-        await asyncio.sleep(0.05)
+        tid = "feishu_grp_oc_shared_team"
+        msgs0: list[Any] = []
+        for _ in range(40):
+            msgs0 = await h.store.list_messages(tid)
+            if msgs0:
+                break
+            await asyncio.sleep(0.05)
         assert seen_tasks == []
         assert h.feishu.replied_messages == []
-
-        tid = "feishu_grp_oc_shared_team"
-        msgs0 = await h.store.list_messages(tid)
         assert len(msgs0) == 1
         assert msgs0[0].passive is True
         assert msgs0[0].author == "alice"
@@ -1459,5 +1462,520 @@ async def test_chat_proposal_coerces_string_numbers_starts_fix_ci_and_unstick_gr
         )
         assert r_maria.primary == "antigravity"
         assert res_maria is None
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_and_feishu_code_merge_and_service_deploy_strictly_gated(
+    tmp_path: Path,
+) -> None:
+    """Chat and Feishu can trigger code.merge and service.deploy strictly for
+    ``code_maintainer`` (the service owner); non-owners are refused, merge blockers
+    stop both merge and paired deploy, and merge+deploy in one turn runs in order."""
+    from auto_maintainer.domain.snapshot import (
+        CheckConclusion,
+        CheckRun,
+        CheckStatus,
+    )
+    from auto_maintainer.testing.fakes import FakeUpdater
+    from auto_maintainer.web.auth import User
+    from auto_maintainer.web.chat import ChatAnswer, apply_chat_proposals
+
+    code_repo = "acme/auto-maintainer"
+    h = await Harness.create(tmp_path)
+    try:
+        updater = FakeUpdater(running="a" * 40)
+        updater.upstream = "b" * 40
+        h.service.a.updater = updater
+        h.service.actuator.x.updater = updater
+        h.service.settings.code_repo = code_repo
+        h.service.info.code_repo = code_repo
+        h.service.actuator.x.code_repo = code_repo
+        h.service.settings.owner = "maria"
+        h.service.info.owner = "maria"
+        h.service.settings.base_url = "https://am.example.com"
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.forge.set_permission(REPO, "walt", Permission.ADMIN)
+        h.forge.set_permission(code_repo, "maria", Permission.ADMIN)
+        h.forge.set_permission(code_repo, "walt", Permission.ADMIN)
+        h.feishu.app_configured = True
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="walt", feishu_open_id="ou_walt")
+        )
+
+        failing_pr = make_pr(
+            code_repo,
+            11,
+            title="feat(chat): failing ci",
+            head_ref="am/self/fail-11",
+            checks=[
+                CheckRun(
+                    id=1,
+                    name="CI",
+                    workflow="CI",
+                    run_id=10,
+                    status=CheckStatus.COMPLETED,
+                    conclusion=CheckConclusion.FAILURE,
+                )
+            ],
+        )
+        ready_pr = make_pr(
+            code_repo,
+            12,
+            title="feat(chat): ready to merge",
+            head_ref="am/self/ready-12",
+            checks=[
+                CheckRun(
+                    id=2,
+                    name="CI",
+                    workflow="CI",
+                    run_id=11,
+                    status=CheckStatus.COMPLETED,
+                    conclusion=CheckConclusion.SUCCESS,
+                )
+            ],
+        )
+        h.forge.put_pr(failing_pr)
+        h.forge.put_pr(ready_pr)
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+
+        # 1. Non-owner (even repo admin + code_repo admin walt) is strictly refused
+        #    for both code_merge and service_deploy in Feishu group chat.
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "reply": "尝试合并并部署。",
+                    "proposals": [
+                        {"kind": "code_merge", "number": 12},
+                        {"kind": "service_deploy"},
+                    ],
+                },
+            ),
+        )
+        r_denied = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_walt_1",
+            chat_id="oc_ops_grp",
+            sender_open_id="ou_walt",
+            text="合并 PR #12 然后部署",
+            chat_type="group",
+        )
+        assert r_denied["ok"] is True
+        assert sum(1 for n in r_denied["notes"] if "Permission denied" in n) == 2
+        assert h.forge.writes_of("merge_service_pr") == []
+        assert updater.deployed == []
+
+        # 2. Owner trying to merge a PR with failing CI + deploy in one turn:
+        #    merge is blocked and paired deploy is skipped.
+        ans_fail = ChatAnswer.model_validate(
+            {
+                "reply": "尝试合并 #11 并部署。",
+                "proposals": [
+                    {"kind": "code_merge", "number": 11},
+                    {"kind": "service_deploy"},
+                ],
+            }
+        )
+        res_fail = await apply_chat_proposals(
+            h.service, User(login="maria"), "thr_1", ans_fail, [REPO]
+        )
+        assert any("Cannot merge" in n for n in res_fail["notes"])
+        assert any("Skipped deploy" in n for n in res_fail["notes"])
+        assert h.forge.writes_of("merge_service_pr") == []
+        assert updater.deployed == []
+
+        # 3. Owner asks in Feishu to merge #12 and then deploy (even if proposals are
+        #    emitted out of order): code_merge runs first, then service_deploy deploys
+        #    the resulting merge commit SHA.
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "reply": "好的，马上合并 #12 并部署。",
+                    "proposals": [
+                        {"kind": "service_deploy"},
+                        {"kind": "code_merge", "number": 12},
+                    ],
+                },
+            ),
+        )
+        r_ok = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_maria_1",
+            chat_id="oc_ops_grp",
+            sender_open_id="ou_maria",
+            text="合并 #12 然后部署",
+            chat_type="group",
+        )
+        await h.settle()
+        assert r_ok["ok"] is True
+        assert any(f"Merged {code_repo}#12" in n for n in r_ok["notes"])
+        assert any(
+            f"Queued deploy of {code_repo}@ssssssssssss" in n for n in r_ok["notes"]
+        )
+        assert h.forge.writes_of("merge_service_pr")[0]["number"] == 12
+        assert updater.deployed == ["s" * 40]
+        assert h.service.restart_requested.is_set()
+
+        # 4. Standalone service_deploy without SHA fetches upstream tip; when already
+        #    up to date it reports no deploy needed; invalid SHA is refused.
+        updater.deployed.clear()
+        updater.running = "a" * 40
+        updater.upstream = "c" * 40
+        res_dep = await apply_chat_proposals(
+            h.service,
+            User(login="maria"),
+            "thr_2",
+            ChatAnswer.model_validate(
+                {"reply": "部署最新提交。", "proposals": [{"kind": "service_deploy"}]}
+            ),
+            [REPO],
+        )
+        await h.settle()
+        assert updater.status_refreshes >= 1
+        assert updater.deployed == ["c" * 40]
+        assert any("cccccccccccc" in n for n in res_dep["notes"])
+
+        updater.deployed.clear()
+        updater.running = "c" * 40
+        updater.upstream = "c" * 40
+        res_noop = await apply_chat_proposals(
+            h.service,
+            User(login="maria"),
+            "thr_2",
+            ChatAnswer.model_validate(
+                {"reply": "检查部署。", "proposals": [{"kind": "service_deploy"}]}
+            ),
+            [REPO],
+        )
+        assert updater.deployed == []
+        assert any("already running" in n for n in res_noop["notes"])
+
+        res_bad_sha = await apply_chat_proposals(
+            h.service,
+            User(login="maria"),
+            "thr_2",
+            ChatAnswer.model_validate(
+                {
+                    "reply": "部署。",
+                    "proposals": [{"kind": "service_deploy", "sha": "--bad-ref"}],
+                }
+            ),
+            [REPO],
+        )
+        assert updater.deployed == []
+        assert any("Invalid commit SHA" in n for n in res_bad_sha["notes"])
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_feishu_group_improve_lifecycle_feedback_open_merge_deploy(
+    tmp_path: Path,
+) -> None:
+    """An improve request initiated from a Feishu group chat receives automatic
+    status feedback in that same group when the PR is opened, merged, and deployed
+    (and on failure or post-restart deploy confirmation), without duplicates."""
+    from auto_maintainer.domain.actions import CodeMergePayload, ServiceDeployPayload
+    from auto_maintainer.domain.feishu_prefs import FEISHU_SELF_IMPROVE_GROUPS_KEY
+    from auto_maintainer.domain.records import ChatThread
+    from auto_maintainer.testing.fakes import FakeUpdater
+
+    code_repo = "acme/auto-maintainer"
+    grp_cid = "oc_feishu_improve_grp"
+    h = await Harness.create(tmp_path)
+    try:
+        h.service.settings.code_repo = code_repo
+        h.service.info.code_repo = code_repo
+        h.service.settings.owner = "maria"
+        h.service.info.owner = "maria"
+        h.service.settings.base_url = "https://am.example.com"
+        h.service.info.base_url = "https://am.example.com"
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.forge.set_permission(code_repo, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+
+        # Originating Feishu group thread and a non-group DM thread
+        grp_thread = ChatThread(
+            id="feishu_grp_oc_feishu_improve_grp",
+            owner="maria",
+            kind="group",
+            feishu_chat_id=grp_cid,
+            repo=REPO,
+            title="飞书群聊 · acme/widget",
+        )
+        dm_thread = ChatThread(
+            id="feishu_p2p_oc_dm_maria",
+            owner="maria",
+            kind="direct",
+            repo=REPO,
+            title="飞书私聊 · acme/widget",
+        )
+        await h.store.save_thread(grp_thread)
+        await h.store.save_thread(dm_thread)
+
+        # 1. PR Opened (code.pr executed) -> sends status card to the originating group
+        h.feishu.sent_cards.clear()
+        pr_act = make_action(
+            ActionKind.CODE_PR,
+            code_repo,
+            CodePrPayload(
+                branch="am/self/group-feedback-21",
+                title="feat(feishu): group lifecycle feedback",
+                body="details",
+                patch="diff",
+                requested_by="maria",
+                approved_by="maria",
+                thread_id=grp_thread.id,
+            ),
+            discriminator="si-grp-21",
+            provenance=Provenance(requested_by="maria"),
+        )
+        pr_ref = {
+            "pr": 21,
+            "url": f"https://github.com/{code_repo}/pull/21",
+            "commit": "1" * 40,
+        }
+        await h.store.add_action(
+            ActionRecord(
+                action=pr_act, status=ActionStatus.EXECUTED, external_ref=pr_ref
+            )
+        )
+        await h.emit(
+            Event(
+                kind=EventKind.ACTION_EXECUTED,
+                repo=code_repo,
+                payload={
+                    "action_id": pr_act.id,
+                    "kind": str(ActionKind.CODE_PR),
+                    "status": str(ActionStatus.EXECUTED),
+                    "ref": pr_ref,
+                },
+            )
+        )
+        grp_open_cards = [c for cid, c in h.feishu.sent_cards if cid == grp_cid]
+        assert len(grp_open_cards) == 1
+        assert "已开启 PR" in grp_open_cards[0]["header"]["title"]["content"]
+        assert pr_ref["url"] in grp_open_cards[0]["elements"][0]["content"]
+
+        # 2. PR Merged (code.merge executed) -> sends merged card to the same group
+        h.feishu.sent_cards.clear()
+        merge_act = make_action(
+            ActionKind.CODE_MERGE,
+            code_repo,
+            CodeMergePayload(number=21, approved_by="maria"),
+            number=21,
+            head_sha="1" * 40,
+            provenance=Provenance(requested_by="maria"),
+        )
+        merge_ref = {"sha": "2" * 40, "approved_by": "maria"}
+        await h.store.add_action(
+            ActionRecord(
+                action=merge_act, status=ActionStatus.EXECUTED, external_ref=merge_ref
+            )
+        )
+        await h.emit(
+            Event(
+                kind=EventKind.ACTION_EXECUTED,
+                repo=code_repo,
+                number=21,
+                payload={
+                    "action_id": merge_act.id,
+                    "kind": str(ActionKind.CODE_MERGE),
+                    "status": str(ActionStatus.EXECUTED),
+                    "ref": merge_ref,
+                },
+            )
+        )
+        grp_merge_cards = [c for cid, c in h.feishu.sent_cards if cid == grp_cid]
+        assert len(grp_merge_cards) == 1
+        assert "已合并" in grp_merge_cards[0]["header"]["title"]["content"]
+        assert "222222222222" in grp_merge_cards[0]["elements"][0]["content"]
+        assert "#21" in grp_merge_cards[0]["elements"][0]["content"]
+
+        # 3. Service Deployed (service.deploy executed) -> sends deployed card to the same group
+        h.feishu.sent_cards.clear()
+        dep_act = make_action(
+            ActionKind.SERVICE_DEPLOY,
+            code_repo,
+            ServiceDeployPayload(sha="2" * 40, approved_by="maria"),
+            discriminator="dep-1",
+            provenance=Provenance(requested_by="maria"),
+        )
+        dep_ref = {
+            "sha": "2" * 40,
+            "previous_sha": "0" * 40,
+            "approved_by": "maria",
+            "checked": "ci",
+        }
+        await h.store.add_action(
+            ActionRecord(
+                action=dep_act, status=ActionStatus.EXECUTED, external_ref=dep_ref
+            )
+        )
+        await h.emit(
+            Event(
+                kind=EventKind.ACTION_EXECUTED,
+                repo=code_repo,
+                payload={
+                    "action_id": dep_act.id,
+                    "kind": str(ActionKind.SERVICE_DEPLOY),
+                    "status": str(ActionStatus.EXECUTED),
+                    "ref": dep_ref,
+                },
+            )
+        )
+        grp_deploy_cards = [c for cid, c in h.feishu.sent_cards if cid == grp_cid]
+        assert len(grp_deploy_cards) == 1
+        assert "已部署上线" in grp_deploy_cards[0]["header"]["title"]["content"]
+        deploy_md = grp_deploy_cards[0]["elements"][0]["content"]
+        assert "222222222222" in deploy_md
+        assert "#21" in deploy_md
+
+        # 4. Subsequent deploy does NOT re-notify already-deployed PR #21
+        h.feishu.sent_cards.clear()
+        await h.emit(
+            Event(
+                kind=EventKind.ACTION_EXECUTED,
+                repo=code_repo,
+                payload={
+                    "action_id": dep_act.id,
+                    "kind": str(ActionKind.SERVICE_DEPLOY),
+                    "status": str(ActionStatus.EXECUTED),
+                    "ref": dep_ref,
+                },
+            )
+        )
+        assert [c for cid, c in h.feishu.sent_cards if cid == grp_cid] == []
+
+        # 5. DM-originated improve PR does NOT send any group cards
+        h.feishu.sent_cards.clear()
+        dm_act = make_action(
+            ActionKind.CODE_PR,
+            code_repo,
+            CodePrPayload(
+                branch="am/self/dm-only-22",
+                title="feat: dm only",
+                body="details",
+                patch="diff",
+                requested_by="maria",
+                approved_by="maria",
+                thread_id=dm_thread.id,
+            ),
+            discriminator="si-dm-22",
+            provenance=Provenance(requested_by="maria"),
+        )
+        dm_ref = {"pr": 22, "url": f"https://github.com/{code_repo}/pull/22"}
+        await h.store.add_action(
+            ActionRecord(
+                action=dm_act, status=ActionStatus.EXECUTED, external_ref=dm_ref
+            )
+        )
+        await h.emit(
+            Event(
+                kind=EventKind.ACTION_EXECUTED,
+                repo=code_repo,
+                payload={
+                    "action_id": dm_act.id,
+                    "kind": str(ActionKind.CODE_PR),
+                    "status": str(ActionStatus.EXECUTED),
+                    "ref": dm_ref,
+                },
+            )
+        )
+        assert h.feishu.sent_cards == []
+
+        # 6. Post-restart _confirm_deploy fallback delivers deploy card if restart
+        #    interrupted pre-shutdown delivery.
+        class _ConfirmingUpdater(FakeUpdater):
+            def __init__(self) -> None:
+                super().__init__()
+                self.record: dict[str, Any] | None = {
+                    "sha": "3" * 40,
+                    "previous_sha": "2" * 40,
+                    "rolled_back": False,
+                }
+
+            async def confirm(self) -> dict[str, Any] | None:
+                rec = self.record
+                self.record = None
+                return rec
+
+        h.service.a.updater = _ConfirmingUpdater()
+        await h.store.set_state(
+            FEISHU_SELF_IMPROVE_GROUPS_KEY,
+            [
+                {
+                    "repo": code_repo,
+                    "pr_number": 23,
+                    "pr_url": f"https://github.com/{code_repo}/pull/23",
+                    "title": "feat: fallback after restart",
+                    "requested_by": "maria",
+                    "thread_id": grp_thread.id,
+                    "group_repo": REPO,
+                    "feishu_chat_id": grp_cid,
+                    "opened_at": h.clock.now().isoformat(),
+                    "merged_at": h.clock.now().isoformat(),
+                    "merge_sha": "3" * 40,
+                    "deployed_at": None,
+                    "deploy_sha": None,
+                }
+            ],
+        )
+        h.feishu.sent_cards.clear()
+        await h.service._confirm_deploy()
+        await h.settle()
+        fallback_cards = [c for cid, c in h.feishu.sent_cards if cid == grp_cid]
+        assert len(fallback_cards) == 1
+        assert "#23" in fallback_cards[0]["elements"][0]["content"]
+        assert "333333333333" in fallback_cards[0]["elements"][0]["content"]
+
+        # 7. Group-originated self_improve failure also notifies the originating group
+        h.feishu.sent_cards.clear()
+        fail_job = Job(
+            key="self_improve:grp_fail",
+            playbook="self_improve",
+            status=JobStatus.FAILED,
+            error="checks still fail after 5 tries: tests",
+            events=[
+                {
+                    "payload": {
+                        "command": "improve",
+                        "by": "maria",
+                        "request": "改进群聊反馈",
+                        "thread_id": grp_thread.id,
+                    }
+                }
+            ],
+        )
+        await h.store.upsert_job(fail_job)
+        await h.emit(
+            Event(
+                kind=EventKind.JOB_FINISHED,
+                payload={
+                    "job": fail_job.id,
+                    "playbook": "self_improve",
+                    "status": "failed",
+                },
+            )
+        )
+        fail_cards = [c for cid, c in h.feishu.sent_cards if cid == grp_cid]
+        assert len(fail_cards) == 1
+        assert "未能完成" in fail_cards[0]["header"]["title"]["content"]
     finally:
         await h.close()

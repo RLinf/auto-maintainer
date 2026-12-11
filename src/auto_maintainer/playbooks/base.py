@@ -22,6 +22,7 @@ optional wait. The context has no way to write outside the process: it holds a
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -443,6 +444,7 @@ class PlaybookContext:
             )
             if resumed.ok:
                 await self._mark_instructions_delivered(pending_ids)
+                await self._clear_cut_off(task.kind)
                 return resumed
             if resumed.text.strip() or not resumed_failed(resumed):
                 return resumed
@@ -460,6 +462,7 @@ class PlaybookContext:
             result = await self.agents.run(fresh_task, route, output_model)
             if result.ok:
                 await self._mark_instructions_delivered(fresh_ids)
+                await self._clear_cut_off(task.kind)
             return result
         pending_block, pending_ids = await self._steering_block(only_pending=True)
         if pending_block:
@@ -587,6 +590,12 @@ class PlaybookContext:
                 await self.store.set_state(key, updated)
         except Exception:
             return
+
+    async def _clear_cut_off(self, kind: TaskKind) -> None:
+        """Remove a consumed cut-off/paused session once the resumed or fresh run
+        succeeds so later steps of the same task kind do not resume it again."""
+        with contextlib.suppress(Exception):
+            await self.store.set_state(agent_session_key(self.job.id, str(kind)), None)
 
     async def _cut_off(self, kind: TaskKind) -> dict[str, Any] | None:
         """The agent session of this job's run of ``kind`` that a restart cut off,
