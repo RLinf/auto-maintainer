@@ -26,7 +26,8 @@ already decided, or there was none, the changes become a new ``pr.fix`` draft fo
 person who asked, on the PR's head when the earlier change is in it or nothing was
 drafted, else on the earlier draft's base. Only that person pushes it, as themselves.
 A merge of the base branch (``merge_ref``) stays a merge: a turn changes only its
-resolution of the conflicted files (``resolved``), which is what the merge commit takes.
+resolution of the conflicted files (``resolved`` and ``deleted``), which is what
+the merge commit takes.
 """
 
 from __future__ import annotations
@@ -172,12 +173,13 @@ def _starting_point(
     payload = FixPrPayload.model_validate(record.action.payload)
     if waiting or record.status != ActionStatus.EXECUTED:
         if payload.merge_sha:
+            conflicts = sorted(set(payload.resolved) | set(payload.deleted))
             return (
                 payload.base_sha,
                 payload.patch,
                 f"a checkout of the PR at `{short_sha(payload.base_sha)}` with your "
                 f"resolution of the files that conflict with `{payload.merge_ref}` "
-                f"applied: {', '.join(f'`{f}`' for f in sorted(payload.resolved))}. "
+                f"applied: {', '.join(f'`{f}`' for f in conflicts)}. "
                 f"The rest of `{payload.merge_ref}` is not in it: `git show "
                 f"{short_sha(payload.merge_sha)}:PATH` reads its side. The change is a "
                 "merge commit, which takes only those files as you leave them; change "
@@ -480,8 +482,15 @@ async def fix_turn(
         )
     drafts: list[str] = []
     changes = await service.a.workspace.changes(workdir)
-    merging = payload is not None and bool(payload.merge_sha) and bool(patch)
-    if merging and changes.patch != patch and changes.files:
+    merging = (
+        payload is not None
+        and bool(payload.merge_sha)
+        and (
+            waiting is not None
+            or (record is not None and record.status != ActionStatus.EXECUTED)
+        )
+    )
+    if merging and changes.patch != patch:
         drafts, said = await _merge_turn(
             service, user, job, workdir, changes, record, waiting, run
         )
@@ -606,40 +615,44 @@ async def _merge_turn(
     run: str,
 ) -> tuple[list[str], list[str]]:
     """A turn that changed a merge's resolution: the conflicted files as the checkout
-    now has them become the draft's ``resolved`` (and its shown ``patch``), on the
-    pending draft as ``user``'s edit, else on a new merge draft for them. The merge
-    keeps its title, which the merge schedule reads. Returns the drafts it changed or
-    made, and notes for the reply."""
+    now has them become the draft's ``resolved`` and ``deleted`` (and its shown
+    ``patch``), on the pending draft as ``user``'s edit, else on a new merge draft
+    for them. The merge keeps its title, which the merge schedule reads. Returns the
+    drafts it changed or made, and notes for the reply."""
     assert record is not None and job.repo
     payload = FixPrPayload.model_validate(record.action.payload)
-    resolved = {
-        name: (workdir / name).read_text(encoding="utf-8", errors="replace")
-        for name in payload.resolved
-        if (workdir / name).is_file()
-    }
+    conflicts = set(payload.resolved) | set(payload.deleted)
+    resolved: dict[str, str] = {}
+    deleted: list[str] = []
+    for name in sorted(conflicts):
+        target = workdir / name
+        if target.is_file():
+            resolved[name] = target.read_text(encoding="utf-8", errors="replace")
+        else:
+            deleted.append(name)
     notes: list[str] = []
     left = sorted(n for n, text in resolved.items() if unresolved(text))
-    missing = sorted(set(payload.resolved) - set(resolved))
-    if left or missing:
+    if left:
         return [], [
             "The draft keeps its resolution: "
-            + ", ".join(left + missing)
-            + (" still has conflict markers" if left else " is gone from the checkout")
-            + "."
+            + ", ".join(left)
+            + " still has conflict markers."
         ]
     revised = payload.model_copy(
         update={
             "resolved": resolved,
-            "patch": only_files(changes.patch, set(resolved)),
+            "deleted": deleted,
+            "files": sorted(conflicts),
+            "patch": only_files(changes.patch, conflicts),
         }
     )
-    outside = sorted(set(changes.files) - set(payload.resolved))
+    outside = sorted(set(changes.files) - conflicts)
     if outside:
         notes.append(
             "A merge takes only the files that conflict, so the draft leaves out the "
             "changes to " + ", ".join(outside) + "."
         )
-    if revised.resolved == payload.resolved:
+    if revised.resolved == payload.resolved and revised.deleted == payload.deleted:
         return [], notes
     if waiting is not None:
         try:
