@@ -311,7 +311,6 @@ export function ScrumBoardTab({
   const [quickLens, setQuickLens] = useState<"none" | "drift" | "high_impact" | "attention">("none");
   const [sortMode, setSortMode] = useState<"doc" | "priority" | "mainline" | "alerts" | "age">("doc");
   const [showUnlisted, setShowUnlisted] = useState<boolean>(false);
-  const [expandedSummaries, setExpandedSummaries] = useState<Record<number, boolean>>({});
   const [openOnly, setOpenOnly] = useState<boolean>(false);
   const [prSearch, setPrSearch] = useState<string>("");
   const [mlFilter, setMlFilter] = useState<string>("all");
@@ -388,6 +387,15 @@ export function ScrumBoardTab({
       api.put<{ ok: boolean; tracked_prs: ScrumTrackedPr[] }>(
         `/api/repos/${repo}/scrum/tracked-prs`,
         { tracked_prs },
+      ),
+    [["scrum", repo]],
+  );
+
+  const alignTrackedStatuses = useAct(
+    (body: { numbers?: number[] | null; remove_closed?: boolean }) =>
+      api.post<{ ok: boolean; updated: number; removed: number; tracked_prs: ScrumTrackedPr[] }>(
+        `/api/repos/${repo}/scrum/tracked-prs/align-status`,
+        body,
       ),
     [["scrum", repo]],
   );
@@ -517,18 +525,22 @@ export function ScrumBoardTab({
 
   const planningStats = useMemo(() => {
     let drift = 0;
+    let alignable = 0;
+    let removable = 0;
     let highImpact = 0;
     let attention = 0;
     let internal = 0;
     let external = 0;
     for (const p of focusPrs) {
       if (p.has_drift) drift += 1;
+      if (p.suggested_action === "update_status") alignable += 1;
+      if (p.suggested_action === "remove") removable += 1;
       if (p.tier === "P0" || p.mainline?.alignment === "critical_path") highImpact += 1;
       if (p.needs_attention) attention += 1;
       if (p.is_internal) internal += 1;
       else external += 1;
     }
-    return { drift, highImpact, attention, internal, external };
+    return { drift, alignable, removable, highImpact, attention, internal, external };
   }, [focusPrs]);
 
   // Filtered & sorted focus PRs (aligned 1:1 with the Scrum PR table, enriched for planning)
@@ -1181,16 +1193,71 @@ export function ScrumBoardTab({
             </div>
           </div>
 
-          {unlistedHighPrio.length > 0 && (
-            <button
-              type="button"
-              className={`scrum-unlisted-toggle${showUnlisted ? " is-open" : ""}`}
-              onClick={() => setShowUnlisted((v) => !v)}
-            >
-              <span>💡 +{unlistedHighPrio.length} {t("unlisted high-priority PRs")}</span>
-              <Icon name={showUnlisted ? "chevronDown" : "chevronRight"} size={12} />
-            </button>
-          )}
+          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {data.can_edit && planningStats.alignable > 0 && (
+              <button
+                type="button"
+                className="scrum-align-batch-btn"
+                disabled={alignTrackedStatuses.isPending}
+                onClick={() =>
+                  alignTrackedStatuses.mutate(
+                    { remove_closed: false },
+                    {
+                      onSuccess: (res) => {
+                        if (res.updated > 0) {
+                          toast({
+                            title: `${t("Table statuses aligned with system state")} (${res.updated})`,
+                            icon: "check",
+                          });
+                          scheduleAutoPush(activeDate);
+                        }
+                      },
+                    },
+                  )
+                }
+              >
+                <Icon name="sparkles" size={12} />
+                <span>{t("Align table statuses")}</span>
+                <strong className="num">{planningStats.alignable}</strong>
+              </button>
+            )}
+            {data.can_edit && planningStats.removable > 0 && (
+              <button
+                type="button"
+                className="scrum-pulse-pill has-signal tone-ok"
+                disabled={alignTrackedStatuses.isPending}
+                onClick={() =>
+                  alignTrackedStatuses.mutate(
+                    { remove_closed: true },
+                    {
+                      onSuccess: (res) => {
+                        if (res.removed > 0) {
+                          toast({
+                            title: `${t("Merged/closed rows removed")} (${res.removed})`,
+                            icon: "check",
+                          });
+                          scheduleAutoPush(activeDate);
+                        }
+                      },
+                    },
+                  )
+                }
+              >
+                <span>🧹 {t("Remove merged/closed")}</span>
+                <strong className="num">{planningStats.removable}</strong>
+              </button>
+            )}
+            {unlistedHighPrio.length > 0 && (
+              <button
+                type="button"
+                className={`scrum-unlisted-toggle${showUnlisted ? " is-open" : ""}`}
+                onClick={() => setShowUnlisted((v) => !v)}
+              >
+                <span>💡 +{unlistedHighPrio.length} {t("unlisted high-priority PRs")}</span>
+                <Icon name={showUnlisted ? "chevronDown" : "chevronRight"} size={12} />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Collapsible Unlisted High-Priority PRs Drawer (keeps main table 1:1 clean!) */}
@@ -1349,11 +1416,11 @@ export function ScrumBoardTab({
             <table className="scrum-pr-table">
               <thead>
                 <tr>
-                  <th style={{ width: 158 }}>{t("PR & Priority")}</th>
-                  <th style={{ minWidth: 300 }}>{t("Title, AI Summary & Mainline")}</th>
-                  <th style={{ width: 148 }}>{t("Doc Status")}</th>
-                  <th style={{ width: 164 }}>{t("Owner / Reviewer")}</th>
-                  <th style={{ minWidth: 230 }}>{t("Progress Comments")}</th>
+                  <th style={{ width: 146 }}>{t("PR & Priority")}</th>
+                  <th style={{ minWidth: 340 }}>{t("Title, AI Summary & Mainline")}</th>
+                  <th style={{ width: 184 }}>{t("System / Table Status")}</th>
+                  <th style={{ width: 160 }}>{t("Owner / Reviewer")}</th>
+                  <th style={{ minWidth: 220 }}>{t("Progress Comments")}</th>
                   {data.can_edit && <th style={{ width: 32 }} aria-label={t("Actions")} />}
                 </tr>
               </thead>
@@ -1365,10 +1432,6 @@ export function ScrumBoardTab({
                     pr={pr}
                     canEdit={data.can_edit}
                     statusOptions={statusOptions}
-                    summaryExpanded={!!expandedSummaries[pr.number]}
-                    onToggleSummary={() =>
-                      setExpandedSummaries((prev) => ({ ...prev, [pr.number]: !prev[pr.number] }))
-                    }
                     isEditingNote={editingNotePr === pr.number}
                     noteDraft={noteDraft}
                     onStartEditNote={() => {
@@ -1735,8 +1798,6 @@ function ScrumPrTableRow({
   pr,
   canEdit,
   statusOptions,
-  summaryExpanded,
-  onToggleSummary,
   isEditingNote,
   noteDraft,
   onStartEditNote,
@@ -1758,8 +1819,6 @@ function ScrumPrTableRow({
   pr: ScrumFocusPr;
   canEdit: boolean;
   statusOptions: string[];
-  summaryExpanded: boolean;
-  onToggleSummary: () => void;
   isEditingNote: boolean;
   noteDraft: string;
   onStartEditNote: () => void;
@@ -1785,16 +1844,18 @@ function ScrumPrTableRow({
         ? ""
         : pr.ci_state === "failed" || pr.merge_phase === "failed"
           ? "status-bad"
-          : pr.armed || pr.review_state === "UP_TO_DATE"
-            ? "status-warn"
-            : "";
+          : pr.armed || pr.status_label === "已批准"
+            ? "status-ok"
+            : pr.status_label === "待修改"
+              ? "status-warn"
+              : "";
 
   const currentStatus = (pr.doc_status ?? "").trim();
   const opts = currentStatus && !statusOptions.includes(currentStatus)
     ? [currentStatus, ...statusOptions]
     : statusOptions;
 
-  // Prefer real GitHub PR title as headline, and real AI summary (or distinct Feishu summary) below it.
+  // Prefer real GitHub PR title as headline, and full AI summary (or distinct Feishu summary) below it.
   const headline =
     pr.title && pr.title !== `PR #${pr.number}`
       ? pr.title
@@ -1803,7 +1864,6 @@ function ScrumPrTableRow({
   const docSummary = (pr.summary ?? "").trim();
   const secondarySummary =
     aiSummary || (docSummary && docSummary !== headline ? docSummary : "");
-  const isLongSummary = secondarySummary.length > 105;
 
   const ownerDisplay = (pr.owner_text ?? "").trim() || pr.author;
   const reviewerDisplay =
@@ -1818,7 +1878,7 @@ function ScrumPrTableRow({
     <tr
       className={`scrum-pr-tr${pr.dirty ? " is-dirty" : ""}${pr.state !== "open" ? " is-closed" : ""}${pr.has_drift ? " has-drift" : ""}`}
     >
-      {/* Col 1: PR # + Priority Tier + Internal/External + GitHub Live + Drift Alerts */}
+      {/* Col 1: PR # + Priority Tier + Internal/External + Age + Alerts */}
       <td className="scrum-td-pr">
         <div className="stack" style={{ gap: 5 }}>
           <div className="row" style={{ gap: 5, alignItems: "center", flexWrap: "wrap" }}>
@@ -1842,19 +1902,18 @@ function ScrumPrTableRow({
             ) : pr.score_text ? (
               <span className="scrum-tier-badge tier-muted">{pr.score_text}</span>
             ) : null}
-            <span
-              className={`scrum-origin-tag ${pr.is_internal ? "is-internal" : "is-external"}`}
-              title={pr.author_association || undefined}
-            >
-              {pr.is_internal ? t("Internal") : t("External")}
-            </span>
             {pr.dirty && (
               <span className="scrum-dirty-dot" title={t("Pending Feishu sync")} />
             )}
           </div>
 
           <div className="row" style={{ gap: 5, alignItems: "center", flexWrap: "wrap" }}>
-            <span className={`pill small ${liveCls}`}>{pr.status_label}</span>
+            <span
+              className={`scrum-origin-tag ${pr.is_internal ? "is-internal" : "is-external"}`}
+              title={pr.author_association || undefined}
+            >
+              {pr.is_internal ? t("Internal") : t("External")}
+            </span>
             {pr.age_hours > 0 && (
               <span className="small muted num">{fmtAge(pr.age_hours)}</span>
             )}
@@ -1872,9 +1931,9 @@ function ScrumPrTableRow({
         </div>
       </td>
 
-      {/* Col 2: Title + Diff Size + AI Core Summary + Mainline & Relevance */}
+      {/* Col 2: Title + Diff Size + FULL AI Core Summary + Mainline & Relevance */}
       <td className="scrum-td-summary">
-        <div className="stack" style={{ gap: 4 }}>
+        <div className="stack" style={{ gap: 5 }}>
           <div className="row" style={{ gap: 6, alignItems: "baseline" }}>
             <Link to={prPath(repo, pr.number)} className="scrum-pr-link">
               {headline}
@@ -1890,11 +1949,7 @@ function ScrumPrTableRow({
           </div>
 
           {secondarySummary && (
-            <div
-              className={`scrum-ai-summary${summaryExpanded ? " is-expanded" : ""}${isLongSummary ? " is-clickable" : ""}`}
-              onClick={isLongSummary ? onToggleSummary : undefined}
-              title={isLongSummary && !summaryExpanded ? secondarySummary : undefined}
-            >
+            <div className="scrum-ai-summary">
               {secondarySummary}
             </div>
           )}
@@ -1931,27 +1986,55 @@ function ScrumPrTableRow({
         </div>
       </td>
 
-      {/* Col 3: Doc Status (inline editable dropdown aligned with Feishu Bitable SingleSelect) */}
+      {/* Col 3: Live System Status + Feishu Table Status + 1-click Align */}
       <td className="scrum-td-status">
-        {canEdit && opts.length > 0 ? (
-          <select
-            className={`scrum-status-select ${docStatusTone(currentStatus)}`}
-            value={currentStatus}
-            onChange={(e) => onChangeStatus(e.target.value)}
-            aria-label={t("Doc Status")}
-          >
-            <option value="">—</option>
-            {opts.map((st) => (
-              <option key={st} value={st}>
-                {st}
-              </option>
-            ))}
-          </select>
-        ) : currentStatus ? (
-          <span className={`scrum-status-pill ${docStatusTone(currentStatus)}`}>{currentStatus}</span>
-        ) : (
-          <span className="small muted">—</span>
-        )}
+        <div className="stack" style={{ gap: 5 }}>
+          <div className="row" style={{ gap: 4, alignItems: "center", flexWrap: "wrap" }}>
+            <span className="scrum-sys-label">{t("System")}</span>
+            <span className={`pill small ${liveCls}`}>{pr.status_label}</span>
+          </div>
+
+          {canEdit && opts.length > 0 ? (
+            <select
+              className={`scrum-status-select ${docStatusTone(currentStatus)}`}
+              value={currentStatus}
+              onChange={(e) => onChangeStatus(e.target.value)}
+              aria-label={t("Doc Status")}
+            >
+              <option value="">—</option>
+              {opts.map((st) => (
+                <option key={st} value={st}>
+                  {st}
+                </option>
+              ))}
+            </select>
+          ) : currentStatus ? (
+            <span className={`scrum-status-pill ${docStatusTone(currentStatus)}`}>{currentStatus}</span>
+          ) : (
+            <span className="small muted">—</span>
+          )}
+
+          {canEdit && pr.suggested_action === "update_status" && pr.suggested_doc_status && (
+            <button
+              type="button"
+              className="scrum-align-inline-btn"
+              onClick={() => onChangeStatus(pr.suggested_doc_status!)}
+              title={pr.suggested_reason || undefined}
+            >
+              <span>↳ {t("Align to")} {pr.suggested_doc_status}</span>
+            </button>
+          )}
+          {canEdit && pr.suggested_action === "remove" && (
+            <button
+              type="button"
+              className="scrum-align-inline-btn is-remove"
+              onClick={onRemove}
+              title={pr.suggested_reason || undefined}
+            >
+              <span>↳ {pr.suggested_reason || t("Remove row")} · {t("Remove row")}</span>
+            </button>
+          )}
+        </div>
       </td>
 
       {/* Col 4: Owner / Reviewer */}

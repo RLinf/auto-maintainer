@@ -596,6 +596,9 @@ export interface ScrumFocusPr {
   merge_phase: string;
   status_label: string;
   doc_status?: string;
+  suggested_doc_status?: string;
+  suggested_action?: "" | "update_status" | "remove";
+  suggested_reason?: string;
   owner_text?: string;
   reviewer_text?: string;
   score_text?: string;

@@ -81,6 +81,11 @@ class ScrumTrackedPrsSaveBody(BaseModel):
     tracked_prs: list[ScrumTrackedPr] = Field(default_factory=list, max_length=100)
 
 
+class ScrumAlignStatusBody(BaseModel):
+    numbers: list[int] | None = None
+    remove_closed: bool = False
+
+
 class ScrumSettingsBody(BaseModel):
     auto_sync_feishu: bool | None = None
     scrum_source_id: str | None = None
@@ -300,6 +305,104 @@ async def _bootstrap_from_cache(
 _INTERNAL_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 _MERGE_TODAY_TOKENS = ("merge today", "今日 merge", "今日合入", "ready to merge")
 _PENDING_DOC_TOKENS = ("pending", "排队", "未 ready", "待 review", "待评审")
+_UNDER_REVIEW_TOKENS = (
+    "under review",
+    "正在 review",
+    "正在评审",
+    "reviewing",
+    "审阅中",
+)
+_NOT_READY_TOKENS = ("未 ready", "not ready", "draft", "学生")
+_MANUAL_HOLD_TOKENS = ("reject", "拒绝", "内部", "hold", "暂缓")
+
+
+def _match_status_option(options: list[str], tokens: tuple[str, ...]) -> str:
+    for opt in options:
+        low = opt.strip().lower()
+        if any(tok in low for tok in tokens):
+            return opt
+    return ""
+
+
+def _suggest_doc_status(
+    pr: PrSnapshot | None,
+    *,
+    doc_status: str,
+    status_options: list[str],
+    rstate: ReviewState,
+    ci_state: str,
+    merge_phase: str,
+    armed: bool,
+    has_conflict: bool,
+) -> tuple[str, str, str]:
+    """Map live Auto-Maintainer / GitHub system state onto the Scrum table's status options.
+
+    Returns ``(suggested_doc_status, suggested_action, suggested_reason)`` where
+    ``suggested_action`` is ``""`` (already aligned), ``"update_status"``, or ``"remove"``.
+    """
+    if pr is None:
+        return "", "", ""
+    if pr.state == PrState.MERGED:
+        return "", "remove", "GitHub 已合入"
+    if pr.state == PrState.CLOSED:
+        return "", "remove", "GitHub 已关闭"
+
+    opts = [o for o in status_options if o.strip()]
+    if not opts:
+        opts = ["Pending Review", "Under Review", "Merge Today"]
+
+    ds_clean = (doc_status or "").strip()
+    ds_low = ds_clean.lower()
+    # Respect intentional manual hold/internal tags unless the PR is actively armed for merge
+    if ds_low and any(tok in ds_low for tok in _MANUAL_HOLD_TOKENS) and not armed:
+        return "", "", ""
+
+    opt_not_ready = _match_status_option(opts, _NOT_READY_TOKENS)
+    opt_pending = _match_status_option(opts, _PENDING_DOC_TOKENS)
+    opt_under = _match_status_option(opts, _UNDER_REVIEW_TOKENS)
+    opt_merge = _match_status_option(opts, _MERGE_TODAY_TOKENS)
+
+    approved = pr.review_decision == "APPROVED" or (
+        rstate == ReviewState.UP_TO_DATE
+        and any(r.state == ReviewEventState.APPROVED for r in pr.reviews)
+    )
+    ci_failed = ci_state == "failed" or merge_phase == "failed"
+    has_review_activity = (
+        len(pr.reviews) > 0
+        or rstate
+        in (
+            ReviewState.FOLLOWUP_REVIEW,
+            ReviewState.APPROVED_NEW_COMMITS,
+            ReviewState.UP_TO_DATE,
+        )
+        or pr.review_decision in ("APPROVED", "CHANGES_REQUESTED")
+    )
+
+    target = ""
+    reason = ""
+    if armed or (approved and not ci_failed and not has_conflict and not pr.is_draft):
+        target = opt_merge or opt_under
+        reason = "已进入合并队列" if armed else "已批准且满足合入条件"
+    elif pr.is_draft:
+        target = opt_not_ready or opt_pending
+        reason = "PR 仍为 Draft"
+    elif has_review_activity:
+        target = opt_under
+        if approved and (ci_failed or has_conflict):
+            reason = "已批准但存在 CI/冲突阻塞"
+        elif pr.review_decision == "CHANGES_REQUESTED":
+            reason = "评审要求修改中"
+        elif pr.reviews:
+            reason = f"已有 {len(pr.reviews)} 条评审记录"
+        else:
+            reason = "已进入评审流程"
+    else:
+        target = opt_pending
+        reason = "尚无评审，等待认领"
+
+    if target and target != ds_clean:
+        return target, "update_status", reason
+    return "", "", ""
 
 
 def _size_bucket(additions: int, deletions: int) -> str:
@@ -565,6 +668,23 @@ async def _build_focus_prs(
             has_conflict=has_conflict,
             idle_hours=idle_hours,
         )
+        bt_options = (
+            list(board.embedded_bitable.status_options)
+            if board.embedded_bitable is not None
+            else []
+        )
+        sug_status, sug_action, sug_reason = _suggest_doc_status(
+            pr,
+            doc_status=doc_status,
+            status_options=bt_options,
+            rstate=rstate,
+            ci_state=ci_state,
+            merge_phase=merge_phase,
+            armed=arm is not None,
+            has_conflict=has_conflict,
+        )
+        if sug_action:
+            has_drift = True
         additions = pr.additions if pr is not None else 0
         deletions = pr.deletions if pr is not None else 0
         files_count = len(pr.files) if pr is not None else 0
@@ -610,6 +730,9 @@ async def _build_focus_prs(
                 "merge_phase": merge_phase,
                 "status_label": status_label,
                 "doc_status": doc_status,
+                "suggested_doc_status": sug_status,
+                "suggested_action": sug_action,
+                "suggested_reason": sug_reason,
                 "owner_text": tp.owner_text if tp else "",
                 "reviewer_text": tp.reviewer_text if tp else "",
                 "score_text": (tp.score_text if tp else "") if include_scores else "",
@@ -731,16 +854,19 @@ def _pr_status_label(
         return "CI失败"
     if ci_state == "running":
         return "CI运行中"
-    if rstate in (
-        ReviewState.NEW_REVIEW,
-        ReviewState.FOLLOWUP_REVIEW,
-        ReviewState.APPROVED_NEW_COMMITS,
+    if pr.review_decision == "APPROVED" or (
+        rstate == ReviewState.UP_TO_DATE
+        and any(r.state == ReviewEventState.APPROVED for r in pr.reviews)
     ):
+        return "已批准"
+    if pr.review_decision == "CHANGES_REQUESTED":
+        return "待修改"
+    if rstate in (ReviewState.FOLLOWUP_REVIEW, ReviewState.APPROVED_NEW_COMMITS):
+        return "待复审"
+    if rstate == ReviewState.UP_TO_DATE or len(pr.reviews) > 0:
+        return "评审中"
+    if rstate == ReviewState.NEW_REVIEW:
         return "待评审"
-    if rstate == ReviewState.UP_TO_DATE:
-        if any(r.state == ReviewEventState.APPROVED for r in pr.reviews):
-            return "已批准"
-        return "已评审"
     return "进行中"
 
 
@@ -1225,6 +1351,56 @@ def build_router() -> APIRouter:
         await save_scrum_board(service, board)
         return {
             "ok": True,
+            "tracked_prs": [tp.model_dump(mode="json") for tp in board.tracked_prs],
+        }
+
+    @r.post("/repos/{repo:path}/scrum/tracked-prs/align-status")
+    async def align_scrum_tracked_prs_status(
+        request: Request,
+        repo: str,
+        body: ScrumAlignStatusBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Align Scrum table ``doc_status`` values with live Auto-Maintainer / GitHub state."""
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_propose(service, user, repo)
+        roadmap = await service.knowledge.mainlines(repo)
+        board = await load_scrum_board(service, repo)
+        focus_prs, _, _ = await _build_focus_prs(service, repo, board, roadmap)
+        by_num = {r["number"]: r for r in focus_prs}
+        target_set = set(body.numbers) if body.numbers is not None else None
+
+        updated = 0
+        removed = 0
+        next_rows: list[ScrumTrackedPr] = []
+        for tp in board.tracked_prs:
+            info = by_num.get(tp.number)
+            in_scope = target_set is None or tp.number in target_set
+            if info is not None and in_scope:
+                action = info.get("suggested_action") or ""
+                if action == "remove" and body.remove_closed:
+                    removed += 1
+                    continue
+                if action == "update_status":
+                    next_status = str(info.get("suggested_doc_status") or "").strip()
+                    if next_status and next_status != tp.doc_status:
+                        next_rows.append(
+                            tp.model_copy(
+                                update={"doc_status": next_status, "dirty": True}
+                            )
+                        )
+                        updated += 1
+                        continue
+            next_rows.append(tp)
+
+        if updated or removed:
+            board.tracked_prs = next_rows
+            await save_scrum_board(service, board)
+        return {
+            "ok": True,
+            "updated": updated,
+            "removed": removed,
             "tracked_prs": [tp.model_dump(mode="json") for tp in board.tracked_prs],
         }
 

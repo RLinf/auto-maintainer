@@ -4012,6 +4012,13 @@ const zh: Record<string, string> = {
   "High-priority / critical-path Open PRs not yet in your Scrum table": "以下高优或主线核心 Open PR 尚未加入当前 Scrum 表格，可一键补录以防遗漏：",
   "Add to table": "加入表格",
   "Unassigned": "待分配",
+  "System / Table Status": "系统 / 表格状态",
+  "Align to": "对齐为",
+  "Align table statuses": "一键对齐表格状态",
+  "Remove merged/closed": "清理已合入/关闭",
+  "Aligned": "已对齐",
+  "Table statuses aligned with system state": "表格状态已按系统状态对齐",
+  "Merged/closed rows removed": "已清理合入/关闭的 PR 行",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

@@ -738,5 +738,62 @@ async def test_scrum_table_enriches_planning_signals_and_unlisted_high_prio(
             assert unlisted[0]["tier"] == "P0"
             assert "P0 高优" in unlisted[0]["reasons"]
             assert "死锁" in unlisted[0]["ai_summary"]
+
+            # Test system-to-table status alignment endpoint:
+            # Give #102 an APPROVED review (ready to merge) and mark #101 as MERGED
+            now = h.clock.now()
+            await h.service.store.save_snapshot(
+                make_pr(
+                    number=102,
+                    title="docs: fix typo",
+                    author="community_dev",
+                    author_association="CONTRIBUTOR",
+                    review_decision="APPROVED",
+                    reviews=[
+                        Review(
+                            id=99,
+                            author="maria",
+                            state=ReviewEventState.APPROVED,
+                            commit_id="a" * 40,
+                            submitted_at=now,
+                        )
+                    ],
+                )
+            )
+            await h.service.store.save_snapshot(
+                make_pr(
+                    number=101,
+                    title="feat(embodiment): support RMBench SFT",
+                    author="bob",
+                    state=PrState.MERGED,
+                )
+            )
+            res2 = await c.get(f"/api/repos/{REPO}/scrum")
+            assert res2.status_code == 200
+            by_num2 = {p["number"]: p for p in res2.json()["focus_prs"]}
+            assert by_num2[102]["suggested_action"] == "update_status"
+            assert by_num2[102]["suggested_doc_status"] == "Merge Today"
+            assert by_num2[101]["suggested_action"] == "remove"
+
+            # Batch align updates #102 to Merge Today (and keeps #101 when remove_closed=False)
+            al_res = await c.post(
+                f"/api/repos/{REPO}/scrum/tracked-prs/align-status",
+                json={"remove_closed": False},
+            )
+            assert al_res.status_code == 200, al_res.text
+            assert al_res.json()["updated"] == 1
+            assert al_res.json()["removed"] == 0
+            row102 = next(r for r in al_res.json()["tracked_prs"] if r["number"] == 102)
+            assert row102["doc_status"] == "Merge Today"
+            assert row102["dirty"] is True
+
+            # Cleanup merged rows removes #101
+            rm_res = await c.post(
+                f"/api/repos/{REPO}/scrum/tracked-prs/align-status",
+                json={"remove_closed": True},
+            )
+            assert rm_res.status_code == 200
+            assert rm_res.json()["removed"] == 1
+            assert [r["number"] for r in rm_res.json()["tracked_prs"]] == [102]
     finally:
         await h.close()
