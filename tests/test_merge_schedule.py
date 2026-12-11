@@ -2898,6 +2898,28 @@ async def test_a_resolution_that_writes_something_new_is_not_pushed(
     assert not await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
 
 
+async def test_a_union_only_minor_resolution_still_refuses_a_deleted_file(
+    harness: Harness,
+) -> None:
+    """With ``union_only`` (the default for minor conflicts), deleting a conflicted
+    file is still refused rather than auto-pushed."""
+    from auto_maintainer.domain.agents import AgentResult
+
+    h = harness
+    _conflicting(h)
+
+    def remove(task: Any) -> AgentResult:
+        (Path(task.workdir) / "README.md").unlink()
+        return AgentResult(runtime="scripted", ok=True, text="Removed README.md.")
+
+    h.runner.on("fix", remove)
+    await _schedule(h, 42)
+    await h.settle()
+    failed = await _phase(h, 42)
+    assert failed.phase == "failed" and "missing after resolution" in failed.detail
+    assert not await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+
+
 async def test_with_resolving_off_a_conflict_goes_to_the_failure_lane(
     tmp_path: Path,
 ) -> None:
@@ -4672,6 +4694,51 @@ async def test_resolve_all_resolves_code_conflicts_without_kind_or_union_limits(
         )
         await h.settle()
         assert [w["number"] for w in h.forge.writes_of("merge")] == [42]
+    finally:
+        await h.close()
+
+
+async def test_resolve_all_records_deleted_conflicted_file_and_pushes(
+    tmp_path: Path,
+) -> None:
+    """With ``merge.schedule.resolve_all`` enabled, deleting a conflicted file during
+    resolution records it in ``deleted`` and passes it to the publisher."""
+    from auto_maintainer.domain.agents import AgentResult
+
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "merge": {
+                "enabled": True,
+                "schedule": {
+                    "resolve": {"enabled": False},
+                    "resolve_all": True,
+                },
+            }
+        },
+    )
+    try:
+        await h.service.a.user_tokens.set("maria", UserToken(token="m"))
+        h.forge.set_permission(REPO, "bob", Permission.WRITE)
+        removed = "docs/source-en/rst_source/extending/session_server_runner.rst"
+        _conflicting(h, path=removed)
+
+        def remove(task: Any) -> AgentResult:
+            (Path(task.workdir) / removed).unlink()
+            return AgentResult(runtime="scripted", ok=True, text=f"Removed {removed}.")
+
+        h.runner.on("fix", remove)
+        await _schedule(h, 42)
+        await h.settle()
+        [fix] = await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+        assert fix.status == ActionStatus.EXECUTED
+        assert fix.action.payload["resolved"] == {}
+        assert fix.action.payload["deleted"] == [removed]
+        assert fix.action.payload["files"] == [removed]
+        publisher = await h.service.a.publisher_for_user("maria", None)  # type: ignore[misc]
+        [pushed] = publisher.published
+        assert pushed["resolved"] == {}
+        assert pushed["deleted"] == [removed]
     finally:
         await h.close()
 

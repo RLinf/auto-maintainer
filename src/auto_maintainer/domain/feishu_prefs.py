@@ -32,6 +32,9 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 FEISHU_USER_PREFS_PREFIX = "feishu_user_prefs:"
+FEISHU_SELF_IMPROVE_GROUPS_KEY = "feishu_self_improve_groups"
+"""Store state key tracking Feishu group chats that initiated self-improvement PRs
+so PR open, merge, and deploy status cards feed back to the originating group."""
 
 
 def feishu_user_prefs_key(login: str) -> str:

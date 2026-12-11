@@ -459,11 +459,13 @@ class FixPrPayload(_Payload):
     whose scheduling approves it (``actuator/pipeline.py:SCHEDULED``)."""
     merge_ref: str | None = None
     """When set, the commit merges this branch of the base repository, at
-    ``merge_sha``, into the PR: a merge commit, with ``resolved`` for the files that
-    conflict. ``patch`` then only shows the resolution."""
+    ``merge_sha``, into the PR: a merge commit, with ``resolved`` and ``deleted``
+    for the files that conflict. ``patch`` then only shows the resolution."""
     merge_sha: str | None = None
     resolved: dict[str, str] = Field(default_factory=dict)
     """The resolved content of each file the merge conflicts in, by path."""
+    deleted: list[str] = Field(default_factory=list)
+    """Conflicted files removed during merge resolution (for example with ``git rm``)."""
     files: list[str] = Field(default_factory=list)
     findings: list[str] = Field(default_factory=list)
     """The review findings this addresses, by id."""

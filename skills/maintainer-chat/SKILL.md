@@ -60,6 +60,8 @@ auto-maintainer is a full-lifecycle repository operations and project management
 - `governance`: have an agent fill in or change the repository's People record (`people_mode: edit`) or check role promotions (`people_mode: members`).
 - `add_repo`: onboard a repository; waits on a card.
 - `improve`: a change to the service's own code, only when nothing above does what is asked.
+- `code_merge`: merge an open self-improvement PR on the service's own repository (`code_repo`); pass `number`. Strictly gated on the service owner/maintainer (`code_maintainer`), refuses conflicts or unpassed CI, and never deploys by itself. Only emit when explicitly asked (check `am-read /api/service` first).
+- `service_deploy`: deploy the service's own repository default branch; pass optional `sha` or omit for the latest fetched tip (or the commit produced by a preceding `code_merge` in the same turn). Strictly gated on `code_maintainer`. Only emit when explicitly asked.
 
 ## Reading the service's records
 

@@ -276,15 +276,21 @@ class MergeBasePlaybook(Playbook):
                 return PlaybookResult(failed=f"the merge agent failed: {answer.error}")
             await ctx.keep_work_session(answer, workdir)
             resolved: dict[str, str] = {}
+            deleted: list[str] = []
             left: list[str] = []
             for name in attempt.conflicts:
                 path = Path(workdir) / name
+                if not path.is_file():
+                    deleted.append(name)
+                    continue
                 text = path.read_text(encoding="utf-8", errors="replace")
                 if unresolved(text):
                     left.append(name)
                 resolved[name] = text
+            deleted.sort()
+            touched = sorted(set(resolved) | set(deleted))
             shown = only_files(
-                (await ctx.workspace.changes(workdir)).patch, set(resolved)
+                (await ctx.workspace.changes(workdir)).patch, set(touched)
             )
         finally:
             await ctx.workspace.release(workdir)
@@ -299,7 +305,7 @@ class MergeBasePlaybook(Playbook):
         )
         rationale = (
             f"merge {base} at {short_sha(attempt.merge_sha)} into "
-            f"{short_sha(pr.head_sha)}, resolving {len(resolved)} conflicted files"
+            f"{short_sha(pr.head_sha)}, resolving {len(touched)} conflicted files"
         )
         action = make_action(
             ActionKind.PR_FIX,
@@ -309,11 +315,12 @@ class MergeBasePlaybook(Playbook):
                 body=account,
                 patch=shown,
                 base_sha=pr.head_sha,
-                files=sorted(resolved),
+                files=touched,
                 target="branch",
                 merge_ref=base,
                 merge_sha=attempt.merge_sha,
                 resolved=resolved,
+                deleted=deleted,
                 runtime=answer.runtime,
                 requested_by=by,
             ),
@@ -325,7 +332,11 @@ class MergeBasePlaybook(Playbook):
         )
         return PlaybookResult(
             actions=[action],
-            result={"resolved": sorted(resolved), "merge_sha": attempt.merge_sha},
+            result={
+                "resolved": sorted(resolved),
+                **({"deleted": deleted} if deleted else {}),
+                "merge_sha": attempt.merge_sha,
+            },
         )
 
     async def _for_service_pr(
@@ -660,11 +671,15 @@ class MergeBasePlaybook(Playbook):
                 return await refuse(f"the agent failed: {answer.error}")
             await ctx.keep_work_session(answer, workdir)
             resolved: dict[str, str] = {}
+            deleted: list[str] = []
             problems: list[str] = []
             for name in attempt.conflicts:
                 target = Path(workdir) / name
-                if not target.exists():
-                    problems.append(f"{name}: file is missing after resolution")
+                if not target.is_file():
+                    if not resolve_all and plan.union_only:
+                        problems.append(f"{name}: file is missing after resolution")
+                    else:
+                        deleted.append(name)
                     continue
                 text = target.read_text(encoding="utf-8", errors="replace")
                 resolved[name] = text
@@ -675,8 +690,10 @@ class MergeBasePlaybook(Playbook):
                     why = union_problem(side.base, side.ours, side.theirs, text)
                     if why:
                         problems.append(f"{name}: {why}")
+            deleted.sort()
+            touched = sorted(set(resolved) | set(deleted))
             shown = only_files(
-                (await ctx.workspace.changes(workdir)).patch, set(resolved)
+                (await ctx.workspace.changes(workdir)).patch, set(touched)
             )
         finally:
             await ctx.workspace.release(workdir)
@@ -697,12 +714,17 @@ class MergeBasePlaybook(Playbook):
             answer.runtime,
             kinds,
             armed=int(arm.armed_at.timestamp()),
+            deleted=deleted,
         )
         await note("proposed", action_id=action.id)
         return PlaybookResult(
             actions=[action],
             events=[wake],
-            result={"resolved": sorted(resolved), "merge_sha": attempt.merge_sha},
+            result={
+                "resolved": sorted(resolved),
+                **({"deleted": deleted} if deleted else {}),
+                "merge_sha": attempt.merge_sha,
+            },
         )
 
 
@@ -755,10 +777,13 @@ def _resolution(
     runtime: str | None,
     kinds: dict,
     armed: int = 0,
+    deleted: list[str] | None = None,
 ) -> Action:
     """The schedule's ``pr.fix`` pushing the resolution onto the PR's branch as the
     maintainer who scheduled it: a merge commit only ``only_base_merged`` keeps the
     schedule through (``Merge <base> into #<n>``)."""
+    deleted_list = sorted(deleted or ())
+    touched = sorted(set(resolved) | set(deleted_list))
     names = sorted({k.name for k in kinds.values() if k is not None})
     what = (
         f"Minor conflicts ({', '.join(names)})" if names else f"Conflicts with {base}"
@@ -775,11 +800,12 @@ def _resolution(
             body=body,
             patch=patch,
             base_sha=pr.head_sha,
-            files=sorted(resolved),
+            files=touched,
             target="branch",
             merge_ref=base,
             merge_sha=merge_sha,
             resolved=resolved,
+            deleted=deleted_list,
             runtime=runtime,
             requested_by=by,
         ),
@@ -789,7 +815,7 @@ def _resolution(
         discriminator=f"schedule:{armed}:resolve:{pr.head_sha[:12]}",
         rationale=f"merge {base} at {short_sha(merge_sha)} into "
         f"{short_sha(pr.head_sha)}, resolving {rationale_what} in "
-        f"{len(resolved)} files; scheduled by {by}",
+        f"{len(touched)} files; scheduled by {by}",
         draft_for=by,
         provenance=Provenance(requested_by=by, scheduled_by=by),
     )
