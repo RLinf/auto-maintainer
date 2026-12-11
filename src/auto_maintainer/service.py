@@ -59,6 +59,7 @@ from .domain.actions import (
 from .domain.agents import AgentInstall, AgentLogin, AgentQuota
 from .domain.clock import Clock
 from .domain.events import Event, EventKind
+from .domain.feishu_prefs import FEISHU_SELF_IMPROVE_GROUPS_KEY
 from .domain.labs import owns
 from .domain.memory import (
     MemoryChange,
@@ -731,6 +732,25 @@ class Service:
                 data=record,
             )
         )
+        raw_si = await self.store.get_state(FEISHU_SELF_IMPROVE_GROUPS_KEY)
+        if isinstance(raw_si, list) and any(
+            isinstance(item, dict)
+            and item.get("feishu_chat_id")
+            and item.get("merged_at")
+            and not item.get("deployed_at")
+            for item in raw_si
+        ):
+            await self.bus.publish(
+                Event(
+                    kind=EventKind.ACTION_EXECUTED,
+                    repo=self.settings.code_repo,
+                    payload={
+                        "kind": str(ActionKind.SERVICE_DEPLOY),
+                        "status": str(ActionStatus.EXECUTED),
+                        "ref": record,
+                    },
+                )
+            )
 
     async def start(self) -> None:
         for piece in self.a.background:
