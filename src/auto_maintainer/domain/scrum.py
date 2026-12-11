@@ -99,6 +99,26 @@ class ReleaseInfo(BaseModel):
     milestones: list[str] = Field(default_factory=list, max_length=12)
 
 
+class EmbeddedBitableRef(BaseModel):
+    """Metadata for a Feishu Bitable embedded via ``reference_base`` inside a Scrum doc."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    app_token: str
+    table_id: str
+    view_id: str | None = None
+    title: str = ""
+    section_heading: str = ""
+    pr_field: str = "PR Index"
+    summary_field: str = "PR Summary"
+    status_field: str = "Status"
+    status_options: list[str] = Field(default_factory=list)
+    owner_field: str = "PR负责人"
+    reviewer_field: str = "Reviewer"
+    comments_field: str = "Comments"
+    score_field: str = "score"
+
+
 class ScrumEntry(BaseModel):
     """One daily Scrum progress update, TODO item, or blocker."""
 
@@ -109,6 +129,7 @@ class ScrumEntry(BaseModel):
     mainline_title: str = Field(default="", max_length=160)
     deliverable_id: str | None = None
     subtopic: str = Field(default="", max_length=160)
+    indent: int = Field(default=0, ge=0, le=5)
     text: str = Field(min_length=1, max_length=2000)
     kind: ScrumEntryKind = "progress"
     done: bool = False
@@ -119,14 +140,23 @@ class ScrumEntry(BaseModel):
 
 
 class ScrumTrackedPr(BaseModel):
-    """One PR pinned/tracked in the Scrum ``# PR`` standup table."""
+    """One PR row aligned with the Scrum ``# PR`` table (or embedded Feishu Bitable)."""
 
     model_config = ConfigDict(extra="ignore")
 
     number: int
-    note: str = Field(default="", max_length=400)
+    record_id: str | None = None
+    summary: str = Field(default="", max_length=600)
+    doc_status: str = Field(default="", max_length=80)
+    owner_text: str = Field(default="", max_length=160)
+    reviewer_text: str = Field(default="", max_length=200)
+    score_text: str = Field(default="", max_length=32)
+    note: str = Field(default="", max_length=2000)
+    """Progress comments text (maps 1:1 to Bitable ``Comments`` column)."""
     priority_tag: str = Field(default="", max_length=24)
     pinned: bool = True
+    dirty: bool = False
+    """True when modified locally in Auto-Maintainer and pending Bitable write-back."""
 
 
 class ScrumDay(BaseModel):
@@ -150,7 +180,8 @@ class ScrumBoardState(BaseModel):
 
     repo: str
     release: ReleaseInfo = Field(default_factory=ReleaseInfo)
-    tracked_prs: list[ScrumTrackedPr] = Field(default_factory=list, max_length=100)
+    tracked_prs: list[ScrumTrackedPr] = Field(default_factory=list, max_length=200)
+    embedded_bitable: EmbeddedBitableRef | None = None
     days: dict[str, ScrumDay] = Field(default_factory=dict)
     auto_sync_feishu: bool = False
     """Default manual write-back; users may toggle auto-sync on the Roadmap page."""
@@ -365,6 +396,8 @@ def parse_feishu_scrum_markdown(
                 pending_todo_mode = False
                 continue
 
+            lead_spaces = len(raw_line) - len(raw_line.lstrip(" "))
+            raw_indent = min(5, lead_spaces // 2)
             body = _LIST_PREFIX_RE.sub("", line).strip()
             if not body:
                 continue
@@ -389,7 +422,12 @@ def parse_feishu_scrum_markdown(
                 rest_no_mentions = _AT_HANDLE_RE.sub("", rest_clean).strip(" ：:·,-")
                 if head_txt and not rest_no_mentions and len(head_txt) <= 80:
                     ml_id, ml_title = _match_mainline(head_txt, roadmap)
-                    if ml_id is not None or not current_ml_title:
+                    if (
+                        (raw_indent == 0)
+                        and (ml_id is not None or not current_ml_title)
+                        or ml_id is not None
+                        and raw_indent <= 1
+                    ):
                         current_ml_id = ml_id
                         current_ml_title = ml_title
                         current_subtopic = ""
@@ -438,6 +476,7 @@ def parse_feishu_scrum_markdown(
                     mainline_id=current_ml_id,
                     mainline_title=current_ml_title,
                     subtopic=current_subtopic,
+                    indent=max(0, raw_indent - 1) if raw_indent > 0 else 0,
                     text=cleaned[:2000],
                     kind=kind,
                     done=done,
@@ -447,6 +486,206 @@ def parse_feishu_scrum_markdown(
             )
 
     return release, days, pr_nums
+
+
+def _pick_field_name(
+    fields_meta: Sequence[Mapping[str, Any]], candidates: Sequence[str], default: str
+) -> str:
+    by_low = {
+        str(f.get("field_name") or "").strip().lower(): str(
+            f.get("field_name") or ""
+        ).strip()
+        for f in fields_meta
+        if f.get("field_name")
+    }
+    for cand in candidates:
+        got = by_low.get(cand.lower())
+        if got:
+            return got
+    for cand in candidates:
+        low_c = cand.lower()
+        for low_name, orig in by_low.items():
+            if low_c in low_name:
+                return orig
+    return default
+
+
+def _cell_to_text(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, dict):
+        if "text" in val and val["text"]:
+            return str(val["text"]).strip()
+        if "link" in val and val["link"]:
+            return str(val["link"]).strip()
+        if "name" in val and val["name"]:
+            return str(val["name"]).strip()
+        return ""
+    if isinstance(val, list):
+        parts = [_cell_to_text(item) for item in val]
+        return "\n".join(p for p in parts if p)
+    return str(val).strip()
+
+
+def _extract_pr_num_from_cell(val: Any, repo: str = "") -> int | None:
+    repo_low = (repo or "").lower()
+    if isinstance(val, dict):
+        link = str(val.get("link") or "")
+        text = str(val.get("text") or "")
+        m = _GH_PR_RE.search(link) or _GH_PR_RE.search(text)
+        if m:
+            if not repo_low or m.group(1).lower() == repo_low:
+                return int(m.group(2))
+            return None
+        if text.strip().lstrip("#").isdigit():
+            return int(text.strip().lstrip("#"))
+        return None
+    raw = _cell_to_text(val)
+    if not raw:
+        return None
+    m = _GH_PR_RE.search(raw)
+    if m:
+        if not repo_low or m.group(1).lower() == repo_low:
+            return int(m.group(2))
+        return None
+    m2 = re.search(r"(?:^|\b)#?(\d{1,7})\b", raw)
+    return int(m2.group(1)) if m2 else None
+
+
+def parse_embedded_bitable_for_repo(
+    embedded_tables: Sequence[Mapping[str, Any]],
+    *,
+    repo: str,
+) -> tuple[EmbeddedBitableRef | None, list[ScrumTrackedPr]]:
+    """Select the embedded ``reference_base`` Bitable matching ``repo`` and parse its PR rows.
+
+    Matches generically by PR URL repository match first, then by repository short name
+    in the section heading or Bitable title.
+    """
+    if not embedded_tables:
+        return None, []
+
+    repo_low = (repo or "").lower()
+    short_low = repo_low.rsplit("/", 1)[-1]
+    best_tbl: Mapping[str, Any] | None = None
+    best_score = -1
+
+    for tbl in embedded_tables:
+        score = 0
+        heading = str(tbl.get("section_heading") or "").strip().lower()
+        title = str(tbl.get("title") or "").strip().lower()
+        records = tbl.get("records") or []
+        url_hits = 0
+        other_repo_hits = 0
+        for rec in records[:20]:
+            fields = rec.get("fields") or {}
+            for v in fields.values():
+                s = (
+                    str(v.get("link") or "") + " " + str(v.get("text") or "")
+                    if isinstance(v, dict)
+                    else str(v or "")
+                )
+                for m in _GH_PR_RE.finditer(s):
+                    if m.group(1).lower() == repo_low:
+                        url_hits += 1
+                    else:
+                        other_repo_hits += 1
+        if url_hits > 0:
+            score += 100 + url_hits
+        if other_repo_hits > 0 and url_hits == 0:
+            score -= 50
+        if short_low and (
+            heading == short_low
+            or short_low in heading.split()
+            or title.startswith(short_low)
+        ):
+            score += 30
+        elif short_low and short_low in title:
+            score += 15
+        if score > best_score and score > 0:
+            best_score = score
+            best_tbl = tbl
+
+    if best_tbl is None:
+        return None, []
+
+    fields_meta = best_tbl.get("fields") or []
+    pr_field = _pick_field_name(
+        fields_meta, ("PR Index", "PR", "Pull Request", "PR Link", "链接"), "PR Index"
+    )
+    summary_field = _pick_field_name(
+        fields_meta, ("PR Summary", "Summary", "Title", "标题", "摘要"), "PR Summary"
+    )
+    status_field = _pick_field_name(fields_meta, ("Status", "状态", "阶段"), "Status")
+    owner_field = _pick_field_name(
+        fields_meta, ("PR负责人", "Owner", "负责人", "作者"), "PR负责人"
+    )
+    reviewer_field = _pick_field_name(
+        fields_meta, ("Reviewer", "审阅人", "评审人"), "Reviewer"
+    )
+    comments_field = _pick_field_name(
+        fields_meta,
+        ("Comments", "进度", "进展", "备注", "Comment", "Notes"),
+        "Comments",
+    )
+    score_field = _pick_field_name(
+        fields_meta, ("score", "优先级", "评分", "Priority"), "score"
+    )
+
+    status_options: list[str] = []
+    for f in fields_meta:
+        if str(f.get("field_name") or "").strip() == status_field:
+            status_options = [
+                str(o.get("name") or "").strip()
+                for o in ((f.get("property") or {}).get("options") or [])
+                if o.get("name")
+            ]
+            break
+
+    ref = EmbeddedBitableRef(
+        app_token=str(best_tbl.get("app_token") or ""),
+        table_id=str(best_tbl.get("table_id") or ""),
+        view_id=str(best_tbl.get("view_id") or "") or None,
+        title=str(best_tbl.get("title") or ""),
+        section_heading=str(best_tbl.get("section_heading") or ""),
+        pr_field=pr_field,
+        summary_field=summary_field,
+        status_field=status_field,
+        status_options=status_options,
+        owner_field=owner_field,
+        reviewer_field=reviewer_field,
+        comments_field=comments_field,
+        score_field=score_field,
+    )
+
+    rows: list[ScrumTrackedPr] = []
+    seen: set[int] = set()
+    for rec in best_tbl.get("records") or []:
+        fields = rec.get("fields") or {}
+        rec_id = str(rec.get("record_id") or rec.get("id") or "").strip() or None
+        num = _extract_pr_num_from_cell(fields.get(pr_field), repo=repo)
+        if num is None or num in seen:
+            continue
+        seen.add(num)
+        rows.append(
+            ScrumTrackedPr(
+                number=num,
+                record_id=rec_id,
+                summary=_cell_to_text(fields.get(summary_field))[:600],
+                doc_status=_cell_to_text(fields.get(status_field))[:80],
+                owner_text=_cell_to_text(fields.get(owner_field))[:160],
+                reviewer_text=_cell_to_text(fields.get(reviewer_field))[:200],
+                score_text=_cell_to_text(fields.get(score_field))[:32],
+                note=_cell_to_text(fields.get(comments_field))[:2000],
+                pinned=True,
+                dirty=False,
+            )
+        )
+    return ref, rows
 
 
 def _format_owner_mentions(

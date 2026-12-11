@@ -303,11 +303,16 @@ export function ScrumBoardTab({
   const [dayDraft, setDayDraft] = useState<ScrumDay | null>(null);
   const [feishuDirty, setFeishuDirty] = useState(false);
   const [conflictInfo, setConflictInfo] = useState<ScrumPushResult | null>(null);
-  const [prFilter, setPrFilter] = useState<"all" | "tracked" | "review" | "ci" | "merge">("all");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [openOnly, setOpenOnly] = useState<boolean>(false);
+  const [prSearch, setPrSearch] = useState<string>("");
   const [mlFilter, setMlFilter] = useState<string>("all");
   const [addPrNum, setAddPrNum] = useState<string>("");
   const [editingNotePr, setEditingNotePr] = useState<number | null>(null);
   const [noteDraft, setNoteDraft] = useState<string>("");
+  const [editingPeoplePr, setEditingPeoplePr] = useState<number | null>(null);
+  const [ownerDraft, setOwnerDraft] = useState<string>("");
+  const [reviewerDraft, setReviewerDraft] = useState<string>("");
 
   // Quick-add entry form state
   const [newMainlineId, setNewMainlineId] = useState<string>("");
@@ -463,22 +468,73 @@ export function ScrumBoardTab({
   const activeDay: ScrumDay | null = dayDraft ?? data?.day ?? null;
   const focusPrs = data?.focus_prs ?? [];
   const dayEntries = activeDay?.entries ?? [];
+  const bitable = data?.embedded_bitable ?? null;
 
-  // Filtered focus PRs (must run before any early return to satisfy Rules of Hooks)
+  // All derived memos must run before any early return to satisfy React's Rules of Hooks.
+  const statusOptions = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const s of bitable?.status_options ?? []) {
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    }
+    for (const p of focusPrs) {
+      const s = (p.doc_status ?? "").trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    }
+    return out;
+  }, [bitable?.status_options, focusPrs]);
+
+  const statusCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of focusPrs) {
+      if (openOnly && p.state !== "open") continue;
+      const s = (p.doc_status ?? "").trim();
+      if (s) counts.set(s, (counts.get(s) ?? 0) + 1);
+    }
+    return counts;
+  }, [focusPrs, openOnly]);
+
+  const dirtyPrCount = useMemo(
+    () => focusPrs.filter((p) => p.dirty).length,
+    [focusPrs],
+  );
+
+  // Filtered focus PRs (aligned 1:1 with the Scrum PR table)
   const filteredPrs = useMemo(() => {
+    const q = prSearch.trim().toLowerCase();
     return focusPrs.filter((p) => {
+      if (openOnly && p.state !== "open") return false;
+      if (statusFilter !== "all" && (p.doc_status ?? "").trim() !== statusFilter) return false;
       if (mlFilter !== "all") {
         if (mlFilter === "unlinked" && p.mainline !== null) return false;
         if (mlFilter !== "unlinked" && p.mainline?.mainline_id !== mlFilter) return false;
       }
-      if (prFilter === "tracked") return p.tracked;
-      if (prFilter === "review")
-        return ["NEW_REVIEW", "FOLLOWUP_REVIEW", "APPROVED_NEW_COMMITS"].includes(p.review_state);
-      if (prFilter === "ci") return p.ci_state === "failed" || p.merge_phase === "failed";
-      if (prFilter === "merge") return p.armed;
+      if (q) {
+        const hay = [
+          `#${p.number}`,
+          String(p.number),
+          p.summary ?? "",
+          p.title,
+          p.doc_status ?? "",
+          p.owner_text ?? "",
+          p.reviewer_text ?? "",
+          p.author,
+          p.note ?? "",
+          p.mainline?.mainline_title ?? "",
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
-  }, [focusPrs, prFilter, mlFilter]);
+  }, [focusPrs, openOnly, statusFilter, mlFilter, prSearch]);
 
   // Group Scrum entries by mainline (preserving roadmap order first)
   const groupedEntries = useMemo(() => {
@@ -593,24 +649,49 @@ export function ScrumBoardTab({
     );
   };
 
-  // Focus PR operations
-  const togglePinPr = (prNum: number, currentlyTracked: boolean) => {
-    const next = currentlyTracked
-      ? data.tracked_prs.filter((tp) => tp.number !== prNum)
-      : [{ number: prNum, note: "", priority_tag: "", pinned: true }, ...data.tracked_prs];
+  // Scrum PR table row operations (preserving record_id & all Feishu Bitable columns)
+  const patchTrackedPr = (prNum: number, patch: Partial<ScrumTrackedPr>) => {
+    const exists = data.tracked_prs.some((tp) => tp.number === prNum);
+    const prMeta = data.focus_prs.find((p) => p.number === prNum);
+    const next = exists
+      ? data.tracked_prs.map((tp) => (tp.number === prNum ? { ...tp, ...patch } : tp))
+      : [
+          {
+            number: prNum,
+            summary: prMeta?.summary || prMeta?.title || "",
+            doc_status: prMeta?.doc_status || "",
+            owner_text: prMeta?.owner_text || prMeta?.author || "",
+            reviewer_text: prMeta?.reviewer_text || "",
+            score_text: prMeta?.score_text || "",
+            note: prMeta?.note || "",
+            priority_tag: "",
+            pinned: true,
+            ...patch,
+          },
+          ...data.tracked_prs,
+        ];
+    saveTrackedPrs.mutate(next, {
+      onSuccess: () => scheduleAutoPush(activeDate),
+    });
+  };
+
+  const removeTrackedPr = (prNum: number) => {
+    const next = data.tracked_prs.filter((tp) => tp.number !== prNum);
     saveTrackedPrs.mutate(next, {
       onSuccess: () => scheduleAutoPush(activeDate),
     });
   };
 
   const savePrNote = (prNum: number) => {
-    const exists = data.tracked_prs.some((tp) => tp.number === prNum);
-    const next = exists
-      ? data.tracked_prs.map((tp) => (tp.number === prNum ? { ...tp, note: noteDraft.trim() } : tp))
-      : [{ number: prNum, note: noteDraft.trim(), priority_tag: "", pinned: true }, ...data.tracked_prs];
     setEditingNotePr(null);
-    saveTrackedPrs.mutate(next, {
-      onSuccess: () => scheduleAutoPush(activeDate),
+    patchTrackedPr(prNum, { note: noteDraft.trim() });
+  };
+
+  const savePrPeople = (prNum: number) => {
+    setEditingPeoplePr(null);
+    patchTrackedPr(prNum, {
+      owner_text: ownerDraft.trim(),
+      reviewer_text: reviewerDraft.trim(),
     });
   };
 
@@ -618,12 +699,29 @@ export function ScrumBoardTab({
     const num = Number(addPrNum.replace(/^#/, "").trim());
     if (!num) return;
     if (!data.tracked_prs.some((tp) => tp.number === num)) {
-      saveTrackedPrs.mutate([{ number: num, note: "", priority_tag: "", pinned: true }, ...data.tracked_prs], {
-        onSuccess: () => {
-          setAddPrNum("");
-          scheduleAutoPush(activeDate);
+      const picked = data.open_prs_picker.find((p) => p.number === num);
+      saveTrackedPrs.mutate(
+        [
+          {
+            number: num,
+            summary: picked?.title || "",
+            doc_status: statusOptions[0] || "",
+            owner_text: picked?.author || "",
+            reviewer_text: "",
+            score_text: "",
+            note: "",
+            priority_tag: "",
+            pinned: true,
+          },
+          ...data.tracked_prs,
+        ],
+        {
+          onSuccess: () => {
+            setAddPrNum("");
+            scheduleAutoPush(activeDate);
+          },
         },
-      });
+      );
     } else {
       setAddPrNum("");
     }
@@ -782,14 +880,14 @@ export function ScrumBoardTab({
                 {data.can_edit && (
                   <button
                     type="button"
-                    className={`sm ${feishuDirty ? "primary" : ""}`}
+                    className={`sm ${feishuDirty || dirtyPrCount > 0 ? "primary" : ""}`}
                     disabled={pushFeishu.isPending}
                     onClick={() => handleManualPush(false)}
                   >
                     <Icon name="upload" size={13} />
                     {pushFeishu.isPending
                       ? t("Syncing…")
-                      : feishuDirty
+                      : feishuDirty || dirtyPrCount > 0
                         ? t("Write back to Feishu *")
                         : t("Write back to Feishu")}
                   </button>
@@ -830,10 +928,10 @@ export function ScrumBoardTab({
               {data.last_synced_at ? (
                 <>
                   {t("Last synced")}: <When at={data.last_synced_at} />
-                  {feishuDirty ? ` · ${t("Unsynced local edits")}` : ""}
+                  {feishuDirty || dirtyPrCount > 0 ? ` · ${t("Unsynced local edits")}` : ""}
                 </>
               ) : (
-                t("Not written back yet")
+                dirtyPrCount > 0 ? t("Unsynced local edits") : t("Not written back yet")
               )}
             </span>
             {data.can_edit && (
@@ -876,10 +974,14 @@ export function ScrumBoardTab({
         <ErrorBox error={saveDay.error || pushFeishu.error || pullFeishu.error || generateDraft.error} />
       </section>
 
-      {/* Section A: Focus PR Standup Board (# PR) */}
+      {/* Section A: Scrum PR Table (# PR / Embedded Feishu Bitable) */}
       <Section
-        title={`${t("Focus PRs")} (${filteredPrs.length}/${data.focus_prs.length})`}
-        hint={t("Synced with the # PR section of your Scrum doc. Pin PRs, add standup notes, and track CI/review progress.")}
+        title={`${bitable ? t("Scrum PR Table") : t("Focus PRs")} (${filteredPrs.length}/${data.focus_prs.length})`}
+        hint={
+          bitable
+            ? `${t("Synced 1:1 with embedded Feishu Bitable")} · ${bitable.title}`
+            : t("Synced with the # PR section of your Scrum doc. Pin PRs, add standup notes, and track CI/review progress.")
+        }
         collapsible
         storageKey={`am.scrum.prs.${repo}`}
         aside={
@@ -908,67 +1010,121 @@ export function ScrumBoardTab({
           ) : undefined
         }
       >
-        <div className="row" style={{ gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
-          {(
-            [
-              ["all", t("All")],
-              ["tracked", t("Pinned")],
-              ["review", t("Needs review")],
-              ["ci", t("CI issues")],
-              ["merge", t("Merge queue")],
-            ] as const
-          ).map(([id, label]) => (
+        {/* Filter & Search Bar */}
+        <div className="scrum-table-toolbar">
+          <div className="row" style={{ gap: 5, flexWrap: "wrap", alignItems: "center" }}>
             <button
-              key={id}
               type="button"
-              className={`chip-btn${prFilter === id ? " on" : ""}`}
+              className={`chip-btn${statusFilter === "all" ? " on" : ""}`}
               style={{ borderStyle: "solid", height: 26, fontSize: 12 }}
-              onClick={() => setPrFilter(id)}
+              onClick={() => setStatusFilter("all")}
             >
-              {label}
+              {t("All statuses")} ({openOnly ? focusPrs.filter((p) => p.state === "open").length : focusPrs.length})
             </button>
-          ))}
-          {mainlines.length > 0 && (
-            <select
-              className="scrum-inline-select right"
-              value={mlFilter}
-              onChange={(e) => setMlFilter(e.target.value)}
-            >
-              <option value="all">{t("All mainlines")}</option>
-              {mainlines.map((m) => (
-                <option key={m.id} value={m.id}>
-                  [{m.priority}] {m.title}
-                </option>
-              ))}
-              <option value="unlinked">{t("Unlinked")}</option>
-            </select>
-          )}
+            {statusOptions.map((st) => {
+              const cnt = statusCounts.get(st) ?? 0;
+              return (
+                <button
+                  key={st}
+                  type="button"
+                  className={`chip-btn${statusFilter === st ? " on" : ""}`}
+                  style={{ borderStyle: "solid", height: 26, fontSize: 12 }}
+                  onClick={() => setStatusFilter(statusFilter === st ? "all" : st)}
+                >
+                  {st} <span className="num muted" style={{ marginLeft: 3 }}>{cnt}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <input
+              type="search"
+              className="scrum-table-search"
+              value={prSearch}
+              onChange={(e) => setPrSearch(e.target.value)}
+              placeholder={t("Search PR #, summary, owner, comments…")}
+            />
+            <label className="row small muted" style={{ gap: 4, cursor: "pointer", whiteSpace: "nowrap" }}>
+              <input
+                type="checkbox"
+                checked={openOnly}
+                onChange={(e) => setOpenOnly(e.target.checked)}
+              />
+              <span>{t("Open only")}</span>
+            </label>
+            {mainlines.length > 0 && (
+              <select
+                className="scrum-inline-select"
+                value={mlFilter}
+                onChange={(e) => setMlFilter(e.target.value)}
+              >
+                <option value="all">{t("All mainlines")}</option>
+                {mainlines.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    [{m.priority}] {m.title}
+                  </option>
+                ))}
+                <option value="unlinked">{t("Unlinked")}</option>
+              </select>
+            )}
+          </div>
         </div>
 
         {filteredPrs.length === 0 ? (
-          <div className="small muted" style={{ padding: "8px 0" }}>
+          <div className="small muted" style={{ padding: "12px 4px" }}>
             {t("No matching focus PRs yet. Pin any open PR above or align PRs to a mainline.")}
           </div>
         ) : (
-          <div className="scrum-pr-list">
-            {filteredPrs.map((pr) => (
-              <ScrumPrRow
-                key={pr.number}
-                repo={repo}
-                pr={pr}
-                canEdit={data.can_edit}
-                isEditingNote={editingNotePr === pr.number}
-                noteDraft={noteDraft}
-                onStartEditNote={() => {
-                  setEditingNotePr(pr.number);
-                  setNoteDraft(pr.note || "");
-                }}
-                onChangeNote={setNoteDraft}
-                onSaveNote={() => savePrNote(pr.number)}
-                onCancelNote={() => setEditingNotePr(null)}
-                onTogglePin={() => togglePinPr(pr.number, pr.tracked)}
-              />
-            ))}
+          <div className="scrum-pr-table-wrap">
+            <table className="scrum-pr-table">
+              <thead>
+                <tr>
+                  <th style={{ width: 120 }}>PR</th>
+                  <th style={{ minWidth: 220 }}>{t("PR Summary")}</th>
+                  <th style={{ width: 158 }}>{t("Doc Status")}</th>
+                  <th style={{ width: 170 }}>{t("Owner / Reviewer")}</th>
+                  <th style={{ minWidth: 260 }}>{t("Progress Comments")}</th>
+                  {data.can_edit && <th style={{ width: 34 }} aria-label={t("Actions")} />}
+                </tr>
+              </thead>
+              <tbody>
+                {filteredPrs.map((pr) => (
+                  <ScrumPrTableRow
+                    key={pr.number}
+                    repo={repo}
+                    pr={pr}
+                    canEdit={data.can_edit}
+                    statusOptions={statusOptions}
+                    isEditingNote={editingNotePr === pr.number}
+                    noteDraft={noteDraft}
+                    onStartEditNote={() => {
+                      setEditingPeoplePr(null);
+                      setEditingNotePr(pr.number);
+                      setNoteDraft(pr.note || "");
+                    }}
+                    onChangeNote={setNoteDraft}
+                    onSaveNote={() => savePrNote(pr.number)}
+                    onCancelNote={() => setEditingNotePr(null)}
+                    isEditingPeople={editingPeoplePr === pr.number}
+                    ownerDraft={ownerDraft}
+                    reviewerDraft={reviewerDraft}
+                    onStartEditPeople={() => {
+                      setEditingNotePr(null);
+                      setEditingPeoplePr(pr.number);
+                      setOwnerDraft(pr.owner_text || pr.author || "");
+                      setReviewerDraft(pr.reviewer_text || pr.assignees.map((a) => a.login).join(", "));
+                    }}
+                    onChangeOwner={setOwnerDraft}
+                    onChangeReviewer={setReviewerDraft}
+                    onSavePeople={() => savePrPeople(pr.number)}
+                    onCancelPeople={() => setEditingPeoplePr(null)}
+                    onChangeStatus={(nextStatus) => patchTrackedPr(pr.number, { doc_status: nextStatus })}
+                    onRemove={() => removeTrackedPr(pr.number)}
+                  />
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </Section>
@@ -1159,11 +1315,14 @@ export function ScrumBoardTab({
                           );
                         }
 
+                        const indentLevel = Math.max(0, Math.min(entry.indent ?? 0, 5));
                         return (
                           <div
                             key={entry.id}
-                            className={`scrum-entry${entry.kind === "blocker" ? " is-blocker" : ""}${entry.done ? " is-done" : ""}`}
+                            className={`scrum-entry${entry.kind === "blocker" ? " is-blocker" : ""}${entry.done ? " is-done" : ""}${indentLevel > 0 ? " is-indented" : ""}`}
+                            style={indentLevel > 0 ? { paddingLeft: 12 + indentLevel * 20 } : undefined}
                           >
+                            {indentLevel > 0 && <span className="scrum-indent-branch" aria-hidden="true">└</span>}
                             {entry.kind === "todo" ? (
                               <input
                                 type="checkbox"
@@ -1288,114 +1447,258 @@ export function ScrumBoardTab({
   );
 }
 
-function ScrumPrRow({
+function docStatusTone(status: string): string {
+  const s = status.toLowerCase();
+  if (!s) return "";
+  if (s.includes("merge") || s.includes("合并") || s.includes("done")) return "is-ok";
+  if (s.includes("under review") || s.includes("正在")) return "is-accent";
+  if (s.includes("pending") || s.includes("排队")) return "is-warn";
+  if (s.includes("reject") || s.includes("未 ready") || s.includes("block")) return "is-bad";
+  return "";
+}
+
+function ScrumPrTableRow({
   repo,
   pr,
   canEdit,
+  statusOptions,
   isEditingNote,
   noteDraft,
   onStartEditNote,
   onChangeNote,
   onSaveNote,
   onCancelNote,
-  onTogglePin,
+  isEditingPeople,
+  ownerDraft,
+  reviewerDraft,
+  onStartEditPeople,
+  onChangeOwner,
+  onChangeReviewer,
+  onSavePeople,
+  onCancelPeople,
+  onChangeStatus,
+  onRemove,
 }: {
   repo: string;
   pr: ScrumFocusPr;
   canEdit: boolean;
+  statusOptions: string[];
   isEditingNote: boolean;
   noteDraft: string;
   onStartEditNote: () => void;
   onChangeNote: (v: string) => void;
   onSaveNote: () => void;
   onCancelNote: () => void;
-  onTogglePin: () => void;
+  isEditingPeople: boolean;
+  ownerDraft: string;
+  reviewerDraft: string;
+  onStartEditPeople: () => void;
+  onChangeOwner: (v: string) => void;
+  onChangeReviewer: (v: string) => void;
+  onSavePeople: () => void;
+  onCancelPeople: () => void;
+  onChangeStatus: (nextStatus: string) => void;
+  onRemove: () => void;
 }) {
   const t = useT();
-  const statusCls =
+  const liveCls =
     pr.state === "merged"
       ? "status-ok"
-      : pr.ci_state === "failed" || pr.merge_phase === "failed"
-        ? "status-bad"
-        : pr.armed || pr.review_state === "UP_TO_DATE"
-          ? "status-warn"
-          : "";
+      : pr.state === "closed"
+        ? ""
+        : pr.ci_state === "failed" || pr.merge_phase === "failed"
+          ? "status-bad"
+          : pr.armed || pr.review_state === "UP_TO_DATE"
+            ? "status-warn"
+            : "";
+
+  const currentStatus = (pr.doc_status ?? "").trim();
+  const opts = currentStatus && !statusOptions.includes(currentStatus)
+    ? [currentStatus, ...statusOptions]
+    : statusOptions;
+  const displaySummary = (pr.summary ?? "").trim() || pr.title;
+  const hasSeparateTitle = !!(pr.summary && pr.title && pr.summary.trim() !== pr.title.trim() && pr.title !== `PR #${pr.number}`);
+  const ownerDisplay = (pr.owner_text ?? "").trim() || pr.author;
+  const reviewerDisplay =
+    (pr.reviewer_text ?? "").trim() || pr.assignees.map((a) => a.login).join(", ");
 
   return (
-    <div className={`scrum-pr-row${pr.tracked ? " is-pinned" : ""}`}>
-      <div className="stack tax-grow" style={{ gap: 4, minWidth: 0 }}>
-        <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-          <Link to={prPath(repo, pr.number)} className="scrum-pr-link">
-            <strong>#{pr.number}</strong> {pr.title}
-          </Link>
-          <span className={`pill small ${statusCls}`}>{pr.status_label}</span>
-          {pr.mainline && (
-            <span className={`cat-pill compact cat-${pr.mainline.mainline_color}`}>
-              <span className="cat-dot" aria-hidden="true" />
-              <span>{pr.mainline.mainline_title}</span>
-            </span>
-          )}
-          <span className="small muted num">{fmtAge(pr.age_hours)}</span>
+    <tr className={`scrum-pr-tr${pr.dirty ? " is-dirty" : ""}${pr.state !== "open" ? " is-closed" : ""}`}>
+      {/* Col 1: PR # + Live GitHub status */}
+      <td className="scrum-td-pr">
+        <div className="stack" style={{ gap: 4 }}>
+          <div className="row" style={{ gap: 5, alignItems: "center" }}>
+            <Link to={prPath(repo, pr.number)} className="scrum-pr-num-link">
+              <strong>#{pr.number}</strong>
+            </Link>
+            {pr.dirty && (
+              <span className="scrum-dirty-dot" title={t("Pending Feishu sync")} />
+            )}
+            {pr.age_hours > 0 && (
+              <span className="small muted num">{fmtAge(pr.age_hours)}</span>
+            )}
+          </div>
+          <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+            <span className={`pill small ${liveCls}`}>{pr.status_label}</span>
+          </div>
         </div>
+      </td>
 
-        <div className="row small muted" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-          <span>
-            <Person login={pr.author} />
-          </span>
-          {pr.assignees.length > 0 && (
-            <span className="row" style={{ gap: 4 }}>
-              <span>→</span>
-              {pr.assignees.slice(0, 3).map((a) => (
-                <Person key={`${a.role}-${a.login}`} login={a.login} />
-              ))}
-            </span>
+      {/* Col 2: PR Summary + Mainline + Score */}
+      <td className="scrum-td-summary">
+        <div className="stack" style={{ gap: 4 }}>
+          <Link
+            to={prPath(repo, pr.number)}
+            className="scrum-pr-link"
+            title={hasSeparateTitle ? pr.title : undefined}
+          >
+            {displaySummary}
+          </Link>
+          {(pr.mainline || pr.score_text) && (
+            <div className="row" style={{ gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+              {pr.mainline && (
+                <span className={`cat-pill compact cat-${pr.mainline.mainline_color}`}>
+                  <span className="cat-dot" aria-hidden="true" />
+                  <span>{pr.mainline.mainline_title}</span>
+                </span>
+              )}
+              {pr.score_text && (
+                <span className="pill small muted num">{pr.score_text}</span>
+              )}
+            </div>
           )}
-          {isEditingNote ? (
-            <div className="row" style={{ gap: 4, flex: "1 1 200px", minWidth: 0 }}>
-              <input
-                className="tax-grow"
-                value={noteDraft}
-                autoFocus
-                onChange={(e) => onChangeNote(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") onSaveNote();
-                  if (e.key === "Escape") onCancelNote();
-                }}
-                placeholder={t("Add standup note (e.g. waiting for CI, merge today)…")}
-              />
-              <button type="button" className="primary sm" onClick={onSaveNote}>
+        </div>
+      </td>
+
+      {/* Col 3: Doc Status (inline editable dropdown aligned with Feishu Bitable SingleSelect) */}
+      <td className="scrum-td-status">
+        {canEdit && opts.length > 0 ? (
+          <select
+            className={`scrum-status-select ${docStatusTone(currentStatus)}`}
+            value={currentStatus}
+            onChange={(e) => onChangeStatus(e.target.value)}
+            aria-label={t("Doc Status")}
+          >
+            <option value="">—</option>
+            {opts.map((st) => (
+              <option key={st} value={st}>
+                {st}
+              </option>
+            ))}
+          </select>
+        ) : currentStatus ? (
+          <span className={`scrum-status-pill ${docStatusTone(currentStatus)}`}>{currentStatus}</span>
+        ) : (
+          <span className="small muted">—</span>
+        )}
+      </td>
+
+      {/* Col 4: Owner / Reviewer */}
+      <td className="scrum-td-people">
+        {isEditingPeople ? (
+          <div className="stack" style={{ gap: 4 }}>
+            <input
+              className="scrum-cell-input"
+              value={ownerDraft}
+              autoFocus
+              onChange={(e) => onChangeOwner(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") onSavePeople();
+                if (e.key === "Escape") onCancelPeople();
+              }}
+              placeholder={t("Owner")}
+            />
+            <input
+              className="scrum-cell-input"
+              value={reviewerDraft}
+              onChange={(e) => onChangeReviewer(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") onSavePeople();
+                if (e.key === "Escape") onCancelPeople();
+              }}
+              placeholder={t("Reviewer")}
+            />
+            <div className="row" style={{ gap: 4 }}>
+              <button type="button" className="primary sm" onClick={onSavePeople}>
                 {t("Save")}
               </button>
-              <button type="button" className="ghost sm" onClick={onCancelNote}>
+              <button type="button" className="ghost sm" onClick={onCancelPeople}>
                 <Icon name="x" size={12} />
               </button>
             </div>
-          ) : (
-            <button
-              type="button"
-              className="ghost sm scrum-note-btn"
-              disabled={!canEdit}
-              onClick={onStartEditNote}
-              title={t("Edit standup note")}
-            >
-              {pr.note ? `📝 ${pr.note}` : canEdit ? `+ ${t("Add note")}` : ""}
-            </button>
-          )}
-        </div>
-      </div>
+          </div>
+        ) : (
+          <div
+            className={`scrum-people-cell${canEdit ? " is-editable" : ""}`}
+            onClick={canEdit ? onStartEditPeople : undefined}
+            title={canEdit ? t("Click to edit owner/reviewer…") : undefined}
+          >
+            <div className="scrum-person-line">
+              <span className="scrum-role-tag">O</span>
+              <span className="scrum-person-val">{ownerDisplay || "—"}</span>
+            </div>
+            <div className="scrum-person-line">
+              <span className="scrum-role-tag">R</span>
+              <span className={`scrum-person-val${reviewerDisplay ? "" : " muted"}`}>
+                {reviewerDisplay || "—"}
+              </span>
+            </div>
+          </div>
+        )}
+      </td>
 
+      {/* Col 5: Progress Comments (multi-line text synced with Feishu Bitable Comments column) */}
+      <td className="scrum-td-comments">
+        {isEditingNote ? (
+          <div className="stack" style={{ gap: 5 }}>
+            <textarea
+              className="scrum-comments-textarea"
+              rows={Math.min(8, Math.max(3, (noteDraft.match(/\n/g)?.length ?? 0) + 2))}
+              value={noteDraft}
+              autoFocus
+              onChange={(e) => onChangeNote(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) onSaveNote();
+                if (e.key === "Escape") onCancelNote();
+              }}
+              placeholder={t("Add standup note (e.g. waiting for CI, merge today)…")}
+            />
+            <div className="row" style={{ gap: 4 }}>
+              <button type="button" className="primary sm" onClick={onSaveNote}>
+                <Icon name="check" size={12} />
+                {t("Save")}
+              </button>
+              <button type="button" className="ghost sm" onClick={onCancelNote}>
+                {t("Cancel")}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div
+            className={`scrum-comments-cell${canEdit ? " is-editable" : ""}${pr.note ? "" : " is-empty"}`}
+            onClick={canEdit ? onStartEditNote : undefined}
+            title={canEdit ? t("Click to edit progress comments…") : undefined}
+          >
+            {pr.note || (canEdit ? t("Click to edit progress comments…") : "—")}
+          </div>
+        )}
+      </td>
+
+      {/* Col 6: Remove */}
       {canEdit && (
-        <button
-          type="button"
-          className={`ghost sm${pr.tracked ? " scrum-pinned-btn" : ""}`}
-          onClick={onTogglePin}
-          title={pr.tracked ? t("Unpin from Scrum # PR") : t("Pin to Scrum # PR")}
-        >
-          <Icon name="tag" size={13} />
-          {pr.tracked ? t("Pinned") : t("Pin")}
-        </button>
+        <td className="scrum-td-actions">
+          <button
+            type="button"
+            className="ghost sm"
+            onClick={onRemove}
+            title={t("Remove row")}
+            style={{ padding: "2px 5px" }}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        </td>
       )}
-    </div>
+    </tr>
   );
 }
 

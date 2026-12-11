@@ -1439,6 +1439,8 @@ class FakeFeishu:
         self.app_configured: bool = False
         self.webhook_configured: bool = False
         self.docs: dict[str, FeishuFetchedDoc] = {}
+        self.embedded_tables: dict[str, list[dict[str, Any]]] = {}
+        self.bitable_upserts: list[dict[str, Any]] = []
         self.sent_cards: list[tuple[str | None, dict[str, Any]]] = []
         self.sent_user_cards: list[tuple[str, dict[str, Any]]] = []
         self.replied_messages: list[tuple[str, dict[str, Any]]] = []
@@ -1617,6 +1619,37 @@ class FakeFeishu:
             "kind": ref.kind,
             "revision": new_rev,
             "updated_sections": updated,
+        }
+
+    async def fetch_scrum_embedded_tables(
+        self, ref: FeishuDocRef
+    ) -> list[dict[str, Any]]:
+        return list(self.embedded_tables.get(ref.token) or [])
+
+    async def upsert_bitable_record(
+        self,
+        app_token: str,
+        table_id: str,
+        fields: dict[str, Any],
+        *,
+        record_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.app_configured:
+            raise RuntimeError("Feishu app credentials are not configured")
+        rid = record_id or f"rec_{len(self.bitable_upserts) + 1}"
+        self.bitable_upserts.append(
+            {
+                "app_token": app_token,
+                "table_id": table_id,
+                "record_id": rid,
+                "created": record_id is None,
+                "fields": dict(fields),
+            }
+        )
+        return {
+            "ok": True,
+            "record_id": rid,
+            "action": "updated" if record_id else "created",
         }
 
 

@@ -36,10 +36,12 @@ from auto_maintainer.domain.mainlines import (
 from auto_maintainer.domain.permissions import Permission
 from auto_maintainer.domain.scrum import (
     format_feishu_date_heading,
+    parse_embedded_bitable_for_repo,
     parse_feishu_scrum_markdown,
     render_feishu_scrum_day_lines,
 )
 from auto_maintainer.domain.snapshot import PrState, Review, ReviewEventState
+from auto_maintainer.notify.feishu import docx_blocks_to_markdown
 from auto_maintainer.playbooks.mainline_sync import DOC_CACHE_STATE
 from auto_maintainer.profiles.knowledge import mainlines_path
 from auto_maintainer.testing.fakes import make_pr
@@ -335,5 +337,270 @@ async def test_scrum_board_crud_feishu_sync_conflict_and_mainline_progress(
             assert s["start_date"] == "2026-12-01"
             assert s["milestone_count"] == 1
             assert s["latest_update"]["summary"] == "VLA 20k episodes 达标 83.3% (#101)"
+    finally:
+        await h.close()
+
+
+def test_docx_blocks_to_markdown_preserves_nested_indentation() -> None:
+    blocks = [
+        {
+            "block_id": "root",
+            "parent_id": "",
+            "block_type": 1,
+            "page": {"elements": [{"text_run": {"content": "Scrum"}}]},
+        },
+        {
+            "block_id": "h1",
+            "parent_id": "root",
+            "block_type": 3,
+            "heading1": {"elements": [{"text_run": {"content": "2026.12.11"}}]},
+        },
+        {
+            "block_id": "o1",
+            "parent_id": "root",
+            "block_type": 13,
+            "ordered": {"elements": [{"text_run": {"content": "SOTA算法复现与研发"}}]},
+        },
+        {
+            "block_id": "o2",
+            "parent_id": "o1",
+            "block_type": 13,
+            "ordered": {"elements": [{"text_run": {"content": "VLA Scaling"}}]},
+        },
+        {
+            "block_id": "o3",
+            "parent_id": "o2",
+            "block_type": 13,
+            "ordered": {"elements": [{"text_run": {"content": "20k episodes 83.3%"}}]},
+        },
+    ]
+    md = docx_blocks_to_markdown(blocks)
+    lines = md.splitlines()
+    assert "1. SOTA算法复现与研发" in lines
+    assert "  1. VLA Scaling" in lines
+    assert "    1. 20k episodes 83.3%" in lines
+
+    _, days, _ = parse_feishu_scrum_markdown(md, repo=REPO)
+    assert "2026-12-11" in days
+    entries = days["2026-12-11"].entries
+    assert any(e.text == "20k episodes 83.3%" and e.indent >= 1 for e in entries)
+
+
+def test_parse_embedded_bitable_for_repo_matches_correct_table() -> None:
+    tables = [
+        {
+            "app_token": "app_other",
+            "table_id": "tbl_other",
+            "view_id": "vew1",
+            "title": "OtherRepo Open PR Review",
+            "section_heading": "other",
+            "fields": [
+                {"field_name": "PR Index", "type": 15},
+                {
+                    "field_name": "Status",
+                    "type": 3,
+                    "property": {"options": [{"name": "Queued"}]},
+                },
+                {"field_name": "Comments", "type": 1},
+            ],
+            "records": [
+                {
+                    "record_id": "rec_o1",
+                    "fields": {
+                        "PR Index": {"link": "https://github.com/acme/other/pull/9"},
+                        "Status": "Queued",
+                        "Comments": "wrong repo",
+                    },
+                }
+            ],
+        },
+        {
+            "app_token": "app_widget",
+            "table_id": "tbl_widget",
+            "view_id": "vew2",
+            "title": "widget Open PR Review",
+            "section_heading": "widget",
+            "fields": [
+                {"field_name": "PR Index", "type": 15},
+                {"field_name": "PR负责人", "type": 1},
+                {"field_name": "PR Summary", "type": 1},
+                {"field_name": "Reviewer", "type": 1},
+                {
+                    "field_name": "Status",
+                    "type": 3,
+                    "property": {
+                        "options": [
+                            {"name": "Pending Review"},
+                            {"name": "Under Review"},
+                            {"name": "Merge Today"},
+                        ]
+                    },
+                },
+                {"field_name": "score", "type": 1},
+                {"field_name": "Comments", "type": 1},
+            ],
+            "records": [
+                {
+                    "record_id": "rec_w1",
+                    "fields": {
+                        "PR Index": {"link": "https://github.com/acme/widget/pull/201"},
+                        "PR负责人": "bob",
+                        "PR Summary": "Add rollout pipeline",
+                        "Reviewer": "maria",
+                        "Status": "Under Review",
+                        "score": "8.5",
+                        "Comments": "等单测通过后今日 merge",
+                    },
+                }
+            ],
+        },
+    ]
+    ref, rows = parse_embedded_bitable_for_repo(tables, repo=REPO)
+    assert ref is not None
+    assert ref.app_token == "app_widget"
+    assert ref.table_id == "tbl_widget"
+    assert ref.status_options == ["Pending Review", "Under Review", "Merge Today"]
+    assert len(rows) == 1
+    assert rows[0].number == 201
+    assert rows[0].record_id == "rec_w1"
+    assert rows[0].doc_status == "Under Review"
+    assert rows[0].owner_text == "bob"
+    assert rows[0].reviewer_text == "maria"
+    assert rows[0].note == "等单测通过后今日 merge"
+
+
+async def test_scrum_board_aligns_with_embedded_bitable_and_writes_back(
+    tmp_path: Path,
+) -> None:
+    h = await Harness.create(tmp_path)
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+
+        scrum_url = "https://infinigence.feishu.cn/wiki/Z8U3wQrOeiRmB4kYEV2c1CqGnub"
+        roadmap = MainlineRoadmap(
+            sources=[
+                FeishuSourceConfig(
+                    id="rlinf_scrum",
+                    title="RLinf研发Scrum",
+                    url=scrum_url,
+                    kind="wiki",
+                    role="scrum",
+                    signals=["scrum"],
+                    write_back=True,
+                )
+            ],
+            mainlines=[],
+        )
+        h.memory.files[mainlines_path(REPO)] = dump_mainlines_yaml(roadmap)
+        doc = FeishuFetchedDoc(
+            source_id="rlinf_scrum",
+            title="RLinf研发Scrum",
+            kind="wiki",
+            revision="200",
+            markdown=SAMPLE_SCRUM_MD,
+        )
+        h.feishu.docs["Z8U3wQrOeiRmB4kYEV2c1CqGnub"] = doc
+        await h.service.store.set_state(
+            DOC_CACHE_STATE.format(repo=REPO, source_id="rlinf_scrum"),
+            doc.model_dump(mode="json"),
+        )
+        h.feishu.embedded_tables["Z8U3wQrOeiRmB4kYEV2c1CqGnub"] = [
+            {
+                "app_token": "app_widget",
+                "table_id": "tbl_widget",
+                "view_id": "vew_open",
+                "title": "widget Open PR Review",
+                "section_heading": "widget",
+                "fields": [
+                    {"field_name": "PR Index", "type": 15},
+                    {"field_name": "PR负责人", "type": 1},
+                    {"field_name": "PR Summary", "type": 1},
+                    {"field_name": "Reviewer", "type": 1},
+                    {
+                        "field_name": "Status",
+                        "type": 3,
+                        "property": {
+                            "options": [
+                                {"name": "Pending Review"},
+                                {"name": "Under Review"},
+                                {"name": "Merge Today"},
+                            ]
+                        },
+                    },
+                    {"field_name": "Comments", "type": 1},
+                ],
+                "records": [
+                    {
+                        "record_id": "rec_101",
+                        "fields": {
+                            "PR Index": {
+                                "link": "https://github.com/acme/widget/pull/101"
+                            },
+                            "PR负责人": "bob",
+                            "PR Summary": "VLA scaling pipeline",
+                            "Reviewer": "maria",
+                            "Status": "Pending Review",
+                            "Comments": "2026-12-11: 等待 CI 复跑",
+                        },
+                    }
+                ],
+            }
+        ]
+
+        # Seed PR #101 (in Bitable) and PR #999 (open on GitHub, NOT in Bitable)
+        await h.service.store.save_snapshot(
+            make_pr(number=101, title="Add VLA scaling pipeline", author="bob")
+        )
+        await h.service.store.save_snapshot(
+            make_pr(number=999, title="Unrelated open PR", author="charlie")
+        )
+
+        async with _client(h, tmp_path, "maria") as c:
+            res = await c.get(f"/api/repos/{REPO}/scrum?date=2026-12-11")
+            assert res.status_code == 200, res.text
+            view = res.json()
+            assert view["embedded_bitable"]["table_id"] == "tbl_widget"
+            # Strictly aligned 1:1 with Bitable — PR #999 is NOT dumped into the table!
+            nums = [p["number"] for p in view["focus_prs"]]
+            assert nums == [101]
+            assert view["focus_prs"][0]["doc_status"] == "Pending Review"
+            assert view["focus_prs"][0]["note"] == "2026-12-11: 等待 CI 复跑"
+
+            # Inline edit of Status + Comments marks row dirty while preserving record_id
+            upd = [
+                {
+                    **view["tracked_prs"][0],
+                    "doc_status": "Merge Today",
+                    "note": "CI 全绿，今日合入",
+                }
+            ]
+            put_res = await c.put(
+                f"/api/repos/{REPO}/scrum/tracked-prs", json={"tracked_prs": upd}
+            )
+            assert put_res.status_code == 200, put_res.text
+            saved_row = put_res.json()["tracked_prs"][0]
+            assert saved_row["record_id"] == "rec_101"
+            assert saved_row["dirty"] is True
+
+            # Push to Feishu updates the Bitable record directly and does NOT overwrite # PR docx blocks
+            push_res = await c.post(
+                f"/api/repos/{REPO}/scrum/feishu/push",
+                json={"date": "2026-12-11", "include_pr": True, "include_day": True},
+            )
+            assert push_res.status_code == 200, push_res.text
+            pdata = push_res.json()
+            assert pdata["ok"] is True
+            assert pdata["bitable_updated"] == 1
+            assert len(h.feishu.bitable_upserts) == 1
+            upsert = h.feishu.bitable_upserts[0]
+            assert upsert["app_token"] == "app_widget"
+            assert upsert["table_id"] == "tbl_widget"
+            assert upsert["record_id"] == "rec_101"
+            assert upsert["fields"]["Status"] == "Merge Today"
+            assert upsert["fields"]["Comments"] == "CI 全绿，今日合入"
+            # Verify # PR Docx section was untouched (pr_lines=None)
+            wb = h.feishu.doc_writebacks["scrum:Z8U3wQrOeiRmB4kYEV2c1CqGnub"]
+            assert wb["pr_lines"] is None
     finally:
         await h.close()

@@ -770,6 +770,17 @@ class FeishuPort(Protocol):
         day_heading: str | None = None,
         day_lines: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]: ...
+    async def fetch_scrum_embedded_tables(
+        self, ref: FeishuDocRef
+    ) -> list[dict[str, Any]]: ...
+    async def upsert_bitable_record(
+        self,
+        app_token: str,
+        table_id: str,
+        fields: dict[str, Any],
+        *,
+        record_id: str | None = None,
+    ) -> dict[str, Any]: ...
 
 
 @runtime_checkable

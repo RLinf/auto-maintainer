@@ -39,6 +39,7 @@ from ..domain.records import AuditEntry
 from ..domain.review import ReviewState, classify_review_state
 from ..domain.run_ci import ci_view
 from ..domain.scrum import (
+    EmbeddedBitableRef,
     ReleaseInfo,
     ScrumBoardState,
     ScrumDay,
@@ -46,6 +47,7 @@ from ..domain.scrum import (
     ScrumTrackedPr,
     format_feishu_date_heading,
     normalize_date_iso,
+    parse_embedded_bitable_for_repo,
     parse_feishu_scrum_markdown,
     render_feishu_scrum_day_lines,
     render_feishu_scrum_pr_lines,
@@ -197,53 +199,101 @@ async def _member_maps(
     return open_to_login, login_to_open, known, members
 
 
+async def _sync_embedded_bitable(
+    service: Service,
+    repo: str,
+    board: ScrumBoardState,
+    src: FeishuSourceConfig,
+) -> tuple[EmbeddedBitableRef | None, int]:
+    """Fetch embedded ``reference_base`` Bitables from ``src`` and align ``board.tracked_prs``."""
+    if service.a.feishu is None:
+        return board.embedded_bitable, 0
+    ref = parse_feishu_url(src.url)
+    if ref is None:
+        return board.embedded_bitable, 0
+    try:
+        tables = await service.a.feishu.fetch_scrum_embedded_tables(ref)
+    except Exception:
+        return board.embedded_bitable, 0
+    bt_ref, bt_rows = parse_embedded_bitable_for_repo(tables, repo=repo)
+    if bt_ref is None:
+        return board.embedded_bitable, 0
+    board.embedded_bitable = bt_ref
+    dirty_by_num = {tp.number: tp for tp in board.tracked_prs if tp.dirty}
+    merged: list[ScrumTrackedPr] = []
+    seen: set[int] = set()
+    for row in bt_rows:
+        seen.add(row.number)
+        if row.number in dirty_by_num:
+            d = dirty_by_num[row.number]
+            merged.append(
+                d.model_copy(update={"record_id": row.record_id or d.record_id})
+            )
+        else:
+            merged.append(row)
+    for num, d in dirty_by_num.items():
+        if num not in seen:
+            merged.append(d)
+    board.tracked_prs = merged
+    return bt_ref, len(bt_rows)
+
+
 async def _bootstrap_from_cache(
     service: Service,
     repo: str,
     board: ScrumBoardState,
     roadmap: MainlineRoadmap | None,
 ) -> ScrumBoardState:
-    """When a repository has no Scrum days yet, bootstrap from its cached Feishu Scrum doc."""
-    if board.days or board.last_imported_revision:
-        return board
+    """When a repository has no Scrum days (or hasn't synced its embedded PR table yet),
+    bootstrap from its cached Feishu Scrum doc and embedded Bitable."""
     src = _pick_scrum_source(roadmap, board.scrum_source_id)
     if src is None:
         return board
-    cached = await load_cached_doc(service.store, repo, src.id)
-    if cached is None or not cached.markdown:
-        return board
-    open_to_login, _, known, _ = await _member_maps(service, repo)
-    aliases = await service.store.list_aliases()
-    rel, parsed_days, pr_nums = parse_feishu_scrum_markdown(
-        cached.markdown,
-        repo=repo,
-        roadmap=roadmap,
-        aliases=aliases,
-        known_logins=known,
-        open_id_to_login=open_to_login,
-    )
-    if not board.release.theme and rel.theme:
-        board.release.theme = rel.theme
-    if not board.release.release_manager and rel.release_manager:
-        board.release.release_manager = rel.release_manager
-    if not board.release.code_freeze_date and rel.code_freeze_date:
-        board.release.code_freeze_date = rel.code_freeze_date
-    if not board.release.release_date and rel.release_date:
-        board.release.release_date = rel.release_date
-    if not board.release.milestones and rel.milestones:
-        board.release.milestones = rel.milestones
-    board.days.update(parsed_days)
-    existing_nums = {tp.number for tp in board.tracked_prs}
-    for n in pr_nums:
-        if n not in existing_nums:
-            board.tracked_prs.append(ScrumTrackedPr(number=n, pinned=True))
-            existing_nums.add(n)
-    board.scrum_source_id = src.id
-    if cached.revision:
-        board.last_imported_revision = cached.revision
-        if not board.last_synced_revision:
-            board.last_synced_revision = cached.revision
-    await save_scrum_board(service, board)
+    changed = False
+    if not board.days and not board.last_imported_revision:
+        cached = await load_cached_doc(service.store, repo, src.id)
+        if cached is not None and cached.markdown:
+            open_to_login, _, known, _ = await _member_maps(service, repo)
+            aliases = await service.store.list_aliases()
+            rel, parsed_days, pr_nums = parse_feishu_scrum_markdown(
+                cached.markdown,
+                repo=repo,
+                roadmap=roadmap,
+                aliases=aliases,
+                known_logins=known,
+                open_id_to_login=open_to_login,
+            )
+            if not board.release.theme and rel.theme:
+                board.release.theme = rel.theme
+            if not board.release.release_manager and rel.release_manager:
+                board.release.release_manager = rel.release_manager
+            if not board.release.code_freeze_date and rel.code_freeze_date:
+                board.release.code_freeze_date = rel.code_freeze_date
+            if not board.release.release_date and rel.release_date:
+                board.release.release_date = rel.release_date
+            if not board.release.milestones and rel.milestones:
+                board.release.milestones = rel.milestones
+            board.days.update(parsed_days)
+            existing_nums = {tp.number for tp in board.tracked_prs}
+            for n in pr_nums:
+                if n not in existing_nums:
+                    board.tracked_prs.append(ScrumTrackedPr(number=n, pinned=True))
+                    existing_nums.add(n)
+            board.scrum_source_id = src.id
+            if cached.revision:
+                board.last_imported_revision = cached.revision
+                if not board.last_synced_revision:
+                    board.last_synced_revision = cached.revision
+            changed = True
+    if board.embedded_bitable is None and service.a.feishu is not None:
+        st = await service.a.feishu.status()
+        if st.get("app_configured"):
+            bt_ref, _ = await _sync_embedded_bitable(service, repo, board, src)
+            if bt_ref is not None:
+                board.scrum_source_id = src.id
+                changed = True
+    if changed:
+        await save_scrum_board(service, board)
     return board
 
 
@@ -276,49 +326,40 @@ async def _build_focus_prs(
     gate_label = profile.label_for("ci_gate") if profile else None
 
     tracked_map = {tp.number: tp for tp in board.tracked_prs}
-    # PRs mentioned in the 3 most recent Scrum days
-    mentioned_in_days: set[int] = set()
-    for dkey in sorted(board.days.keys(), reverse=True)[:3]:
-        for e in board.days[dkey].entries:
-            mentioned_in_days.update(e.pr_numbers)
-
-    # Candidate PRs: explicitly tracked + active mainline PRs + recently mentioned open PRs
+    # Strictly align with the Scrum PR table (embedded Bitable or explicit tracked PRs)
+    # so the page mirrors the Scrum document 1:1 without dumping dozens of unrelated PRs.
     candidate_nums: list[int] = []
     seen: set[int] = set()
-    for tp in board.tracked_prs:
-        if tp.number in all_by_num and tp.number not in seen:
-            seen.add(tp.number)
-            candidate_nums.append(tp.number)
-    for pr in open_prs:
-        if pr.number in seen:
-            continue
-        cls = cls_map.get(pr.number)
-        ml_row = pr_mainline_row(
-            pr.number,
-            roadmap,
-            alignments,
-            category_id=cls.effective_category if cls else None,
-            topic_id=cls.effective_topic if cls else None,
-        )
-        if (
-            pr.number in mentioned_in_days
-            or pr.number in arms
-            or (
-                ml_row is not None
-                and ml_row["alignment"] in ("critical_path", "on_track")
+    if board.tracked_prs or board.embedded_bitable is not None:
+        for tp in board.tracked_prs:
+            if tp.number not in seen:
+                seen.add(tp.number)
+                candidate_nums.append(tp.number)
+    else:
+        for pr in open_prs:
+            if pr.number in seen:
+                continue
+            cls = cls_map.get(pr.number)
+            ml_row = pr_mainline_row(
+                pr.number,
+                roadmap,
+                alignments,
+                category_id=cls.effective_category if cls else None,
+                topic_id=cls.effective_topic if cls else None,
             )
-        ):
-            seen.add(pr.number)
-            candidate_nums.append(pr.number)
+            if pr.number in arms or (
+                ml_row is not None and ml_row["alignment"] == "critical_path"
+            ):
+                seen.add(pr.number)
+                candidate_nums.append(pr.number)
 
     rows: list[dict[str, Any]] = []
     for num in candidate_nums:
         pr: PrSnapshot | None = all_by_num.get(num)
-        if pr is None:
-            continue
         tp = tracked_map.get(num)
-        # Skip closed/merged PRs unless explicitly pinned in tracked_prs
-        if pr.state != PrState.OPEN and tp is None:
+        if pr is None and tp is None:
+            continue
+        if pr is not None and pr.state != PrState.OPEN and tp is None:
             continue
         cls = cls_map.get(num)
         ml_row = pr_mainline_row(
@@ -336,12 +377,12 @@ async def _build_focus_prs(
                 profile.scope.include_drafts,
                 own_actions=own,
             ).state
-            if (profile and pr.state == PrState.OPEN)
+            if (pr is not None and profile and pr.state == PrState.OPEN)
             else ReviewState.NEW_REVIEW
         )
         cview = (
             ci_view(pr, gate_label, profile.ci.start)
-            if (profile and pr.state == PrState.OPEN)
+            if (pr is not None and profile and pr.state == PrState.OPEN)
             else None
         )
         arm = arms.get(num)
@@ -356,43 +397,67 @@ async def _build_focus_prs(
             else:
                 merge_phase = "queued"
 
-        age_hours = max(0.0, round((now - pr.created_at).total_seconds() / 3600.0, 1))
-        status_label = _pr_status_label(
-            pr, rstate, cview.state if cview else "", merge_phase
+        age_hours = (
+            max(0.0, round((now - pr.created_at).total_seconds() / 3600.0, 1))
+            if pr is not None
+            else 0.0
+        )
+        status_label = (
+            _pr_status_label(pr, rstate, cview.state if cview else "", merge_phase)
+            if pr is not None
+            else "未知"
         )
         rows.append(
             {
-                "number": pr.number,
-                "title": pr.title,
-                "url": pr.url,
-                "author": pr.author,
-                "state": str(pr.state),
-                "is_draft": pr.is_draft,
+                "number": num,
+                "record_id": tp.record_id if tp else None,
+                "title": pr.title
+                if pr is not None
+                else (
+                    tp.summary.splitlines()[0] if tp and tp.summary else f"PR #{num}"
+                ),
+                "summary": (
+                    tp.summary
+                    if tp and tp.summary
+                    else (pr.title if pr is not None else "")
+                ),
+                "url": pr.url
+                if pr is not None
+                else f"https://github.com/{repo}/pull/{num}",
+                "author": pr.author if pr is not None else "",
+                "state": str(pr.state) if pr is not None else "open",
+                "is_draft": pr.is_draft if pr is not None else False,
                 "age_hours": age_hours,
                 "review_state": str(rstate),
                 "ci_state": cview.state if cview else "",
                 "armed": arm is not None,
                 "merge_phase": merge_phase,
                 "status_label": status_label,
+                "doc_status": tp.doc_status if tp else "",
+                "owner_text": tp.owner_text if tp else "",
+                "reviewer_text": tp.reviewer_text if tp else "",
+                "score_text": tp.score_text if tp else "",
                 "assignees": by_pr.get(num, []),
                 "mainline": ml_row,
                 "tracked": tp is not None,
                 "note": tp.note if tp else "",
                 "priority_tag": tp.priority_tag if tp else "",
+                "dirty": bool(tp and tp.dirty),
             }
         )
 
-    rows.sort(
-        key=lambda r: (
-            0 if r["tracked"] else 1,
-            0 if r["state"] == "open" else 1,
-            0 if r["armed"] else 1,
-            0
-            if (r["mainline"] and r["mainline"].get("alignment") == "critical_path")
-            else 1,
-            -int(r["number"]),
+    if board.embedded_bitable is None:
+        rows.sort(
+            key=lambda r: (
+                0 if r["tracked"] else 1,
+                0 if r["state"] == "open" else 1,
+                0 if r["armed"] else 1,
+                0
+                if (r["mainline"] and r["mainline"].get("alignment") == "critical_path")
+                else 1,
+                -int(r["number"]),
+            )
         )
-    )
     picker = [
         {"number": p.number, "title": p.title, "author": p.author}
         for p in sorted(open_prs, key=lambda x: -x.number)
@@ -483,26 +548,63 @@ async def _push_scrum_to_feishu(
         if include_release
         else None
     )
+    bitable_updated = 0
     pr_lines: list[dict[str, Any]] | None = None
     if include_pr:
-        focus_prs, _ = await _build_focus_prs(service, repo, board, roadmap)
-        # Keep tracked PRs first, plus open critical-path PRs up to 25
-        chosen = [r for r in focus_prs if r["tracked"] or r["state"] == "open"][:25]
-        pr_payload = [
-            {
-                "number": r["number"],
-                "title": r["title"],
-                "url": r["url"],
-                "status_label": r["status_label"],
-                "note": r["note"],
-                "mainline_title": (r["mainline"] or {}).get("mainline_title") or "",
-                "owners": [a["login"] for a in r["assignees"]] or [r["author"]],
-            }
-            for r in chosen
-        ]
-        pr_lines = render_feishu_scrum_pr_lines(
-            repo, pr_payload, login_to_open_id=login_to_open
-        )
+        if board.embedded_bitable is not None:
+            bt = board.embedded_bitable
+            for idx, tp in enumerate(board.tracked_prs):
+                if not tp.dirty and tp.record_id is not None:
+                    continue
+                fields: dict[str, Any] = {}
+                if tp.record_id is None:
+                    pr_url = (
+                        pr_urls.get(tp.number)
+                        or f"https://github.com/{repo}/pull/{tp.number}"
+                    )
+                    fields[bt.pr_field] = {"text": str(tp.number), "link": pr_url}
+                    if tp.summary:
+                        fields[bt.summary_field] = tp.summary
+                if tp.doc_status:
+                    fields[bt.status_field] = tp.doc_status
+                if tp.owner_text or tp.record_id is not None:
+                    fields[bt.owner_field] = tp.owner_text
+                if tp.reviewer_text or tp.record_id is not None:
+                    fields[bt.reviewer_field] = tp.reviewer_text
+                fields[bt.comments_field] = tp.note
+                up = await service.a.feishu.upsert_bitable_record(
+                    bt.app_token,
+                    bt.table_id,
+                    fields,
+                    record_id=tp.record_id,
+                )
+                if up.get("ok"):
+                    bitable_updated += 1
+                    board.tracked_prs[idx] = tp.model_copy(
+                        update={
+                            "record_id": str(up.get("record_id") or tp.record_id or "")
+                            or None,
+                            "dirty": False,
+                        }
+                    )
+        else:
+            focus_prs, _ = await _build_focus_prs(service, repo, board, roadmap)
+            chosen = [r for r in focus_prs if r["tracked"] or r["state"] == "open"][:25]
+            pr_payload = [
+                {
+                    "number": r["number"],
+                    "title": r["title"],
+                    "url": r["url"],
+                    "status_label": r["status_label"],
+                    "note": r["note"],
+                    "mainline_title": (r["mainline"] or {}).get("mainline_title") or "",
+                    "owners": [a["login"] for a in r["assignees"]] or [r["author"]],
+                }
+                for r in chosen
+            ]
+            pr_lines = render_feishu_scrum_pr_lines(
+                repo, pr_payload, login_to_open_id=login_to_open
+            )
 
     day_heading: str | None = None
     day_lines: list[dict[str, Any]] | None = None
@@ -575,6 +677,9 @@ async def _push_scrum_to_feishu(
             },
         )
     )
+    updated_sections = list(res.get("updated_sections") or [])
+    if bitable_updated:
+        updated_sections.append(f"pr_table:{bitable_updated}")
     return {
         "ok": True,
         "conflict": False,
@@ -582,7 +687,8 @@ async def _push_scrum_to_feishu(
         "source_title": src.title,
         "revision": new_rev,
         "synced_at": now.isoformat(),
-        "updated_sections": res.get("updated_sections") or [],
+        "updated_sections": updated_sections,
+        "bitable_updated": bitable_updated,
     }
 
 
@@ -657,6 +763,9 @@ def build_router() -> APIRouter:
             "release": board.release.model_dump(mode="json"),
             "day": day.model_dump(mode="json"),
             "tracked_prs": [tp.model_dump(mode="json") for tp in board.tracked_prs],
+            "embedded_bitable": board.embedded_bitable.model_dump(mode="json")
+            if board.embedded_bitable
+            else None,
             "focus_prs": focus_prs,
             "open_prs_picker": open_prs_picker,
             "members": members,
@@ -842,13 +951,29 @@ def build_router() -> APIRouter:
         repo = _repo(repo)
         await require_propose(service, user, repo)
         board = await load_scrum_board(service, repo)
+        prev_by_num = {tp.number: tp for tp in board.tracked_prs}
         seen: set[int] = set()
         deduped: list[ScrumTrackedPr] = []
         for tp in body.tracked_prs:
             if tp.number in seen:
                 continue
             seen.add(tp.number)
-            deduped.append(tp)
+            old = prev_by_num.get(tp.number)
+            changed = old is None or (
+                old.note != tp.note
+                or old.doc_status != tp.doc_status
+                or old.owner_text != tp.owner_text
+                or old.reviewer_text != tp.reviewer_text
+                or old.summary != tp.summary
+            )
+            deduped.append(
+                tp.model_copy(
+                    update={
+                        "record_id": tp.record_id or (old.record_id if old else None),
+                        "dirty": tp.dirty or changed or (old.dirty if old else False),
+                    }
+                )
+            )
         board.tracked_prs = deduped
         await save_scrum_board(service, board)
         return {
@@ -947,10 +1072,12 @@ def build_router() -> APIRouter:
                 board.days[d_iso] = pday
 
         existing_nums = {tp.number for tp in board.tracked_prs}
-        for n in pr_nums:
-            if n not in existing_nums:
-                board.tracked_prs.append(ScrumTrackedPr(number=n, pinned=True))
-                existing_nums.add(n)
+        bt_ref, bt_count = await _sync_embedded_bitable(service, repo, board, src)
+        if bt_ref is None:
+            for n in pr_nums:
+                if n not in existing_nums:
+                    board.tracked_prs.append(ScrumTrackedPr(number=n, pinned=True))
+                    existing_nums.add(n)
 
         board.scrum_source_id = src.id
         if doc.revision:
@@ -963,7 +1090,8 @@ def build_router() -> APIRouter:
             "source_title": doc.title or src.title,
             "revision": doc.revision,
             "days_imported": sorted(parsed_days.keys(), reverse=True),
-            "prs_found": len(pr_nums),
+            "prs_found": bt_count if bt_ref is not None else len(pr_nums),
+            "bitable_title": bt_ref.title if bt_ref else "",
         }
 
     @r.post("/repos/{repo:path}/scrum/feishu/push")

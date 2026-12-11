@@ -116,11 +116,34 @@ def _extract_elements_text(elements: list[dict[str, Any]] | None) -> str:
 
 
 def docx_blocks_to_markdown(blocks: list[dict[str, Any]]) -> str:
-    """Convert Feishu Docx v1 blocks into clean Markdown preserving headings and todos.
+    """Convert Feishu Docx v1 blocks into clean Markdown preserving headings,
+    nested list indentation, and todos.
 
     Stops before any ``[AM-SYNC]`` managed feedback block so auto-maintainer never
     re-ingests its own written progress summary as human planning text.
     """
+    parent_by_id: dict[str, str] = {}
+    root_ids: set[str] = set()
+    for blk in blocks:
+        if not isinstance(blk, dict):
+            continue
+        bid = str(blk.get("block_id") or "")
+        pid = str(blk.get("parent_id") or "")
+        if bid:
+            parent_by_id[bid] = pid
+            if blk.get("block_type") == 1 or not pid:
+                root_ids.add(bid)
+
+    def _depth(blk: dict[str, Any]) -> int:
+        d = 0
+        cur = str(blk.get("parent_id") or "")
+        seen: set[str] = set()
+        while cur and cur not in root_ids and cur not in seen and d < 6:
+            seen.add(cur)
+            d += 1
+            cur = parent_by_id.get(cur, "")
+        return d
+
     lines: list[str] = []
     for blk in blocks:
         if not isinstance(blk, dict):
@@ -129,6 +152,7 @@ def docx_blocks_to_markdown(blocks: list[dict[str, Any]]) -> str:
         if btype == 1:
             # Page root block
             continue
+        indent = "  " * _depth(blk)
         if btype in _HEADING_TYPES:
             key, level = _HEADING_TYPES[btype]
             body = blk.get(key) or {}
@@ -143,21 +167,21 @@ def docx_blocks_to_markdown(blocks: list[dict[str, Any]]) -> str:
                 (blk.get("text") or {}).get("elements")
             ).strip()
             if text:
-                lines.append(text)
+                lines.append(f"{indent}{text}")
         elif btype == 12:
             # Bullet list
             text = _extract_elements_text(
                 (blk.get("bullet") or {}).get("elements")
             ).strip()
             if text:
-                lines.append(f"- {text}")
+                lines.append(f"{indent}- {text}")
         elif btype == 13:
             # Ordered list
             text = _extract_elements_text(
                 (blk.get("ordered") or {}).get("elements")
             ).strip()
             if text:
-                lines.append(f"1. {text}")
+                lines.append(f"{indent}1. {text}")
         elif btype == 14:
             # Code block
             text = _extract_elements_text((blk.get("code") or {}).get("elements"))
@@ -176,7 +200,7 @@ def docx_blocks_to_markdown(blocks: list[dict[str, Any]]) -> str:
             done = bool((todo.get("style") or {}).get("done"))
             text = _extract_elements_text(todo.get("elements")).strip()
             if text:
-                lines.append(f"- [{'x' if done else ' '}] {text}")
+                lines.append(f"{indent}- [{'x' if done else ' '}] {text}")
         elif btype == 22:
             lines.append("---")
         else:
@@ -185,7 +209,7 @@ def docx_blocks_to_markdown(blocks: list[dict[str, Any]]) -> str:
                 if isinstance(val, dict) and isinstance(val.get("elements"), list):
                     text = _extract_elements_text(val["elements"]).strip()
                     if text:
-                        lines.append(text)
+                        lines.append(f"{indent}{text}")
                     break
     return "\n".join(lines).strip()
 
@@ -962,8 +986,17 @@ class FeishuClient:
                 ),
                 None,
             )
-            if pr_span is not None:
+            has_embedded_table = pr_span is not None and any(
+                isinstance(b, dict) and b.get("block_type") in (18, 53)
+                for b in children[pr_span[0] + 1 : pr_span[1]]
+            )
+            if has_embedded_table:
+                # Never overwrite embedded Bitable / reference_base blocks inside `# PR`!
+                pass
+            elif pr_span is not None:
                 await _replace_section_body(pr_span[0], pr_span[1], pr_lines)
+                updated_sections.append("pr")
+                children = await self._list_docx_children(document_id)
             else:
                 rel_span = next(
                     (s for s in spans if "release" in s[2].lower() or "版本" in s[2]),
@@ -980,8 +1013,8 @@ class FeishuClient:
                         *pr_lines,
                     ],
                 )
-            updated_sections.append("pr")
-            children = await self._list_docx_children(document_id)
+                updated_sections.append("pr")
+                children = await self._list_docx_children(document_id)
 
         if day_heading and day_lines is not None:
             target_iso = normalize_date_iso(day_heading)
@@ -1059,6 +1092,145 @@ class FeishuClient:
                 break
             page_token = str(data["page_token"])
         return items
+
+    async def fetch_scrum_embedded_tables(
+        self, ref: FeishuDocRef
+    ) -> list[dict[str, Any]]:
+        """Discover embedded ``reference_base`` (type 53) and ``bitable`` (type 18)
+        blocks in a Feishu Docx/Wiki document and fetch their fields and records."""
+        document_id = ref.token
+        if ref.kind == "wiki":
+            node_data = await self._get(
+                "/wiki/v2/spaces/get_node", params={"token": ref.token}
+            )
+            node = node_data.get("node") or {}
+            obj_type = str(node.get("obj_type") or "docx").lower()
+            obj_token = str(node.get("obj_token") or "")
+            if not obj_token or obj_type != "docx":
+                return []
+            document_id = obj_token
+        elif ref.kind != "docx":
+            return []
+
+        children = await self._list_docx_children(document_id)
+        results: list[dict[str, Any]] = []
+        last_heading = ""
+        for blk in children:
+            if not isinstance(blk, dict):
+                continue
+            bt = blk.get("block_type")
+            if bt in _HEADING_TYPES:
+                key, _ = _HEADING_TYPES[bt]
+                txt = _extract_elements_text(
+                    (blk.get(key) or {}).get("elements")
+                ).strip()
+                txt = txt.strip("*").strip()
+                if txt:
+                    last_heading = txt
+                continue
+            if bt not in (18, 53):
+                continue
+            raw_obj = blk.get("reference_base") or blk.get("bitable") or {}
+            tok = str(raw_obj.get("token") or "").strip()
+            view_id = str(raw_obj.get("view_id") or "").strip() or None
+            if not tok:
+                continue
+            parts = tok.split("_", 1)
+            app_token = parts[0]
+            table_id = parts[1] if len(parts) > 1 else ""
+            try:
+                app_title = last_heading or app_token
+                try:
+                    app_info = (await self._get(f"/bitable/v1/apps/{app_token}")).get(
+                        "app"
+                    ) or {}
+                    app_title = str(app_info.get("name") or app_title)
+                except Exception:
+                    pass
+                if not table_id:
+                    tlist = (
+                        await self._get(
+                            f"/bitable/v1/apps/{app_token}/tables",
+                            params={"page_size": 20},
+                        )
+                    ).get("items") or []
+                    if tlist:
+                        table_id = str(tlist[0].get("table_id") or "")
+                if not table_id:
+                    continue
+                fields_data = await self._get(
+                    f"/bitable/v1/apps/{app_token}/tables/{table_id}/fields",
+                    params={"page_size": 100},
+                )
+                fields_meta = fields_data.get("items") or []
+                rec_params: dict[str, Any] = {"page_size": 200}
+                if view_id:
+                    rec_params["view_id"] = view_id
+                records: list[dict[str, Any]] = []
+                pt: str | None = None
+                for _ in range(3):
+                    if pt:
+                        rec_params["page_token"] = pt
+                    rec_data = await self._get(
+                        f"/bitable/v1/apps/{app_token}/tables/{table_id}/records",
+                        params=rec_params,
+                    )
+                    records.extend(rec_data.get("items") or [])
+                    if not rec_data.get("has_more") or not rec_data.get("page_token"):
+                        break
+                    pt = str(rec_data["page_token"])
+                results.append(
+                    {
+                        "app_token": app_token,
+                        "table_id": table_id,
+                        "view_id": view_id,
+                        "title": app_title,
+                        "section_heading": last_heading,
+                        "fields": fields_meta,
+                        "records": records,
+                    }
+                )
+            except Exception:
+                log.warning(
+                    "failed to fetch embedded Feishu Bitable %s (%s)",
+                    tok,
+                    last_heading,
+                    exc_info=True,
+                )
+        return results
+
+    async def upsert_bitable_record(
+        self,
+        app_token: str,
+        table_id: str,
+        fields: dict[str, Any],
+        *,
+        record_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Update an existing Feishu Bitable record (preserving untouched columns) or create a new one."""
+        if record_id:
+            data = await self._request_json(
+                "PUT",
+                f"/bitable/v1/apps/{app_token}/tables/{table_id}/records/{record_id}",
+                json_body={"fields": fields},
+            )
+            rec = data.get("record") or {}
+            return {
+                "ok": True,
+                "record_id": str(rec.get("record_id") or record_id),
+                "action": "updated",
+            }
+        data = await self._request_json(
+            "POST",
+            f"/bitable/v1/apps/{app_token}/tables/{table_id}/records",
+            json_body={"fields": fields},
+        )
+        rec = data.get("record") or {}
+        return {
+            "ok": True,
+            "record_id": str(rec.get("record_id") or ""),
+            "action": "created",
+        }
 
     async def _writeback_bitable(
         self, app_token: str, rows: list[dict[str, str]]

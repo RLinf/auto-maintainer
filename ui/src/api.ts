@@ -482,12 +482,29 @@ export interface ReleaseInfo {
 
 export type ScrumEntryKind = "progress" | "todo" | "blocker" | "milestone";
 
+export interface EmbeddedBitableRef {
+  app_token: string;
+  table_id: string;
+  view_id: string | null;
+  title: string;
+  section_heading: string;
+  pr_field: string;
+  summary_field: string;
+  status_field: string;
+  status_options: string[];
+  owner_field: string;
+  reviewer_field: string;
+  comments_field: string;
+  score_field: string;
+}
+
 export interface ScrumEntry {
   id: string;
   mainline_id: string | null;
   mainline_title: string;
   deliverable_id?: string | null;
   subtopic: string;
+  indent?: number;
   text: string;
   kind: ScrumEntryKind;
   done: boolean;
@@ -499,9 +516,16 @@ export interface ScrumEntry {
 
 export interface ScrumTrackedPr {
   number: number;
+  record_id?: string | null;
+  summary?: string;
+  doc_status?: string;
+  owner_text?: string;
+  reviewer_text?: string;
+  score_text?: string;
   note: string;
   priority_tag: string;
   pinned: boolean;
+  dirty?: boolean;
 }
 
 export interface ScrumDay {
@@ -516,7 +540,9 @@ export interface ScrumDay {
 
 export interface ScrumFocusPr {
   number: number;
+  record_id?: string | null;
   title: string;
+  summary?: string;
   url: string;
   author: string;
   state: string;
@@ -527,6 +553,10 @@ export interface ScrumFocusPr {
   armed: boolean;
   merge_phase: string;
   status_label: string;
+  doc_status?: string;
+  owner_text?: string;
+  reviewer_text?: string;
+  score_text?: string;
   assignees: { login: string; role: string }[];
   mainline: {
     mainline_id: string;
@@ -540,6 +570,7 @@ export interface ScrumFocusPr {
   tracked: boolean;
   note: string;
   priority_tag: string;
+  dirty?: boolean;
 }
 
 export interface ScrumSourceItem {
@@ -561,6 +592,7 @@ export interface ScrumBoardView {
   release: ReleaseInfo;
   day: ScrumDay;
   tracked_prs: ScrumTrackedPr[];
+  embedded_bitable?: EmbeddedBitableRef | null;
   focus_prs: ScrumFocusPr[];
   open_prs_picker: { number: number; title: string; author: string }[];
   members: { login: string; name: string; feishu_open_id: string }[];

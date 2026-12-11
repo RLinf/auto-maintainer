@@ -2499,30 +2499,98 @@ details.pv-section[open] > summary { margin-bottom: 6px; }
   font-size: 12px;
 }
 
-.scrum-pr-list {
+.scrum-table-toolbar {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
 }
 
-.scrum-pr-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: 8px;
+.scrum-table-search {
+  width: 210px;
+  max-width: 100%;
+  height: 28px;
+  font-size: 12.5px;
+  padding: 2px 8px;
+}
+
+.scrum-pr-table-wrap {
+  width: 100%;
+  overflow-x: auto;
   border: 1px solid var(--line);
-  background: var(--bg);
+  border-radius: 10px;
+  background: var(--panel);
 }
 
-.scrum-pr-row.is-pinned {
-  border-left: 3px solid var(--accent);
+.scrum-pr-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  table-layout: auto;
+}
+
+.scrum-pr-table thead th {
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--bg);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.scrum-pr-table tbody td {
+  padding: 9px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+  vertical-align: top;
+}
+
+.scrum-pr-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.scrum-pr-table tbody tr:hover {
+  background: color-mix(in srgb, var(--bg) 65%, transparent);
+}
+
+.scrum-pr-tr.is-closed {
+  opacity: 0.72;
+}
+
+.scrum-pr-tr.is-dirty td:first-child {
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+
+.scrum-pr-num-link {
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.scrum-pr-num-link:hover {
+  text-decoration: underline;
+}
+
+.scrum-dirty-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+  flex-shrink: 0;
 }
 
 .scrum-pr-link {
   color: var(--fg);
   text-decoration: none;
   font-size: 13px;
+  line-height: 1.4;
+  font-weight: 500;
+  display: inline-block;
 }
 
 .scrum-pr-link:hover {
@@ -2530,15 +2598,160 @@ details.pv-section[open] > summary { margin-bottom: 6px; }
   color: var(--accent);
 }
 
-.scrum-note-btn {
-  padding: 1px 6px !important;
-  height: auto !important;
-  font-size: 12px !important;
-  color: var(--muted);
+.scrum-status-select {
+  width: 100%;
+  max-width: 152px;
+  height: 28px;
+  padding: 2px 6px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  cursor: pointer;
 }
 
-.scrum-pinned-btn {
-  color: var(--accent) !important;
+.scrum-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.scrum-status-select.is-ok,
+.scrum-status-pill.is-ok {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  background: color-mix(in srgb, var(--ok) 12%, var(--bg));
+  color: var(--ok);
+}
+
+.scrum-status-select.is-accent,
+.scrum-status-pill.is-accent {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg));
+  color: var(--accent);
+}
+
+.scrum-status-select.is-warn,
+.scrum-status-pill.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn) 12%, var(--bg));
+  color: var(--warn);
+}
+
+.scrum-status-select.is-bad,
+.scrum-status-pill.is-bad {
+  border-color: color-mix(in srgb, var(--bad) 45%, var(--line));
+  background: color-mix(in srgb, var(--bad) 10%, var(--bg));
+  color: var(--bad);
+}
+
+.scrum-people-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+
+.scrum-people-cell.is-editable {
+  cursor: pointer;
+}
+
+.scrum-people-cell.is-editable:hover {
+  background: var(--bg);
+}
+
+.scrum-person-line {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  line-height: 1.35;
+}
+
+.scrum-role-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  font-size: 10px;
+  font-weight: 700;
+  border-radius: 4px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.scrum-person-val {
+  word-break: break-word;
+}
+
+.scrum-cell-input {
+  width: 100%;
+  height: 26px;
+  font-size: 12px;
+  padding: 2px 6px;
+}
+
+.scrum-comments-cell {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12.5px;
+  line-height: 1.5;
+  padding: 3px 6px;
+  border-radius: 6px;
+  min-height: 26px;
+  max-width: 460px;
+}
+
+.scrum-comments-cell.is-editable {
+  cursor: pointer;
+}
+
+.scrum-comments-cell.is-editable:hover {
+  background: var(--bg);
+}
+
+.scrum-comments-cell.is-empty {
+  color: var(--muted);
+  font-style: italic;
+  font-size: 12px;
+}
+
+.scrum-comments-textarea {
+  width: 100%;
+  min-width: 220px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  padding: 6px 8px;
+  resize: vertical;
+}
+
+.scrum-td-actions {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.scrum-entry.is-indented {
+  background: color-mix(in srgb, var(--bg) 35%, transparent);
+}
+
+.scrum-indent-branch {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0.65;
+  flex-shrink: 0;
+  user-select: none;
 }
 
 .scrum-add-bar {

@@ -3978,6 +3978,21 @@ const zh: Record<string, string> = {
   "Save update": "保存更新",
   "View all updates": "查看全部历史进展",
   "at_risk": "有风险",
+  "Scrum PR Table": "Scrum PR 进度表",
+  "Synced 1:1 with embedded Feishu Bitable": "与飞书多维表格 1:1 实时对齐",
+  "Search PR #, summary, owner, comments…": "搜索 PR 号、摘要、负责人、进度文字…",
+  "Open only": "仅看 Open",
+  "Doc Status": "表格状态",
+  "GitHub Live": "GitHub 实况",
+  "Owner / Reviewer": "负责人 / 审阅人",
+  "Progress Comments": "进度文字 (Comments)",
+  "PR Summary": "PR 摘要",
+  "Click to edit progress comments…": "点击编辑进度文字…",
+  "Click to edit owner/reviewer…": "点击编辑负责人/审阅人…",
+  "Synced to Bitable": "已写回多维表格",
+  "Pending Feishu sync": "待写回飞书",
+  "Remove row": "移出表格",
+  "All statuses": "全部状态",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });
