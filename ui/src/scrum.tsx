@@ -322,11 +322,19 @@ export function ScrumBoardTab({
   const [reviewerDraft, setReviewerDraft] = useState<string>("");
 
   // Quick-add entry form state
+  const [showAddForm, setShowAddForm] = useState(false);
   const [newMainlineId, setNewMainlineId] = useState<string>("");
   const [newSubtopic, setNewSubtopic] = useState<string>("");
   const [newKind, setNewKind] = useState<ScrumEntryKind>("progress");
   const [newText, setNewText] = useState<string>("");
   const [newOwner, setNewOwner] = useState<string>("");
+
+  // Daily Scrum progress tracker view state
+  const [scrumLens, setScrumLens] = useState<"auto" | "new" | "blockers" | "todos" | "all">("auto");
+  const [scrumOwnerFilter, setScrumOwnerFilter] = useState<string>("all");
+  const [scrumSearch, setScrumSearch] = useState<string>("");
+  const [topicExpanded, setTopicExpanded] = useState<Record<string, boolean>>({});
+  const [topicFullHistory, setTopicFullHistory] = useState<Record<string, boolean>>({});
 
   // Inline edit state for an existing ScrumEntry
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
@@ -640,8 +648,21 @@ export function ScrumBoardTab({
     sortMode,
   ]);
 
-  // Group Scrum entries by mainline (preserving roadmap order first)
-  const groupedEntries = useMemo(() => {
+  const dayDiff = data?.day_diff ?? null;
+  const newEntryIdSet = useMemo(
+    () => new Set(dayDiff?.new_entry_ids ?? []),
+    [dayDiff?.new_entry_ids],
+  );
+  const hasPrevDayDiff = !!(
+    dayDiff?.prev_date &&
+    dayDiff.new_count > 0 &&
+    dayDiff.new_count < dayEntries.length
+  );
+  const effectiveScrumLens: "new" | "blockers" | "todos" | "all" =
+    scrumLens === "auto" ? (hasPrevDayDiff ? "new" : "all") : scrumLens;
+
+  // Group Scrum entries by mainline -> structured Workstream Topic Cards
+  const groupedScrum = useMemo(() => {
     const mlOrder = new Map(mainlines.map((m, i) => [m.id, i]));
     const map = new Map<string, { key: string; title: string; ml: Mainline | null; items: ScrumEntry[] }>();
     for (const e of dayEntries) {
@@ -652,12 +673,94 @@ export function ScrumBoardTab({
       bucket.items.push(e);
       map.set(key, bucket);
     }
-    return Array.from(map.values()).sort((a, b) => {
+    const groups = Array.from(map.values()).sort((a, b) => {
       const oa = a.ml ? mlOrder.get(a.ml.id) ?? 999 : a.key === "general" ? 2000 : 1000;
       const ob = b.ml ? mlOrder.get(b.ml.id) ?? 999 : b.key === "general" ? 2000 : 1000;
       return oa - ob || a.title.localeCompare(b.title);
     });
-  }, [dayEntries, mainlines, t]);
+    return groups.map((g) => ({
+      ...g,
+      topics: buildTopicCards(g.key, g.items, newEntryIdSet, t("General updates")),
+    }));
+  }, [dayEntries, mainlines, newEntryIdSet, t]);
+
+  // Distinct owners across all workstream topic cards (for instant per-member filtering)
+  const scrumOwnerOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const g of groupedScrum) {
+      for (const tc of g.topics) {
+        for (const o of tc.owners) {
+          counts.set(o, (counts.get(o) ?? 0) + 1);
+        }
+      }
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  }, [groupedScrum]);
+
+  // Apply lens (Today's New / Blockers / TODOs / All), owner filter, and search
+  const visibleScrumGroups = useMemo(() => {
+    const q = scrumSearch.trim().toLowerCase();
+    return groupedScrum
+      .map((g) => {
+        const topics = g.topics
+          .map((tc) => {
+            if (scrumOwnerFilter !== "all" && !tc.owners.includes(scrumOwnerFilter)) {
+              return null;
+            }
+            const showFull = !!topicFullHistory[tc.key];
+            let shownEntries = tc.entries;
+            if (effectiveScrumLens === "new" && !showFull) {
+              shownEntries = tc.entries.filter((e) => newEntryIdSet.has(e.id));
+              if (shownEntries.length === 0 && tc.headerEntry && newEntryIdSet.has(tc.headerEntry.id)) {
+                shownEntries = [tc.headerEntry];
+              }
+            } else if (effectiveScrumLens === "blockers" && !showFull) {
+              shownEntries = tc.entries.filter((e) => e.kind === "blocker");
+              if (shownEntries.length === 0 && tc.headerEntry?.kind === "blocker") {
+                shownEntries = [tc.headerEntry];
+              }
+            } else if (effectiveScrumLens === "todos" && !showFull) {
+              shownEntries = tc.entries.filter((e) => e.kind === "todo");
+              if (shownEntries.length === 0 && tc.headerEntry?.kind === "todo") {
+                shownEntries = [tc.headerEntry];
+              }
+            }
+
+            if (q) {
+              const titleHit =
+                tc.title.toLowerCase().includes(q) ||
+                tc.owners.some((o) => o.toLowerCase().includes(q)) ||
+                tc.prNumbers.some((n) => `#${n}`.includes(q) || String(n).includes(q));
+              if (!titleHit) {
+                shownEntries = shownEntries.filter(
+                  (e) =>
+                    e.text.toLowerCase().includes(q) ||
+                    e.subtopic.toLowerCase().includes(q) ||
+                    e.owners.some((o) => o.toLowerCase().includes(q)),
+                );
+              }
+            }
+
+            if (shownEntries.length === 0) return null;
+            return { ...tc, shownEntries, showFull };
+          })
+          .filter((x): x is NonNullable<typeof x> => x !== null);
+        return { ...g, topics };
+      })
+      .filter((g) => g.topics.length > 0);
+  }, [
+    groupedScrum,
+    effectiveScrumLens,
+    scrumOwnerFilter,
+    scrumSearch,
+    newEntryIdSet,
+    topicFullHistory,
+  ]);
+
+  const totalTopicCount = useMemo(
+    () => groupedScrum.reduce((acc, g) => acc + g.topics.length, 0),
+    [groupedScrum],
+  );
 
   if (scrumQuery.isLoading && !data) {
     return (
@@ -893,16 +996,6 @@ export function ScrumBoardTab({
       ...activeDay,
       entries: activeDay.entries.filter((e) => e.id !== entryId),
     });
-  };
-
-  const moveEntry = (entryId: string, dir: -1 | 1) => {
-    const idx = activeDay.entries.findIndex((e) => e.id === entryId);
-    const target = idx + dir;
-    if (idx < 0 || target < 0 || target >= activeDay.entries.length) return;
-    const copy = [...activeDay.entries];
-    const [item] = copy.splice(idx, 1);
-    copy.splice(target, 0, item);
-    persistDay({ ...activeDay, entries: copy });
   };
 
   const commitEditEntry = () => {
@@ -1465,14 +1558,119 @@ export function ScrumBoardTab({
         )}
       </Section>
 
-      {/* Section B: Daily Scrum Progress Editor (# YYYY.MM.DD) */}
+      {/* Section B: Daily Scrum Progress Tracker (# YYYY.MM.DD) */}
       <Section
         title={`${t("Daily Scrum")} · ${activeDate}`}
-        hint={`${activeDay.entries.length} ${t("items")}${todoTotal ? ` · TODO ${todoDone}/${todoTotal}` : ""}${blockerCount ? ` · 🔴 ${blockerCount} ${t("blockers")}` : ""}`}
+        hint={
+          dayDiff?.prev_date && dayDiff.carried_count > 0
+            ? `${totalTopicCount} ${t("workstreams")} · ✨ ${dayDiff.new_count} ${t("new")} (${t("vs")} ${dayDiff.prev_date.slice(5)}) · ${dayDiff.carried_count} ${t("carried over")}`
+            : `${totalTopicCount} ${t("workstreams")} · ${activeDay.entries.length} ${t("items")}${todoTotal ? ` · TODO ${todoDone}/${todoTotal}` : ""}${blockerCount ? ` · 🔴 ${blockerCount} ${t("blockers")}` : ""}`
+        }
+        aside={
+          data.can_edit ? (
+            <button
+              type="button"
+              className={`sm ${showAddForm ? "" : "primary"}`}
+              onClick={() => setShowAddForm((v) => !v)}
+            >
+              <Icon name={showAddForm ? "x" : "plus"} size={13} />
+              {showAddForm ? t("Cancel") : t("Add progress")}
+            </button>
+          ) : undefined
+        }
       >
-        {/* Daily Headline */}
-        {data.can_edit && (
-          <div className="row" style={{ gap: 8, marginBottom: 12 }}>
+        {/* Daily Scrum Focus Lens & Filter Bar */}
+        <div className="scrum-pulse-strip">
+          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {dayDiff?.prev_date && (
+              <button
+                type="button"
+                className={`scrum-pulse-pill${effectiveScrumLens === "new" ? " is-active" : ""}${dayDiff.new_count > 0 ? " has-signal tone-accent" : ""}`}
+                onClick={() => setScrumLens("new")}
+                title={`${t("vs")} ${dayDiff.prev_date}`}
+              >
+                <span>✨ {t("New today")}</span>
+                <strong className="num">{dayDiff.new_count}</strong>
+              </button>
+            )}
+            <button
+              type="button"
+              className={`scrum-pulse-pill${effectiveScrumLens === "blockers" ? " is-active" : ""}${blockerCount > 0 ? " has-signal tone-bad" : ""}`}
+              onClick={() => setScrumLens(effectiveScrumLens === "blockers" ? "all" : "blockers")}
+            >
+              <span>🔴 {t("Blockers")}</span>
+              <strong className="num">{blockerCount}</strong>
+            </button>
+            <button
+              type="button"
+              className={`scrum-pulse-pill${effectiveScrumLens === "todos" ? " is-active" : ""}${todoTotal - todoDone > 0 ? " has-signal tone-warn" : ""}`}
+              onClick={() => setScrumLens(effectiveScrumLens === "todos" ? "all" : "todos")}
+            >
+              <span>☑ {t("Open TODOs")}</span>
+              <strong className="num">{todoTotal - todoDone}/{todoTotal}</strong>
+            </button>
+            <button
+              type="button"
+              className={`scrum-pulse-pill${effectiveScrumLens === "all" ? " is-active" : ""}`}
+              onClick={() => setScrumLens("all")}
+            >
+              <span>📋 {t("All records")}</span>
+              <strong className="num">{dayEntries.length}</strong>
+            </button>
+          </div>
+
+          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {scrumOwnerOptions.length > 0 && (
+              <select
+                className="scrum-inline-select"
+                value={scrumOwnerFilter}
+                onChange={(e) => setScrumOwnerFilter(e.target.value)}
+                aria-label={t("All members")}
+              >
+                <option value="all">{t("All members")}</option>
+                {scrumOwnerOptions.map(([lg, cnt]) => (
+                  <option key={lg} value={lg}>
+                    @{lg} ({cnt})
+                  </option>
+                ))}
+              </select>
+            )}
+            <input
+              type="search"
+              className="scrum-table-search"
+              style={{ width: 185 }}
+              value={scrumSearch}
+              onChange={(e) => setScrumSearch(e.target.value)}
+              placeholder={t("Search Scrum progress…")}
+            />
+            {effectiveScrumLens === "all" && totalTopicCount > 0 && (
+              <button
+                type="button"
+                className="ghost sm"
+                onClick={() => {
+                  const anyOpen = visibleScrumGroups.some((g) =>
+                    g.topics.some((tc) => !!topicExpanded[tc.key]),
+                  );
+                  const next: Record<string, boolean> = {};
+                  for (const g of visibleScrumGroups) {
+                    for (const tc of g.topics) {
+                      next[tc.key] = !anyOpen;
+                    }
+                  }
+                  setTopicExpanded(next);
+                }}
+              >
+                {visibleScrumGroups.some((g) => g.topics.some((tc) => !!topicExpanded[tc.key]))
+                  ? t("Collapse all")
+                  : t("Expand all")}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Optional Daily Headline (compact, shown when non-empty or when adding) */}
+        {(activeDay.summary || showAddForm) && data.can_edit && (
+          <div className="row" style={{ gap: 8, marginBottom: 10 }}>
             <input
               className="tax-grow"
               value={activeDay.summary}
@@ -1485,9 +1683,9 @@ export function ScrumBoardTab({
           </div>
         )}
 
-        {/* Quick Add Entry Bar */}
-        {data.can_edit && (
-          <div className="scrum-add-bar">
+        {/* On-demand Quick Add Entry Bar */}
+        {data.can_edit && showAddForm && (
+          <div className="scrum-add-bar" style={{ marginBottom: 12 }}>
             <select
               value={newMainlineId}
               onChange={(e) => setNewMainlineId(e.target.value)}
@@ -1544,15 +1742,19 @@ export function ScrumBoardTab({
           </div>
         )}
 
-        {/* Grouped Entries by Mainline */}
-        {groupedEntries.length === 0 ? (
+        {/* Structured Mainline Groups -> Collapsible Workstream Topic Cards */}
+        {visibleScrumGroups.length === 0 ? (
           <div className="small muted" style={{ padding: "14px 4px" }}>
-            {t("No Scrum updates for this date yet. Add an entry above, click Generate draft, or Pull from Feishu.")}
+            {effectiveScrumLens === "new" && dayEntries.length > 0
+              ? t("No new updates compared to previous Scrum. Switch to All records to browse full history.")
+              : t("No Scrum updates for this date yet. Add an entry above, click Generate draft, or Pull from Feishu.")}
           </div>
         ) : (
-          <div className="stack" style={{ gap: 10, marginTop: 12 }}>
-            {groupedEntries.map((grp) => {
+          <div className="stack" style={{ gap: 12 }}>
+            {visibleScrumGroups.map((grp) => {
               const isCollapsed = !!collapsed[grp.key];
+              const grpNew = grp.topics.reduce((a, tc) => a + tc.newCount, 0);
+              const grpBlockers = grp.topics.reduce((a, tc) => a + tc.blockerCount, 0);
               return (
                 <div key={grp.key} className={`scrum-group ${grp.ml ? `cat-${grp.ml.color}` : ""}`}>
                   <div className="scrum-group-head" onClick={() => toggleGroup(grp.key)}>
@@ -1560,212 +1762,322 @@ export function ScrumBoardTab({
                     {grp.ml && <span className={`ml-prio-tag prio-${grp.ml.priority.toLowerCase()}`}>{grp.ml.priority}</span>}
                     {grp.ml && <span className={`cat-dot cat-dot-${grp.ml.color}`} />}
                     <strong className="tax-grow">{grp.title}</strong>
-                    <span className="small muted num">{grp.items.length}</span>
+                    <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                      {grpNew > 0 && dayDiff?.prev_date && (
+                        <span className="scrum-new-pill">✨ +{grpNew}</span>
+                      )}
+                      {grpBlockers > 0 && (
+                        <span className="ml-alert-chip bad">🔴 {grpBlockers}</span>
+                      )}
+                      <span className="small muted num">
+                        {grp.topics.length} {t("workstreams")}
+                      </span>
+                    </div>
                   </div>
 
                   {!isCollapsed && (
-                    <div className="scrum-entry-list">
-                      {grp.items.map((entry) => {
-                        const isEditing = editingEntryId === entry.id && editEntryDraft;
-                        if (isEditing) {
-                          return (
-                            <div key={entry.id} className="scrum-entry editing stack" style={{ gap: 8 }}>
-                              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                                <select
-                                  value={editEntryDraft.mainline_id ?? ""}
-                                  onChange={(e) =>
-                                    setEditEntryDraft({
-                                      ...editEntryDraft,
-                                      mainline_id: e.target.value || null,
-                                    })
-                                  }
-                                >
-                                  <option value="">{t("General / no mainline")}</option>
-                                  {mainlines.map((m) => (
-                                    <option key={m.id} value={m.id}>
-                                      [{m.priority}] {m.title}
-                                    </option>
-                                  ))}
-                                </select>
-                                <select
-                                  value={editEntryDraft.kind}
-                                  onChange={(e) =>
-                                    setEditEntryDraft({
-                                      ...editEntryDraft,
-                                      kind: e.target.value as ScrumEntryKind,
-                                    })
-                                  }
-                                >
-                                  <option value="progress">{t("Progress")}</option>
-                                  <option value="todo">TODO</option>
-                                  <option value="blocker">{t("Blocker")}</option>
-                                  <option value="milestone">{t("Milestone")}</option>
-                                </select>
-                                <input
-                                  value={editEntryDraft.subtopic}
-                                  onChange={(e) =>
-                                    setEditEntryDraft({ ...editEntryDraft, subtopic: e.target.value })
-                                  }
-                                  placeholder={t("Subtopic")}
-                                  style={{ width: 160 }}
-                                />
-                                <input
-                                  value={editEntryDraft.owners.join(", ")}
-                                  onChange={(e) =>
-                                    setEditEntryDraft({
-                                      ...editEntryDraft,
-                                      owners: e.target.value
-                                        .split(/[,，\s]+/)
-                                        .map((s) => s.trim().replace(/^@/, ""))
-                                        .filter(Boolean),
-                                    })
-                                  }
-                                  placeholder="owner1, owner2"
-                                  style={{ width: 160 }}
-                                />
-                              </div>
-                              <textarea
-                                rows={2}
-                                value={editEntryDraft.text}
-                                onChange={(e) =>
-                                  setEditEntryDraft({ ...editEntryDraft, text: e.target.value })
-                                }
-                              />
-                              <div className="row" style={{ gap: 6 }}>
-                                <button type="button" className="primary sm" onClick={commitEditEntry}>
-                                  <Icon name="check" size={13} />
-                                  {t("Save")}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="ghost sm"
-                                  onClick={() => {
-                                    setEditingEntryId(null);
-                                    setEditEntryDraft(null);
-                                  }}
-                                >
-                                  {t("Cancel")}
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        }
+                    <div className="scrum-topic-list">
+                      {grp.topics.map((tc) => {
+                        // In focused lenses (New/Blockers/TODOs) or when searching, auto-expand cards!
+                        // In "All records" archive mode, collapse cards by default to clean 1-line summaries.
+                        const defaultOpen = effectiveScrumLens !== "all" || !!scrumSearch.trim();
+                        const isTopicOpen =
+                          topicExpanded[tc.key] !== undefined ? topicExpanded[tc.key] : defaultOpen;
+                        const hiddenHistoryCount =
+                          tc.entries.length - tc.shownEntries.length;
 
-                        const indentLevel = Math.max(0, Math.min(entry.indent ?? 0, 5));
                         return (
                           <div
-                            key={entry.id}
-                            className={`scrum-entry${entry.kind === "blocker" ? " is-blocker" : ""}${entry.done ? " is-done" : ""}${indentLevel > 0 ? " is-indented" : ""}`}
-                            style={indentLevel > 0 ? { paddingLeft: 12 + indentLevel * 20 } : undefined}
+                            key={tc.key}
+                            className={`scrum-topic-card${tc.newCount > 0 && dayDiff?.prev_date ? " has-new" : ""}${tc.blockerCount > 0 ? " has-blocker" : ""}`}
                           >
-                            {indentLevel > 0 && <span className="scrum-indent-branch" aria-hidden="true">└</span>}
-                            {entry.kind === "todo" ? (
-                              <input
-                                type="checkbox"
-                                checked={entry.done}
-                                disabled={!data.can_edit}
-                                onChange={() => toggleTodoDone(entry.id)}
-                                style={{ marginTop: 3 }}
-                              />
-                            ) : (
-                              <span className={`scrum-kind-dot kind-${entry.kind}`} />
-                            )}
-                            <div className="stack tax-grow" style={{ gap: 3, minWidth: 0 }}>
-                              <div className="scrum-entry-body">
-                                {entry.subtopic && <span className="pill small" style={{ marginRight: 6 }}>{entry.subtopic}</span>}
-                                {entry.kind === "blocker" && (
-                                  <span className="ml-alert-chip bad" style={{ marginRight: 6 }}>
-                                    {t("Blocker")}
-                                  </span>
-                                )}
-                                {entry.kind === "milestone" && (
-                                  <span className="pill status-ok" style={{ marginRight: 6 }}>
-                                    🏁 {t("Milestone")}
-                                  </span>
-                                )}
-                                <span className={entry.done ? "scrum-done-text" : ""}>{entry.text}</span>
-                              </div>
-                              {(entry.pr_numbers.length > 0 || entry.owners.length > 0) && (
+                            <div
+                              className="scrum-topic-head"
+                              onClick={() =>
+                                setTopicExpanded((prev) => ({
+                                  ...prev,
+                                  [tc.key]: !isTopicOpen,
+                                }))
+                              }
+                            >
+                              <Icon name={isTopicOpen ? "chevronDown" : "chevronRight"} size={13} />
+                              <div className="stack tax-grow" style={{ gap: 2, minWidth: 0 }}>
                                 <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                                  {entry.pr_numbers.map((n) => (
-                                    <Link key={n} to={prPath(repo, n)} className="pill small">
-                                      PR #{n}
-                                    </Link>
-                                  ))}
-                                  {entry.owners.map((lg) => (
+                                  <strong className="scrum-topic-title">{tc.title}</strong>
+                                  {tc.owners.slice(0, 3).map((lg) => (
                                     <span key={lg} className="small muted">
                                       <Person login={lg} />
                                     </span>
                                   ))}
+                                  {tc.prNumbers.slice(0, 3).map((n) => (
+                                    <Link
+                                      key={n}
+                                      to={prPath(repo, n)}
+                                      className="pill small"
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      PR #{n}
+                                    </Link>
+                                  ))}
                                 </div>
-                              )}
+                                {!isTopicOpen && tc.previewText && (
+                                  <div className="scrum-topic-preview">{tc.previewText}</div>
+                                )}
+                              </div>
+
+                              <div className="row" style={{ gap: 5, alignItems: "center", flexShrink: 0 }}>
+                                {tc.newCount > 0 && dayDiff?.prev_date && (
+                                  <span className="scrum-new-pill">+{tc.newCount} {t("new")}</span>
+                                )}
+                                {tc.blockerCount > 0 && (
+                                  <span className="ml-alert-chip bad">🔴 {tc.blockerCount}</span>
+                                )}
+                                {tc.todoTotal > 0 && (
+                                  <span className="pill small muted num">
+                                    ☑ {tc.todoDone}/{tc.todoTotal}
+                                  </span>
+                                )}
+                                <span className="small muted num">{tc.entries.length}</span>
+                              </div>
                             </div>
 
-                            {data.can_edit && (
-                              <div className="row scrum-entry-actions" style={{ gap: 2 }}>
-                                {grp.ml && (
-                                  <button
-                                    type="button"
-                                    className="ghost sm"
-                                    title={t("Log to mainline progress timeline")}
-                                    onClick={() =>
-                                      promoteToMainline.mutate(
-                                        {
-                                          mainlineId: grp.ml!.id,
-                                          summary: entry.subtopic ? `[${entry.subtopic}] ${entry.text}` : entry.text,
-                                          date: activeDate,
-                                          pr_numbers: entry.pr_numbers,
-                                        },
-                                        {
-                                          onSuccess: (res) =>
-                                            toast({
-                                              title: res.applied
-                                                ? t("Logged to mainline timeline")
-                                                : t("Proposed for maintainer approval"),
-                                              icon: "check",
-                                            }),
-                                        },
-                                      )
-                                    }
-                                  >
-                                    <Icon name="compass" size={12} />
-                                  </button>
+                            {isTopicOpen && (
+                              <div className="scrum-topic-body">
+                                {tc.shownEntries.map((entry) => {
+                                  const isEditing = editingEntryId === entry.id && editEntryDraft;
+                                  if (isEditing) {
+                                    return (
+                                      <div key={entry.id} className="scrum-entry editing stack" style={{ gap: 8 }}>
+                                        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                                          <select
+                                            value={editEntryDraft.mainline_id ?? ""}
+                                            onChange={(e) =>
+                                              setEditEntryDraft({
+                                                ...editEntryDraft,
+                                                mainline_id: e.target.value || null,
+                                              })
+                                            }
+                                          >
+                                            <option value="">{t("General / no mainline")}</option>
+                                            {mainlines.map((m) => (
+                                              <option key={m.id} value={m.id}>
+                                                [{m.priority}] {m.title}
+                                              </option>
+                                            ))}
+                                          </select>
+                                          <select
+                                            value={editEntryDraft.kind}
+                                            onChange={(e) =>
+                                              setEditEntryDraft({
+                                                ...editEntryDraft,
+                                                kind: e.target.value as ScrumEntryKind,
+                                              })
+                                            }
+                                          >
+                                            <option value="progress">{t("Progress")}</option>
+                                            <option value="todo">TODO</option>
+                                            <option value="blocker">{t("Blocker")}</option>
+                                            <option value="milestone">{t("Milestone")}</option>
+                                          </select>
+                                          <input
+                                            value={editEntryDraft.subtopic}
+                                            onChange={(e) =>
+                                              setEditEntryDraft({ ...editEntryDraft, subtopic: e.target.value })
+                                            }
+                                            placeholder={t("Subtopic")}
+                                            style={{ width: 160 }}
+                                          />
+                                          <input
+                                            value={editEntryDraft.owners.join(", ")}
+                                            onChange={(e) =>
+                                              setEditEntryDraft({
+                                                ...editEntryDraft,
+                                                owners: e.target.value
+                                                  .split(/[,，\s]+/)
+                                                  .map((s) => s.trim().replace(/^@/, ""))
+                                                  .filter(Boolean),
+                                              })
+                                            }
+                                            placeholder="owner1, owner2"
+                                            style={{ width: 160 }}
+                                          />
+                                        </div>
+                                        <textarea
+                                          rows={2}
+                                          value={editEntryDraft.text}
+                                          onChange={(e) =>
+                                            setEditEntryDraft({ ...editEntryDraft, text: e.target.value })
+                                          }
+                                        />
+                                        <div className="row" style={{ gap: 6 }}>
+                                          <button type="button" className="primary sm" onClick={commitEditEntry}>
+                                            <Icon name="check" size={13} />
+                                            {t("Save")}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="ghost sm"
+                                            onClick={() => {
+                                              setEditingEntryId(null);
+                                              setEditEntryDraft(null);
+                                            }}
+                                          >
+                                            {t("Cancel")}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  }
+
+                                  const isNewItem = !!(dayDiff?.prev_date && newEntryIdSet.has(entry.id));
+                                  const relIndent = Math.max(0, Math.min((entry.indent ?? 0) - tc.baseIndent - 1, 3));
+                                  return (
+                                    <div
+                                      key={entry.id}
+                                      className={`scrum-entry${entry.kind === "blocker" ? " is-blocker" : ""}${entry.done ? " is-done" : ""}${isNewItem ? " is-new-entry" : ""}${relIndent > 0 ? " is-indented" : ""}`}
+                                      style={relIndent > 0 ? { paddingLeft: 14 + relIndent * 18 } : undefined}
+                                    >
+                                      {relIndent > 0 && (
+                                        <span className="scrum-indent-branch" aria-hidden="true">└</span>
+                                      )}
+                                      {entry.kind === "todo" ? (
+                                        <input
+                                          type="checkbox"
+                                          checked={entry.done}
+                                          disabled={!data.can_edit}
+                                          onChange={() => toggleTodoDone(entry.id)}
+                                          style={{ marginTop: 3 }}
+                                        />
+                                      ) : (
+                                        <span className={`scrum-kind-dot kind-${entry.kind}`} />
+                                      )}
+                                      <div className="stack tax-grow" style={{ gap: 3, minWidth: 0 }}>
+                                        <div className="scrum-entry-body">
+                                          {isNewItem && (
+                                            <span className="scrum-new-tag" style={{ marginRight: 6 }}>
+                                              {t("NEW")}
+                                            </span>
+                                          )}
+                                          {entry.kind === "blocker" && (
+                                            <span className="ml-alert-chip bad" style={{ marginRight: 6 }}>
+                                              {t("Blocker")}
+                                            </span>
+                                          )}
+                                          {entry.kind === "milestone" && (
+                                            <span className="pill status-ok" style={{ marginRight: 6 }}>
+                                              🏁 {t("Milestone")}
+                                            </span>
+                                          )}
+                                          <span className={entry.done ? "scrum-done-text" : ""}>{entry.text}</span>
+                                        </div>
+                                        {(entry.pr_numbers.length > 0 || entry.owners.length > 0) && (
+                                          <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                            {entry.pr_numbers.map((n) => (
+                                              <Link key={n} to={prPath(repo, n)} className="pill small">
+                                                PR #{n}
+                                              </Link>
+                                            ))}
+                                            {entry.owners.map((lg) => (
+                                              <span key={lg} className="small muted">
+                                                <Person login={lg} />
+                                              </span>
+                                            ))}
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      {data.can_edit && (
+                                        <div className="row scrum-entry-actions" style={{ gap: 2 }}>
+                                          {grp.ml && (
+                                            <button
+                                              type="button"
+                                              className="ghost sm"
+                                              title={t("Log to mainline progress timeline")}
+                                              onClick={() =>
+                                                promoteToMainline.mutate(
+                                                  {
+                                                    mainlineId: grp.ml!.id,
+                                                    summary: `[${tc.title}] ${entry.text}`,
+                                                    date: activeDate,
+                                                    pr_numbers: entry.pr_numbers,
+                                                  },
+                                                  {
+                                                    onSuccess: (res) =>
+                                                      toast({
+                                                        title: res.applied
+                                                          ? t("Logged to mainline timeline")
+                                                          : t("Proposed for maintainer approval"),
+                                                        icon: "check",
+                                                      }),
+                                                  },
+                                                )
+                                              }
+                                            >
+                                              <Icon name="compass" size={12} />
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            className="ghost sm"
+                                            title={t("Edit")}
+                                            onClick={() => {
+                                              setEditingEntryId(entry.id);
+                                              setEditEntryDraft({ ...entry });
+                                            }}
+                                          >
+                                            <Icon name="pencil" size={12} />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="ghost sm"
+                                            title={t("Delete")}
+                                            onClick={() => deleteEntry(entry.id)}
+                                          >
+                                            <Icon name="x" size={12} />
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+
+                                {/* Per-card footer: peek at carried-over history or add under this topic */}
+                                {(hiddenHistoryCount > 0 || tc.showFull || data.can_edit) && (
+                                  <div className="scrum-topic-foot row" style={{ gap: 8 }}>
+                                    {(hiddenHistoryCount > 0 || tc.showFull) && effectiveScrumLens !== "all" && (
+                                      <button
+                                        type="button"
+                                        className="ghost sm"
+                                        style={{ fontSize: 11.5, padding: "2px 6px" }}
+                                        onClick={() =>
+                                          setTopicFullHistory((prev) => ({
+                                            ...prev,
+                                            [tc.key]: !tc.showFull,
+                                          }))
+                                        }
+                                      >
+                                        {tc.showFull
+                                          ? t("Show new only")
+                                          : `${t("Show full history")} (+${hiddenHistoryCount})`}
+                                      </button>
+                                    )}
+                                    {data.can_edit && (
+                                      <button
+                                        type="button"
+                                        className="ghost sm right"
+                                        style={{ fontSize: 11.5, padding: "2px 6px" }}
+                                        onClick={() => {
+                                          setNewMainlineId(grp.ml?.id ?? "");
+                                          setNewSubtopic(tc.title);
+                                          setNewOwner(tc.owners[0] ?? "");
+                                          setShowAddForm(true);
+                                        }}
+                                      >
+                                        + {t("Add progress")}
+                                      </button>
+                                    )}
+                                  </div>
                                 )}
-                                <button
-                                  type="button"
-                                  className="ghost sm"
-                                  title={t("Move up")}
-                                  onClick={() => moveEntry(entry.id, -1)}
-                                >
-                                  ↑
-                                </button>
-                                <button
-                                  type="button"
-                                  className="ghost sm"
-                                  title={t("Move down")}
-                                  onClick={() => moveEntry(entry.id, 1)}
-                                >
-                                  ↓
-                                </button>
-                                <button
-                                  type="button"
-                                  className="ghost sm"
-                                  title={t("Edit")}
-                                  onClick={() => {
-                                    setEditingEntryId(entry.id);
-                                    setEditEntryDraft({ ...entry });
-                                  }}
-                                >
-                                  <Icon name="pencil" size={12} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="ghost sm"
-                                  title={t("Delete")}
-                                  onClick={() => deleteEntry(entry.id)}
-                                >
-                                  <Icon name="x" size={12} />
-                                </button>
                               </div>
                             )}
                           </div>
@@ -1781,6 +2093,113 @@ export function ScrumBoardTab({
       </Section>
     </div>
   );
+}
+
+interface ScrumTopicCard {
+  key: string;
+  title: string;
+  headerEntry: ScrumEntry | null;
+  baseIndent: number;
+  entries: ScrumEntry[];
+  owners: string[];
+  prNumbers: number[];
+  newCount: number;
+  blockerCount: number;
+  todoTotal: number;
+  todoDone: number;
+  previewText: string;
+}
+
+function cleanTopicHeading(text: string): string {
+  const cleaned = text.replace(/\s*@[A-Za-z0-9_.-]+/g, "").replace(/[:：]\s*$/, "").trim();
+  return cleaned || text.trim();
+}
+
+function buildTopicCards(
+  groupKey: string,
+  items: ScrumEntry[],
+  newIdSet: Set<string>,
+  fallbackTitle: string,
+): ScrumTopicCard[] {
+  interface RawCard {
+    key: string;
+    title: string;
+    headerEntry: ScrumEntry | null;
+    baseIndent: number;
+    entries: ScrumEntry[];
+  }
+  const raw: RawCard[] = [];
+  let current: RawCard | null = null;
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const ind = item.indent ?? 0;
+    const nextInd = i + 1 < items.length ? (items[i + 1].indent ?? 0) : 0;
+    const isHeader = ind <= 1 && (nextInd > ind || ind === 1 || raw.length === 0);
+
+    if (isHeader) {
+      current = {
+        key: `${groupKey}:${item.id}`,
+        title: cleanTopicHeading(item.text),
+        headerEntry: item,
+        baseIndent: ind,
+        entries: [],
+      };
+      raw.push(current);
+    } else if (current && ind > current.baseIndent) {
+      current.entries.push(item);
+    } else if (item.subtopic && (!current || current.title !== item.subtopic)) {
+      current = {
+        key: `${groupKey}:sub:${item.subtopic}:${i}`,
+        title: item.subtopic,
+        headerEntry: null,
+        baseIndent: Math.max(0, ind - 1),
+        entries: [item],
+      };
+      raw.push(current);
+    } else if (current) {
+      current.entries.push(item);
+    } else {
+      current = {
+        key: `${groupKey}:fallback:${i}`,
+        title: item.subtopic || fallbackTitle,
+        headerEntry: null,
+        baseIndent: 0,
+        entries: [item],
+      };
+      raw.push(current);
+    }
+  }
+
+  return raw.map((c) => {
+    const entries = c.entries.length > 0 ? c.entries : c.headerEntry ? [c.headerEntry] : [];
+    const all =
+      c.headerEntry && entries[0]?.id !== c.headerEntry.id
+        ? [c.headerEntry, ...entries]
+        : entries;
+    const owners = Array.from(new Set(all.flatMap((e) => e.owners)));
+    const prNumbers = Array.from(new Set(all.flatMap((e) => e.pr_numbers)));
+    const newEntries = all.filter((e) => newIdSet.has(e.id));
+    const blockerCount = all.filter((e) => e.kind === "blocker").length;
+    const todos = all.filter((e) => e.kind === "todo");
+    const todoDone = todos.filter((e) => e.done).length;
+    const firstNewChild = entries.find((e) => newIdSet.has(e.id));
+    const previewText = (firstNewChild ?? entries[0])?.text ?? "";
+    return {
+      key: c.key,
+      title: c.title,
+      headerEntry: c.headerEntry,
+      baseIndent: c.baseIndent,
+      entries,
+      owners,
+      prNumbers,
+      newCount: newEntries.length,
+      blockerCount,
+      todoTotal: todos.length,
+      todoDone,
+      previewText,
+    };
+  });
 }
 
 function docStatusTone(status: string): string {

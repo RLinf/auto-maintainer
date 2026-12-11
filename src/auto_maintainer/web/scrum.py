@@ -17,6 +17,7 @@ and bidirectional Feishu Scrum Docx/Wiki section sync endpoints."""
 
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 from typing import Any
 
@@ -1062,6 +1063,41 @@ async def _push_scrum_to_feishu(
     }
 
 
+def _norm_entry_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip()).lower()
+
+
+def _compute_day_diff(
+    board: ScrumBoardState, selected: str, day: ScrumDay
+) -> dict[str, Any]:
+    """Compare ``day`` against the most recent earlier Scrum date so the UI can
+    highlight today's actual incremental progress instead of drowning in carried-over text."""
+    earlier = sorted((d for d in board.days if d < selected), reverse=True)
+    prev_date = earlier[0] if earlier else None
+    if not prev_date:
+        return {
+            "prev_date": None,
+            "new_entry_ids": [e.id for e in day.entries],
+            "total_count": len(day.entries),
+            "new_count": len(day.entries),
+            "carried_count": 0,
+        }
+    prev_day = board.days.get(prev_date)
+    prev_texts = (
+        {_norm_entry_text(e.text) for e in prev_day.entries if e.text.strip()}
+        if prev_day is not None
+        else set()
+    )
+    new_ids = [e.id for e in day.entries if _norm_entry_text(e.text) not in prev_texts]
+    return {
+        "prev_date": prev_date,
+        "new_entry_ids": new_ids,
+        "total_count": len(day.entries),
+        "new_count": len(new_ids),
+        "carried_count": max(0, len(day.entries) - len(new_ids)),
+    }
+
+
 def build_router() -> APIRouter:
     r = APIRouter(prefix="/api")
 
@@ -1091,6 +1127,7 @@ def build_router() -> APIRouter:
             )
         ) or today
         day = board.days.get(selected) or ScrumDay(date=selected)
+        day_diff = _compute_day_diff(board, selected, day)
         acc = await access_of(service, user, repo)
         can_edit = acc.can(Grant.PROPOSE)
         can_see_scores = acc.can(Grant.SEE_SCORES)
@@ -1133,6 +1170,7 @@ def build_router() -> APIRouter:
             "available_dates": available_dates,
             "release": board.release.model_dump(mode="json"),
             "day": day.model_dump(mode="json"),
+            "day_diff": day_diff,
             "tracked_prs": [tp.model_dump(mode="json") for tp in board.tracked_prs],
             "embedded_bitable": board.embedded_bitable.model_dump(mode="json")
             if board.embedded_bitable

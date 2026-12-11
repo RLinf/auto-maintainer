@@ -268,6 +268,14 @@ async def test_scrum_board_crud_feishu_sync_conflict_and_mainline_progress(
             assert any("跑异构环境的并行训练" in t for t in texts)
             assert any("#102" in t for t in texts)
 
+            # Verify day_diff separates carried-over items from genuinely new items on 2026-12-12
+            d12_view = await c.get(f"/api/repos/{REPO}/scrum?date=2026-12-12")
+            assert d12_view.status_code == 200
+            diff12 = d12_view.json()["day_diff"]
+            assert diff12["prev_date"] == "2026-12-11"
+            assert diff12["carried_count"] >= 1
+            assert diff12["new_count"] >= 1
+
             # 4. Push to Feishu succeeds when revision matches (100 -> 101)
             push1 = await c.post(
                 f"/api/repos/{REPO}/scrum/feishu/push",

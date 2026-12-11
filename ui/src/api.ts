@@ -624,6 +624,14 @@ export interface ScrumSourceItem {
   last_synced_at?: string | null;
 }
 
+export interface ScrumDayDiff {
+  prev_date: string | null;
+  new_entry_ids: string[];
+  total_count: number;
+  new_count: number;
+  carried_count: number;
+}
+
 export interface ScrumBoardView {
   repo: string;
   today: string;
@@ -631,6 +639,7 @@ export interface ScrumBoardView {
   available_dates: string[];
   release: ReleaseInfo;
   day: ScrumDay;
+  day_diff?: ScrumDayDiff | null;
   tracked_prs: ScrumTrackedPr[];
   embedded_bitable?: EmbeddedBitableRef | null;
   focus_prs: ScrumFocusPr[];

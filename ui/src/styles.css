@@ -3146,6 +3146,95 @@ details.pv-section[open] > summary { margin-bottom: 6px; }
   flex-direction: column;
 }
 
+.scrum-topic-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+}
+
+.scrum-topic-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.scrum-topic-card.has-new {
+  border-left: 3px solid var(--ok);
+}
+
+.scrum-topic-card.has-blocker {
+  border-left: 3px solid var(--bad);
+}
+
+.scrum-topic-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  cursor: pointer;
+  user-select: none;
+  background: color-mix(in srgb, var(--bg) 55%, var(--panel));
+}
+
+.scrum-topic-head:hover {
+  background: var(--bg);
+}
+
+.scrum-topic-title {
+  font-size: 13.5px;
+  line-height: 1.4;
+  color: var(--fg);
+}
+
+.scrum-topic-preview {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.scrum-topic-body {
+  border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+}
+
+.scrum-topic-foot {
+  padding: 5px 10px;
+  background: color-mix(in srgb, var(--bg) 45%, var(--panel));
+  border-top: 1px dashed color-mix(in srgb, var(--line) 65%, transparent);
+}
+
+.scrum-new-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+  white-space: nowrap;
+}
+
+.scrum-new-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  color: var(--ok);
+  vertical-align: 1px;
+}
+
+.scrum-entry.is-new-entry {
+  background: color-mix(in srgb, var(--ok) 5%, transparent);
+}
+
 .scrum-entry {
   display: flex;
   align-items: flex-start;

@@ -4019,6 +4019,20 @@ const zh: Record<string, string> = {
   "Aligned": "已对齐",
   "Table statuses aligned with system state": "表格状态已按系统状态对齐",
   "Merged/closed rows removed": "已清理合入/关闭的 PR 行",
+  "New today": "今日新增",
+  "All records": "全部记录",
+  "Open TODOs": "待办 TODO",
+  "Blockers": "阻塞项",
+  "All members": "全部成员",
+  "Search Scrum progress…": "搜索子课题、进展、成员…",
+  "Add progress": "记录进展",
+  "NEW": "新",
+  "workstreams": "个子课题",
+  "vs": "对比",
+  "Show full history": "展开该课题历史",
+  "Show new only": "仅看新增",
+  "carried over": "条沿用自上次",
+  "No new updates compared to previous Scrum. Switch to All records to browse full history.": "相比上次 Scrum 暂无新增条目，可切换到「全部记录」查看完整进展。",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });
