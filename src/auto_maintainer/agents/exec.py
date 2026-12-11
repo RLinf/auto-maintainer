@@ -121,6 +121,10 @@ PROMPT_CONTINUES = (
     "is cut here. The whole task, this part included, is in the file {path}: read the "
     "rest of it before you start, and answer in the format it asks for.]"
 )
+_KEEP_TAIL_MARKERS = (
+    "\n\nYour previous answer could not be used: ",
+    "\n\n## Output format\n\n",
+)
 
 _STDERR_KEEP = 1_000_000
 _LINE_LIMIT = 64 * 1024 * 1024
@@ -724,18 +728,35 @@ class ExecRuntime:
 
     def fitted_prompt(self, text: str, files: RunFiles) -> str:
         """``text`` as one message the CLI takes whole: itself, or, past
-        ``max_prompt_bytes``, its start up to a line break and where the whole of it
-        is. Prompts put what the agent must act on first, so the start carries it."""
+        ``max_prompt_bytes``, its start up to a line break, where the whole of it is,
+        and any trailing repair or output-format block that fits. Prompts put what the
+        agent must act on first, so the start carries it while keeping the required
+        output format visible."""
         raw = text.encode("utf-8")
         limit = self.max_prompt_bytes
         if limit is None or len(raw) <= limit:
             return text
         whole = files.dir / "task.md"
         write_private(whole, text)
-        head = raw[: max(0, limit - 1_000)].decode("utf-8", "ignore")
+        note = PROMPT_CONTINUES.format(size=len(raw) // 1024, path=whole)
+        note_bytes = len(note.encode("utf-8"))
+        tail = ""
+        tail_bytes = 0
+        for marker in _KEEP_TAIL_MARKERS:
+            idx = text.rfind(marker)
+            if idx == -1:
+                continue
+            candidate = text[idx:]
+            size = len(candidate.encode("utf-8"))
+            if size <= limit // 2 and note_bytes + size < limit:
+                tail = candidate
+                tail_bytes = size
+                break
+        head_budget = max(0, limit - note_bytes - tail_bytes)
+        head = raw[:head_budget].decode("utf-8", "ignore")
         cut = head.rfind("\n")
         head = head[:cut] if cut > len(head) // 2 else head
-        return head + PROMPT_CONTINUES.format(size=len(raw) // 1024, path=whole)
+        return head + note + tail
 
     def argv_prompt(self, task: AgentTask, files: RunFiles) -> str:
         """The prompt to put on the command line, pointing at the prompt file when it is too long."""
