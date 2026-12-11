@@ -672,7 +672,7 @@ export function ScrumBoardTab({
       }
       if (prFilter === "tracked") return p.tracked;
       if (prFilter === "review")
-        return ["new_review", "followup_review", "approved_new_commits"].includes(p.review_state);
+        return ["NEW_REVIEW", "FOLLOWUP_REVIEW", "APPROVED_NEW_COMMITS"].includes(p.review_state);
       if (prFilter === "ci") return p.ci_state === "failed" || p.merge_phase === "failed";
       if (prFilter === "merge") return p.armed;
       return true;
@@ -1314,7 +1314,7 @@ function ScrumPrRow({
       ? "status-ok"
       : pr.ci_state === "failed" || pr.merge_phase === "failed"
         ? "status-bad"
-        : pr.armed || pr.review_state === "approved_ready"
+        : pr.armed || pr.review_state === "UP_TO_DATE"
           ? "status-warn"
           : "";
 

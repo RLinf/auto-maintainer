@@ -39,7 +39,7 @@ from auto_maintainer.domain.scrum import (
     parse_feishu_scrum_markdown,
     render_feishu_scrum_day_lines,
 )
-from auto_maintainer.domain.snapshot import PrState
+from auto_maintainer.domain.snapshot import PrState, Review, ReviewEventState
 from auto_maintainer.playbooks.mainline_sync import DOC_CACHE_STATE
 from auto_maintainer.profiles.knowledge import mainlines_path
 from auto_maintainer.testing.fakes import make_pr
@@ -164,7 +164,7 @@ async def test_scrum_board_crud_feishu_sync_conflict_and_mainline_progress(
                     target_date="2027-02-17",
                     deliverables=[
                         MainlineDeliverable(
-                            id="vla", title="VLA Scaling", linked_prs=[101]
+                            id="vla", title="VLA Scaling", linked_prs=[101, 103]
                         )
                     ],
                 )
@@ -194,8 +194,23 @@ async def test_scrum_board_crud_feishu_sync_conflict_and_mainline_progress(
             state=PrState.MERGED,
             updated_at=now - timedelta(hours=3),
         )
+        pr103 = make_pr(
+            number=103,
+            title="Approved PR ready to schedule",
+            author="bob",
+            reviews=[
+                Review(
+                    id=1,
+                    author="auto-maintainer[bot]",
+                    state=ReviewEventState.APPROVED,
+                    commit_id="a" * 40,
+                    submitted_at=now - timedelta(hours=1),
+                )
+            ],
+        )
         await h.service.store.save_snapshot(pr101)
         await h.service.store.save_snapshot(pr102)
+        await h.service.store.save_snapshot(pr103)
 
         async with _client(h, tmp_path, "maria") as c:
             # 1. GET /scrum auto-bootstraps from cached Feishu Scrum doc and defaults to manual sync

@@ -53,7 +53,7 @@ from ..domain.scrum import (
     scrum_board_key,
 )
 from ..domain.secrets import redact_secrets
-from ..domain.snapshot import PrSnapshot, PrState
+from ..domain.snapshot import PrSnapshot, PrState, ReviewEventState
 from ..playbooks.dispatch_plan import load_digest_config
 from ..playbooks.mainline_sync import (
     DOC_CACHE_STATE,
@@ -428,10 +428,10 @@ def _pr_status_label(
         ReviewState.APPROVED_NEW_COMMITS,
     ):
         return "待评审"
-    if rstate == ReviewState.APPROVED_READY:
-        return "已批准"
-    if rstate == ReviewState.WAITING_FOR_AUTHOR:
-        return "待作者修改"
+    if rstate == ReviewState.UP_TO_DATE:
+        if any(r.state == ReviewEventState.APPROVED for r in pr.reviews):
+            return "已批准"
+        return "已评审"
     return "进行中"
 
 
