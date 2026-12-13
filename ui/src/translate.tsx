@@ -1,68 +1,272 @@
-// Reading a review in the dashboard's language. A review is written, and posted, in
-// its repository's public language; a reader who reads another one asks for a
-// translation into the language the dashboard shows. It is for reading here only:
-// the draft and what is posted stay as they are.
+// Reading and posting reviews/comments in independent languages.
+//
+// Reviews and comment drafts are displayed in the reader's dashboard language by default
+// (cached per action content hash on the server without altering the draft), while the
+// language actually posted to GitHub is configured independently (defaulting to the
+// repository's public language).
 
-import { useMutation } from "@tanstack/react-query";
-import { useState } from "react";
-import { api } from "./api";
-import { ErrorBox } from "./components";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
+import { api, type PostLanguageChoice, type UserLanguagePrefs } from "./api";
+import { ErrorBox, Section, useAct } from "./components";
+import { useMe } from "./data";
 import { useLang, useT } from "./i18n";
 import { Icon } from "./icons";
-import { Markdown } from "./markdown";
+import { useToast } from "./ui";
 
-interface Translation {
+export interface Translation {
   body: string;
   comments: string[];
   to: string;
   cached: boolean;
+  unchanged?: boolean;
 }
 
-const LANGUAGE_NAME: Record<string, string> = { en: "English", zh: "中文" };
+export const LANGUAGE_NAME: Record<string, string> = { en: "English", zh: "中文" };
+export const LANGUAGE_CODE_LABEL: Record<string, string> = { en: "EN", zh: "中文" };
 
-/** A Translate button for a review (a draft or a posted one, by its action id) and,
- *  once asked, its translation below it: the main comment, then each inline comment
- *  under the place it is posted on (``places``). */
-export function TranslateReview({ actionId, places = [] }: { actionId: string; places?: string[] }) {
-  const t = useT();
+const FENCED_RE = /```[\s\S]*?```/g;
+const INLINE_RE = /`[^`\n]+`/g;
+const COMMENT_RE = /<!--[\s\S]*?-->/g;
+const SUB_RE = /<sub>[\s\S]*?<\/sub>/gi;
+const URL_RE = /https?:\/\/\S+/g;
+const MD_LINK_RE = /\[[^\]]*\]\([^)]*\)/g;
+const QUOTED_RE = /"[^"\n]{1,200}"|“[^”\n]{1,200}”|「[^」\n]{1,200}」/g;
+const CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/g;
+const LETTER_RE = /[A-Za-z\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/g;
+
+/** Detect whether Markdown prose is primarily Chinese (``zh``) or English (``en``). */
+export function detectTextLanguage(text: string): "en" | "zh" {
+  let prose = (text || "")
+    .replace(COMMENT_RE, " ")
+    .replace(FENCED_RE, " ")
+    .replace(INLINE_RE, " ")
+    .replace(SUB_RE, " ")
+    .replace(URL_RE, " ");
+  const ownLines = prose.split("\n").filter((ln) => !ln.trimStart().startsWith(">"));
+  const own = ownLines.join("\n").replace(MD_LINK_RE, " ").replace(QUOTED_RE, " ");
+  const target = (own.match(LETTER_RE)?.length ?? 0) > 0 ? own : prose;
+  const cjk = target.match(CJK_RE)?.length ?? 0;
+  if (cjk === 0) return "en";
+  const letters = target.match(LETTER_RE)?.length ?? 0;
+  if (letters > 0 && cjk >= 8 && cjk / letters > 0.25) return "zh";
+  for (const line of target.split("\n")) {
+    const lc = line.match(CJK_RE)?.length ?? 0;
+    if (lc < 4) continue;
+    const ll = line.match(LETTER_RE)?.length ?? 0;
+    if (!ll) continue;
+    const ratio = lc / ll;
+    if ((lc >= 4 && ratio > 0.5) || (lc >= 8 && ratio > 0.25)) return "zh";
+  }
+  return "en";
+}
+
+function quickHash(text: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16);
+}
+
+export interface AutoTranslationState {
+  needsTranslation: boolean;
+  sourceLang: "en" | "zh";
+  targetLang: "en" | "zh";
+  showingTranslation: boolean;
+  isTranslating: boolean;
+  translatedBody: string | null;
+  translatedComments: string[] | null;
+  showOriginal: boolean;
+  setShowOriginal: (v: boolean) => void;
+  requestTranslation: () => void;
+  error: Error | null;
+}
+
+/** Auto-translate an action's review/comment prose into the user's dashboard language
+ *  in-place by default (when enabled in the user's language preferences and the source
+ *  language differs from the dashboard language). */
+export function useAutoTranslateAction({
+  actionId,
+  body,
+  comments = [],
+  enabled,
+}: {
+  actionId: string;
+  body: string;
+  comments?: string[];
+  enabled: boolean;
+}): AutoTranslationState {
   const { lang } = useLang();
-  const [shown, setShown] = useState(false);
-  const run = useMutation({
-    mutationFn: () => api.post<Translation>(`/api/actions/${actionId}/translate`, { to: lang }),
+  const me = useMe().data;
+  const autoDisplay = me?.language_prefs?.display_in_user_language !== false;
+  const combined = useMemo(
+    () => (comments.length ? `${body}\n\x1e\n${comments.join("\n\x1e\n")}` : body),
+    [body, comments],
+  );
+  const sourceLang = useMemo(() => detectTextLanguage(combined), [combined]);
+  const targetLang: "en" | "zh" = lang === "zh" ? "zh" : "en";
+  const needsTranslation = Boolean(actionId && body.trim() && sourceLang !== targetLang);
+  const contentSig = useMemo(() => quickHash(combined), [combined]);
+
+  const [showOriginal, setShowOriginal] = useState(false);
+  const [manualRequested, setManualRequested] = useState(false);
+
+  // Reset per-item override when dashboard language or underlying action changes.
+  useEffect(() => {
+    setShowOriginal(false);
+    setManualRequested(false);
+  }, [actionId, targetLang, contentSig]);
+
+  const shouldFetch = Boolean(enabled && needsTranslation && (autoDisplay || manualRequested));
+
+  const q = useQuery({
+    queryKey: ["action-translation", actionId, targetLang, contentSig],
+    queryFn: () => api.post<Translation>(`/api/actions/${actionId}/translate`, { to: targetLang }),
+    enabled: shouldFetch,
+    staleTime: Infinity,
+    gcTime: 30 * 60_000,
+    retry: 1,
   });
-  const data = run.data && run.data.to === lang ? run.data : null;
+
+  const data = q.data && q.data.to === targetLang && !q.data.unchanged ? q.data : null;
+  const showingTranslation = Boolean(data && !showOriginal && (autoDisplay || manualRequested));
+
+  return {
+    needsTranslation,
+    sourceLang,
+    targetLang,
+    showingTranslation,
+    isTranslating: shouldFetch && q.isFetching && !data,
+    translatedBody: data ? data.body : null,
+    translatedComments: data ? data.comments : null,
+    showOriginal,
+    setShowOriginal,
+    requestTranslation: () => {
+      setShowOriginal(false);
+      setManualRequested(true);
+    },
+    error: q.error instanceof Error ? q.error : q.error ? new Error(String(q.error)) : null,
+  };
+}
+
+/** Compact inline status & toggle strip for translated reviews and comments. */
+export function TranslationBar({
+  tr,
+  postLangNote,
+}: {
+  tr: AutoTranslationState;
+  postLangNote?: string;
+}) {
+  const t = useT();
+  if (!tr.needsTranslation && !postLangNote) return null;
+  const srcName = LANGUAGE_CODE_LABEL[tr.sourceLang] ?? tr.sourceLang;
+  const tgtName = LANGUAGE_NAME[tr.targetLang] ?? tr.targetLang;
+
   return (
-    <>
-      <button
-        type="button"
-        className="ghost sm"
-        style={{ alignSelf: "flex-start" }}
-        disabled={run.isPending}
-        title={t("Translated for reading here; the review is posted as written.")}
-        onClick={() => {
-          if (data) setShown(!shown);
-          else {
-            setShown(true);
-            run.mutate();
-          }
-        }}
-      >
-        <Icon name="globe" size={13} />
-        {run.isPending ? t("Translating…") : data && shown ? t("Hide the translation") : `${t("Translate to")} ${LANGUAGE_NAME[lang] ?? lang}`}
-      </button>
-      {shown && data && (
-        <div className="translation stack" style={{ gap: 10 }}>
-          <span className="small muted">{t("Translated for reading here; the review is posted as written.")}</span>
-          <Markdown text={data.body} className="posted" />
-          {data.comments.map((c, i) => (
-            <div key={i} className="stack" style={{ gap: 4 }}>
-              <span className="small muted mono">{places[i] ?? `#${i + 1}`}</span>
-              <Markdown text={c} className="posted" />
-            </div>
-          ))}
-        </div>
+    <div className="stack" style={{ gap: 4 }}>
+      <div className="row small" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+        {tr.isTranslating && (
+          <span className="pill status-info">
+            <Icon name="globe" size={12} />
+            {`${t("Translating to")} ${tgtName}…`}
+          </span>
+        )}
+        {tr.showingTranslation && (
+          <>
+            <span className="pill status-info">
+              <Icon name="globe" size={12} />
+              {`${t("Shown in")} ${tgtName}`}
+            </span>
+            <button
+              type="button"
+              className="ghost sm"
+              onClick={() => tr.setShowOriginal(true)}
+            >
+              {`${t("Show original")} (${srcName})`}
+            </button>
+          </>
+        )}
+        {tr.needsTranslation && !tr.showingTranslation && !tr.isTranslating && (
+          <button
+            type="button"
+            className="ghost sm"
+            onClick={() => tr.requestTranslation()}
+          >
+            <Icon name="globe" size={12} />
+            {tr.translatedBody
+              ? `${t("Show translation")} (${tgtName})`
+              : `${t("Translate to")} ${tgtName}`}
+          </button>
+        )}
+        {postLangNote && <span className="muted">{postLangNote}</span>}
+      </div>
+      {tr.error && <ErrorBox error={tr.error} />}
+    </div>
+  );
+}
+
+/** Personal settings card for default review display language and independent GitHub posting language. */
+export function LanguagePrefsCard() {
+  const t = useT();
+  const toast = useToast();
+  const client = useQueryClient();
+  const me = useMe();
+  const prefs: UserLanguagePrefs = me.data?.language_prefs ?? {
+    display_in_user_language: true,
+    post_language: "repo",
+  };
+  const save = useAct(
+    (next: UserLanguagePrefs) => api.put<UserLanguagePrefs>("/api/me/language-prefs", next),
+    [["me"]],
+  );
+
+  const update = (patch: Partial<UserLanguagePrefs>) => {
+    const next: UserLanguagePrefs = { ...prefs, ...patch };
+    save.mutate(next, {
+      onSuccess: () => {
+        void client.invalidateQueries({ queryKey: ["me"] });
+        toast({ title: t("Saved"), icon: "check" });
+      },
+    });
+  };
+
+  return (
+    <Section
+      title={t("Review & comment language")}
+      hint={t(
+        "Display review drafts and comments in your dashboard language by default while choosing the language posted to GitHub independently.",
       )}
-      <ErrorBox error={run.error} />
-    </>
+    >
+      <div className="stack" style={{ gap: 12 }}>
+        <label className="row small" style={{ gap: 8, cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            checked={prefs.display_in_user_language}
+            disabled={save.isPending}
+            onChange={(e) => update({ display_in_user_language: e.target.checked })}
+          />
+          <span>{t("Display reviews & comments in my dashboard language by default")}</span>
+        </label>
+        <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+          <span className="small muted">{t("Default posting language")}:</span>
+          <select
+            value={prefs.post_language}
+            disabled={save.isPending}
+            aria-label={t("Default posting language")}
+            onChange={(e) => update({ post_language: e.target.value as PostLanguageChoice })}
+          >
+            <option value="repo">{t("Repository public language (default)")}</option>
+            <option value="en">English</option>
+            <option value="zh">中文</option>
+          </select>
+          <span className="small muted">
+            {t("You can also override the posting language on any individual draft before posting.")}
+          </span>
+        </div>
+        <ErrorBox error={save.error} />
+      </div>
+    </Section>
   );
 }

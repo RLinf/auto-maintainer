@@ -86,9 +86,11 @@ export function CommandPalette({ open, onClose, commands, me }: { open: boolean;
 
   const items = useMemo(() => {
     const go = (to: string) => () => navigate(navHref(to, location));
+    const canSeeFeishu = me.can_see_feishu !== false;
+    const navItems = canSeeFeishu ? NAV : NAV.filter((n) => n.to !== "/roadmap");
     const all: Command[] = [
       ...commands,
-      ...NAV.map((n) => ({ id: `nav:${n.to}`, group: "Go to", label: t(n.label), sub: n.keys, icon: n.icon, keywords: n.hint, run: go(n.to) })),
+      ...navItems.map((n) => ({ id: `nav:${n.to}`, group: "Go to", label: t(n.label), sub: n.keys, icon: n.icon, keywords: n.hint, run: go(n.to) })),
       ...(repos.data?.map((r) => r.repo) ?? me.repos).map((repo) => ({
         id: `repo:${repo}`,
         group: "Repositories",

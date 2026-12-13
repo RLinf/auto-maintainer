@@ -590,6 +590,8 @@ async def test_mainline_playbook_scan_and_web_api(tmp_path: Path) -> None:
 
         # 2. Seed FakeFeishu doc and register deterministic agent responder
         doc_url = "https://myorg.feishu.cn/docx/DocTok12345"
+        h.service.settings.code_repo = REPO
+        h.service.settings.owner = "maria"
         h.feishu.app_configured = True
         h.feishu.docs["DocTok12345"] = FeishuFetchedDoc(
             source_id="q2_roadmap",
@@ -781,6 +783,8 @@ async def test_feishu_source_probe_and_roles(tmp_path: Path) -> None:
     h = await Harness.create(tmp_path)
     try:
         h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.service.settings.code_repo = REPO
+        h.service.settings.owner = "maria"
         h.feishu.app_configured = True
         doc_url = "https://org.feishu.cn/docx/ProbeDoc12345"
         h.feishu.docs["ProbeDoc12345"] = FeishuFetchedDoc(
@@ -1050,6 +1054,8 @@ async def test_feishu_two_way_feedback_api_and_assign_dm(tmp_path: Path) -> None
     h = await Harness.create(tmp_path)
     try:
         h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.service.settings.code_repo = REPO
+        h.service.settings.owner = "maria"
         h.feishu.app_configured = True
         pr1 = _pr(201, "feat: force control driver", paths=["drivers/force.py"])
         h.forge.prs[(REPO, 201)] = pr1
@@ -1251,6 +1257,8 @@ async def test_mainline_auto_scan_skips_unchanged_docs_and_identical_roadmap(
     h = await Harness.create(tmp_path)
     try:
         h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.service.settings.code_repo = REPO
+        h.service.settings.owner = "maria"
         h.feishu.app_configured = True
         doc_url = "https://org.feishu.cn/docx/DocDedup123"
         h.feishu.docs["DocDedup123"] = FeishuFetchedDoc(

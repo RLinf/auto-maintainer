@@ -166,6 +166,11 @@ from ..profiles.skills import (
 )
 from ..service import Service
 from .auth import User, current_user
+from .feishu_access import (
+    can_see_feishu,
+    is_feishu_memory_path,
+    require_feishu_access,
+)
 
 OWNER_ONLY_AUTOMATION = (
     "only the service's owner changes when reviews start on their own: they run on "
@@ -1048,6 +1053,9 @@ class ApproveBody(BaseModel):
     payload: dict[str, Any] | None = None
     as_me: bool = False
     """Post this review draft with the approver's own GitHub account."""
+    post_language: Literal["repo", "en", "zh"] | None = None
+    """Optional posting language override: ``repo`` (repository public language),
+    ``en``, or ``zh``. Translates the text before posting if needed."""
 
 
 class RejectBody(BaseModel):
@@ -1646,6 +1654,9 @@ def build_router() -> APIRouter:
         ``rechecking`` says a read is still under way and the page asks again."""
         service = service_of(request)
         repos = await visible_repos(service, user, recheck=recheck)
+        from .translate import load_user_language_prefs
+
+        lang_prefs = await load_user_language_prefs(service.store, user.login)
         return {
             **user.model_dump(),
             "operator": user.login in service.settings.operators,
@@ -1655,6 +1666,8 @@ def build_router() -> APIRouter:
             "standby": service.settings.standby,
             "paused": bool(await service.store.get_state("paused")),
             "can_post_as_me": await service.can_post_as(user.login),
+            "can_see_feishu": await can_see_feishu(service, user),
+            "language_prefs": lang_prefs.model_dump(mode="json"),
             "pending_questions": len(
                 [
                     q
@@ -2349,6 +2362,7 @@ def build_router() -> APIRouter:
                     continue
                 # Internal scores only for who may see them (design 2.7).
                 scored = (await access_of(service, user, name)).can(Grant.SEE_SCORES)
+                feishu_ok = await can_see_feishu(service, user, name)
                 for row in shared:
                     if tier and (not scored or row["tier"] != tier):
                         continue
@@ -2361,6 +2375,8 @@ def build_router() -> APIRouter:
                     row = dict(row)
                     if not scored:
                         row.update(UNSCORED)
+                    if not feishu_ok:
+                        row["mainline"] = None
                     rows.append(row)
             rows.sort(key=lambda x: (x["_rank"], -x["number"]))
             for row in rows:
@@ -2580,8 +2596,9 @@ def build_router() -> APIRouter:
 
         pr_cls = await service.store.get_pr_classification(repo, number)
         taxonomy, _ = await resolve_taxonomy(service.knowledge, service.store, repo)
-        roadmap = await service.knowledge.mainlines(repo)
-        alignments = await load_alignments(service.store, repo)
+        feishu_ok = await can_see_feishu(service, user, repo)
+        roadmap = await service.knowledge.mainlines(repo) if feishu_ok else None
+        alignments = await load_alignments(service.store, repo) if feishu_ok else {}
         topics_by_id = {
             tp.id: tp
             for tp in await service.store.list_pr_topics(repo, active_only=True)
@@ -2599,12 +2616,16 @@ def build_router() -> APIRouter:
             ),
             "evaluation": ev.model_dump(mode="json") if ev and scored else None,
             "classification": classification_row(pr_cls, taxonomy, topics_by_id),
-            "mainline": pr_mainline_row(
-                number,
-                roadmap,
-                alignments,
-                category_id=pr_cls.effective_category if pr_cls else None,
-                topic_id=pr_cls.effective_topic if pr_cls else None,
+            "mainline": (
+                pr_mainline_row(
+                    number,
+                    roadmap,
+                    alignments,
+                    category_id=pr_cls.effective_category if pr_cls else None,
+                    topic_id=pr_cls.effective_topic if pr_cls else None,
+                )
+                if feishu_ok
+                else None
             ),
             "related_prs": related,
             "quality": quality.model_dump(mode="json") if quality and scored else None,
@@ -4181,6 +4202,9 @@ def build_router() -> APIRouter:
         code_allowed: bool | None = None
         maintains: dict[str, bool] = {}
         others: dict[str, bool] = {}
+        pub_langs: dict[str, str] = {}
+        from .translate import normalize_lang_code
+
         # The PRs the user owns, per repository: they change others' drafts there.
         owned: dict[str, set[int]] = {}
         me = user.login.lower()
@@ -4234,6 +4258,11 @@ def build_router() -> APIRouter:
                         )
                     if not others[p.repo]:
                         continue
+            if p.repo not in pub_langs:
+                prof = await service.profiles.active(p.repo)
+                pub_langs[p.repo] = normalize_lang_code(
+                    prof.languages.public if prof else "en"
+                )
             out.append(
                 {
                     **p.model_dump(mode="json"),
@@ -4242,6 +4271,7 @@ def build_router() -> APIRouter:
                     "can_decide": can_decide,
                     "waits_on_me": bool(can_decide) and waits_on(p, record, user.login),
                     "can_edit": can_edit,
+                    "public_language": pub_langs[p.repo],
                     "can_push": await _can_push(service, user, record)
                     if record is not None and record.action.kind == ActionKind.PR_FIX
                     else None,
@@ -4265,11 +4295,20 @@ def build_router() -> APIRouter:
             raise HTTPException(
                 409, "sign in again with GitHub so the service can post as you"
             )
+        effective_payload = body.payload
+        if body.post_language is not None:
+            record = await service.store.get_action(proposal.action_id)
+            if record is not None:
+                from .translate import prepare_post_language_payload
+
+                effective_payload = await prepare_post_language_payload(
+                    service, user, record, effective_payload, body.post_language
+                )
         try:
             proposal = await service.pipeline.approve(
                 proposal_id,
                 user.login,
-                body.payload,
+                effective_payload,
                 post_as=user.login if body.as_me else None,
             )
         except ValueError as e:
@@ -4698,6 +4737,7 @@ def build_router() -> APIRouter:
     ) -> list[dict[str, Any]]:
         service = service_of(request)
         visible = set(await visible_repos(service, user))
+        feishu_ok = await can_see_feishu(service, user)
         cache: dict[str, str | None] = {}
         return [
             {
@@ -4706,7 +4746,9 @@ def build_router() -> APIRouter:
                 "diffs": await _file_diffs(service, c, cache),
             }
             for c in await service.store.list_memory_changes(state)
-            if set(c.repos) <= visible and c.repos
+            if set(c.repos) <= visible
+            and c.repos
+            and (feishu_ok or not any(is_feishu_memory_path(p) for p in c.files))
         ]
 
     @r.get("/memory/changes/{change_id}")
@@ -4723,6 +4765,12 @@ def build_router() -> APIRouter:
                 raise HTTPException(404, "no such memory change")
         elif not change.repos or not set(change.repos) <= set(
             await visible_repos(service, user)
+        ):
+            raise HTTPException(404, "no such memory change")
+        if any(is_feishu_memory_path(p) for p in change.files) and not (
+            await can_see_feishu(
+                service, user, change.repos[0] if change.repos else None
+            )
         ):
             raise HTTPException(404, "no such memory change")
         return {
@@ -4773,13 +4821,17 @@ def build_router() -> APIRouter:
     ) -> list[str]:
         service = service_of(request)
         visible = set(await visible_repos(service, user))
+        feishu_ok = await can_see_feishu(service, user)
         files = await service.a.memory.list_files(prefix)
         return [
             f
             for f in files
-            if (repos_of_path(f) and repos_of_path(f)[0] in visible)
-            or f.startswith("global/")
-            or f == "MEMORY.md"
+            if (
+                (repos_of_path(f) and repos_of_path(f)[0] in visible)
+                or f.startswith("global/")
+                or f == "MEMORY.md"
+            )
+            and (feishu_ok or not is_feishu_memory_path(f))
         ]
 
     @r.get("/memory/file")
@@ -4796,6 +4848,8 @@ def build_router() -> APIRouter:
             or user.login in service.settings.operators
         ):
             raise HTTPException(403, "only operators can read operator settings")
+        if is_feishu_memory_path(path):
+            await require_feishu_access(service, user, owners[0] if owners else None)
         text = await service.a.memory.read_text(path)
         if text is None:
             raise HTTPException(404, "no such file")

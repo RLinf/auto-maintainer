@@ -51,6 +51,7 @@ from ..domain.secrets import redact_secrets
 from ..playbooks.mainline_sync import DOC_CACHE_STATE, load_cached_doc
 from .api import require_view, service_of, shows_owner, visible_repos
 from .auth import SESSION_COOKIE, User, current_user
+from .feishu_access import require_feishu_access
 
 log = logging.getLogger(__name__)
 
@@ -262,6 +263,7 @@ def build_router() -> APIRouter:
         or freshly fetched when ``refresh=true``)."""
         service = service_of(request)
         await require_view(service, user, repo)
+        await require_feishu_access(service, user, repo)
         roadmap = await service.knowledge.mainlines(repo)
         sources = [s for s in (roadmap.sources if roadmap else []) if s.enabled]
         if not sources:
@@ -318,6 +320,7 @@ def build_router() -> APIRouter:
             raise HTTPException(
                 403, "no visible managed repositories; cannot read Feishu documents"
             )
+        await require_feishu_access(service, user)
         ref = parse_feishu_url(url)
         if ref is None:
             raise HTTPException(

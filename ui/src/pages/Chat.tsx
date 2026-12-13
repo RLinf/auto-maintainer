@@ -7,7 +7,7 @@ import { agentName } from "../agentPicker";
 import { api, type ChatThread } from "../api";
 import { Conversation } from "../agent";
 import { ErrorBox, relative } from "../components";
-import { useRepos } from "../data";
+import { useMe, useRepos } from "../data";
 import { useT } from "../i18n";
 import { Icon } from "../icons";
 import { Skeleton } from "../ui";
@@ -23,6 +23,8 @@ export default function ChatPage() {
     queryFn: () => api.get<ChatThread[]>("/api/chat/threads"),
   });
   const repos = useRepos();
+  const me = useMe();
+  const canSeeFeishu = me.data?.can_see_feishu !== false;
   const [filter, setFilter] = useState("");
   const [creatingGroup, setCreatingGroup] = useState(false);
   const [groupTitle, setGroupTitle] = useState("");
@@ -47,7 +49,7 @@ export default function ChatPage() {
         kind: "group",
         title: groupTitle.trim(),
         repo: groupRepo || null,
-        feishu_chat_id: groupFeishuCid.trim() || null,
+        feishu_chat_id: canSeeFeishu ? groupFeishuCid.trim() || null : null,
       }),
     onSuccess: (created) => {
       setCreatingGroup(false);
@@ -114,12 +116,14 @@ export default function ChatPage() {
                 </option>
               ))}
             </select>
-            <input
-              className="mono"
-              placeholder={t("Optional Feishu group chat_id (oc_...)")}
-              value={groupFeishuCid}
-              onChange={(e) => setGroupFeishuCid(e.target.value)}
-            />
+            {canSeeFeishu && (
+              <input
+                className="mono"
+                placeholder={t("Optional Feishu group chat_id (oc_...)")}
+                value={groupFeishuCid}
+                onChange={(e) => setGroupFeishuCid(e.target.value)}
+              />
+            )}
             <div className="row" style={{ gap: 6 }}>
               <button
                 type="button"

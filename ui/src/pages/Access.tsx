@@ -75,6 +75,7 @@ interface Mine extends Catalog {
   owner: boolean;
   admin: boolean;
   manages: boolean;
+  can_see_feishu?: boolean;
   repos: Effective[];
   profile?: PersonProfile;
   feishu_configured?: boolean;
@@ -360,33 +361,36 @@ function MyProfileSection({ mine }: { mine: Mine }) {
     exclude_from_review: false,
     exclude_reason: "",
   };
+  const canSeeFeishu = mine.can_see_feishu !== false;
   return (
     <Section
-      title={t("My Feishu identity & review settings")}
+      title={canSeeFeishu ? t("My Feishu identity & review settings") : t("My review settings")}
       collapsible
-      defaultCollapsed={Boolean(profile.feishu_open_id)}
+      defaultCollapsed={canSeeFeishu ? Boolean(profile.feishu_open_id) : false}
       storageKey="am.access.my_profile"
       aside={
-        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-          {profile.feishu_open_id ? (
-            <span className="pill status-ok" title={profile.feishu_open_id}>
-              Feishu ✓
-            </span>
-          ) : (
-            <span className="pill">{t("Feishu not linked")}</span>
-          )}
-          <Link to="/settings?tab=feishu" className="btn ghost sm">
-            {t("Feishu notification preferences")} →
-          </Link>
-        </div>
+        canSeeFeishu ? (
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            {profile.feishu_open_id ? (
+              <span className="pill status-ok" title={profile.feishu_open_id}>
+                Feishu ✓
+              </span>
+            ) : (
+              <span className="pill">{t("Feishu not linked")}</span>
+            )}
+            <Link to="/settings?tab=feishu" className="btn ghost sm">
+              {t("Feishu notification preferences")} →
+            </Link>
+          </div>
+        ) : undefined
       }
     >
-      <PersonProfileForm login={mine.login} profile={profile} />
+      <PersonProfileForm login={mine.login} profile={profile} showFeishu={canSeeFeishu} />
     </Section>
   );
 }
 
-function PersonProfileForm({ login, profile }: { login: string; profile: PersonProfile }) {
+function PersonProfileForm({ login, profile, showFeishu = true }: { login: string; profile: PersonProfile; showFeishu?: boolean }) {
   const t = useT();
   const toast = useToast();
   const [feishuId, setFeishuId] = useState(profile.feishu_open_id ?? "");
@@ -417,14 +421,16 @@ function PersonProfileForm({ login, profile }: { login: string; profile: PersonP
   return (
     <div className="stack" style={{ gap: 10 }}>
       <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
-        <label className="stack small" style={{ gap: 4, flex: "1 1 220px" }}>
-          <span className="muted">{t("Feishu ID (email or open_id)")}</span>
-          <input
-            value={feishuId}
-            placeholder="name@company.com / ou_..."
-            onChange={(e) => setFeishuId(e.target.value)}
-          />
-        </label>
+        {showFeishu && (
+          <label className="stack small" style={{ gap: 4, flex: "1 1 220px" }}>
+            <span className="muted">{t("Feishu ID (email or open_id)")}</span>
+            <input
+              value={feishuId}
+              placeholder="name@company.com / ou_..."
+              onChange={(e) => setFeishuId(e.target.value)}
+            />
+          </label>
+        )}
         <label className="stack small" style={{ gap: 4 }}>
           <span className="muted">{t("Weekly review cap")}</span>
           <input

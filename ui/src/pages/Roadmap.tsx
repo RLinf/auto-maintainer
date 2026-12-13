@@ -19,7 +19,7 @@ import {
 } from "../api";
 import { useAgent } from "../agent";
 import { Empty, ErrorBox, issuePath, PageHead, prPath, Section, useAct, When } from "../components";
-import { useRepos } from "../data";
+import { useMe, useRepos } from "../data";
 import { useT } from "../i18n";
 import { Icon } from "../icons";
 import {
@@ -94,6 +94,22 @@ function emptyMainline(): Mainline {
 }
 
 export default function RoadmapPage() {
+  const t = useT();
+  const me = useMe();
+  if (me.data?.can_see_feishu === false) {
+    return (
+      <div className="stack" style={{ gap: 16 }}>
+        <PageHead title={t("Task mainlines")} />
+        <Empty icon="shield">
+          {t("Feishu group membership is required to view Feishu, Roadmap, and Mainline content.")}
+        </Empty>
+      </div>
+    );
+  }
+  return <RoadmapWorkspace />;
+}
+
+function RoadmapWorkspace() {
   const t = useT();
   const repos = useRepos();
   const names = (repos.data ?? []).map((r) => r.repo).sort((a, b) => a.localeCompare(b));

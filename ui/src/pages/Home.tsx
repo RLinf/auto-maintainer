@@ -207,7 +207,7 @@ export default function HomePage({ me }: { me: Me }) {
         <ToursCard welcome />
       )}
       <AgentWork me={me} />
-      {scope && (
+      {scope && me.can_see_feishu !== false && (
         <HomeProjectPulse
           repo={scope}
           activeCategory={activeCategory}

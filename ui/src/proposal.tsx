@@ -8,7 +8,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { unwatchAction, watchAction } from "./events";
-import { api, type AgentJob, type ProposalWithAction } from "./api";
+import { api, type AgentJob, type PostLanguageChoice, type ProposalWithAction } from "./api";
 import { AgentPicker, useAgentChoice } from "./agentPicker";
 import { Diff, ErrorBox, FinalText, issuePath, prPath, RejectButton, Status, useAct, When } from "./components";
 import { useMe } from "./data";
@@ -19,13 +19,31 @@ import { Icon } from "./icons";
 import { Markdown } from "./markdown";
 import { openJob } from "./openJob";
 import { MenuItem, Popover, useToast } from "./ui";
-import { TranslateReview } from "./translate";
+import {
+  detectTextLanguage,
+  LANGUAGE_CODE_LABEL,
+  LANGUAGE_NAME,
+  TranslationBar,
+  useAutoTranslateAction,
+} from "./translate";
 import { ConnectGitHub } from "./connectGitHub";
 
 export const PROPOSAL_KEYS = [["proposals"], ["service"], ["pr"], ["prs"], ["issue"], ["issues"], ["repos"], ["audit"], ["work"], ["job"]];
 
 /** Kinds a maintainer may approve as themselves, with their own GitHub account. */
 const AS_ME = new Set(["review.post", "pr.fix", "issue.comment", "issue.label", "issue.edit"]);
+
+/** Kinds whose prose can be displayed in the user's language and posted in an independent language. */
+const TRANSLATABLE_BODY = new Set([
+  "review.post",
+  "review.update",
+  "thread.reply",
+  "comment.upsert",
+  "pr.nudge",
+  "pr.convert_to_draft",
+  "pr.close",
+  "issue.comment",
+]);
 
 /** Kinds whose ``body`` is Markdown posted on GitHub. */
 const POSTED_BODY = new Set([
@@ -235,6 +253,32 @@ export function ProposalCard({
   // A fix is pushed only by a person; the service's own account never pushes to a repository.
   const postAsMe = isFix || onlyAsMe || !!reviewAuthor || (canAsMe && asMe);
   const hasComments = Array.isArray(payload.comments) && (payload.comments as unknown[]).length > 0;
+  const isTranslatable = TRANSLATABLE_BODY.has(kind) && typeof payload.body === "string" && str(payload.body).trim().length > 0;
+  const repoPubLang: "en" | "zh" = (proposal.public_language ?? "en").toLowerCase().startsWith("zh") ? "zh" : "en";
+  const [postLangOverride, setPostLangOverride] = useState<PostLanguageChoice | null>(null);
+  const postLang: PostLanguageChoice = postLangOverride ?? me?.language_prefs?.post_language ?? "repo";
+  const effectivePostLang: "en" | "zh" = postLang === "repo" ? repoPubLang : postLang;
+  const tr = useAutoTranslateAction({
+    actionId: action?.id ?? "",
+    body: str(payload.body),
+    comments: comments.map((c) => c.body),
+    enabled: isTranslatable && !collapsed && (!compact || expanded) && !editing && !raw,
+  });
+  const displayBody = tr.showingTranslation && tr.translatedBody !== null ? tr.translatedBody : str(payload.body);
+  const displayComments = useMemo(
+    () =>
+      tr.showingTranslation && tr.translatedComments
+        ? comments.map((c, i) => ({ ...c, body: tr.translatedComments?.[i] ?? c.body }))
+        : comments,
+    [comments, tr.showingTranslation, tr.translatedComments],
+  );
+  const currentTextLang = useMemo(() => {
+    if (!isTranslatable) return effectivePostLang;
+    const textBody = editing ? body : str(payload.body);
+    const textComments = editing ? comments.map((c) => c.body) : (Array.isArray(payload.comments) ? (payload.comments as InlineComment[]).map((c) => c.body) : []);
+    return detectTextLanguage(textComments.length ? `${textBody}\n\x1e\n${textComments.join("\n\x1e\n")}` : textBody);
+  }, [isTranslatable, effectivePostLang, editing, body, payload.body, comments, payload.comments]);
+  const willTranslateOnPost = isTranslatable && currentTextLang !== effectivePostLang;
   const diff = usePrDiff(action?.repo ?? "", action?.number, expanded && !collapsed && hasComments);
   const files = useMemo(() => (diff.data ? parseDiff(diff.data.diff) : null), [diff.data]);
 
@@ -265,7 +309,11 @@ export function ProposalCard({
     // The approval returns before the action runs; the page says how it went.
     watchAction(proposal.action_id, actionTitle(kind, action?.number, t));
     try {
-      return await api.post(`/api/proposals/${proposal.id}/approve`, { ...(edited ? { payload: edited } : {}), ...(mine ? { as_me: true } : {}) });
+      return await api.post(`/api/proposals/${proposal.id}/approve`, {
+        ...(edited ? { payload: edited } : {}),
+        ...(mine ? { as_me: true } : {}),
+        ...(isTranslatable ? { post_language: postLang } : {}),
+      });
     } catch (e) {
       approvedStamp.current = null;
       unwatchAction(proposal.action_id);
@@ -300,6 +348,22 @@ export function ProposalCard({
         <button disabled={save.isPending} onClick={() => save.mutate(undefined, { onSuccess: () => setEditing(false) })}>
           <Icon name="check" size={14} />
           {save.isPending ? t("Saving…") : t("Save")}
+        </button>
+      )}
+      {editing && isTranslatable && tr.translatedBody !== null && (
+        <button
+          type="button"
+          className="ghost"
+          title={t("Load the translated text into the editor; it will be translated into the chosen posting language when posted.")}
+          onClick={() => {
+            if (tr.translatedBody !== null) setBody(tr.translatedBody);
+            if (tr.translatedComments) {
+              setComments(comments.map((c, i) => ({ ...c, body: tr.translatedComments?.[i] ?? c.body })));
+            }
+          }}
+        >
+          <Icon name="globe" size={14} />
+          {t("Edit from translation")}
         </button>
       )}
       <button
@@ -385,6 +449,7 @@ export function ProposalCard({
       raw={raw}
       body={body}
       setBody={setBody}
+      displayBody={displayBody}
       title={title}
       setTitle={setTitle}
       script={script}
@@ -394,6 +459,7 @@ export function ProposalCard({
       steps={steps}
       setSteps={setSteps}
       comments={comments}
+      displayComments={displayComments}
       setComments={setComments}
       files={files}
       diffLoading={diff.isLoading}
@@ -461,17 +527,25 @@ export function ProposalCard({
             </button>
           ) : (
             <>
+              {isTranslatable && !editing && !raw && (
+                <TranslationBar
+                  tr={tr}
+                  postLangNote={
+                    !done
+                      ? `${t("Posts in")}: ${
+                          postLang === "repo"
+                            ? `${t("Repo public")} (${LANGUAGE_CODE_LABEL[repoPubLang]})`
+                            : LANGUAGE_NAME[effectivePostLang]
+                        }`
+                      : undefined
+                  }
+                />
+              )}
               {details}
               {POSTED_BODY.has(kind) && typeof payload.body === "string" && !editing && (
                 <button className="ghost sm" style={{ alignSelf: "flex-start" }} onClick={() => setRaw(!raw)}>
                   {raw ? t("Show as it will look") : t("Show the Markdown")}
                 </button>
-              )}
-              {(kind === "review.post" || kind === "review.update") && typeof payload.body === "string" && !editing && (
-                <TranslateReview
-                  actionId={action.id}
-                  places={Array.isArray(payload.comments) ? (payload.comments as InlineComment[]).map((c) => `${c.path}:${c.line}`) : []}
-                />
               )}
               {(kind === "review.post" || kind === "review.update") && typeof payload.body === "string" && !editing && (
                 <FinalOutput jobId={action.provenance?.job_id} />
@@ -515,7 +589,11 @@ export function ProposalCard({
               onClick={() => approve.mutate(undefined)}
             >
               <Icon name={isFix ? "pr" : kind === "lab.reproduce" ? "server" : "check"} size={14} />
-              {editing ? `${approveLabel} (${t("edited")})` : approveLabel}
+              {approve.isPending && willTranslateOnPost
+                ? t("Translating & posting…")
+                : editing
+                  ? `${approveLabel} (${t("edited")})`
+                  : approveLabel}
             </button>
             {canAsMe && kind === "review.post" && (
               <Popover
@@ -554,6 +632,19 @@ export function ProposalCard({
               </Popover>
             )}
           </div>
+          {isTranslatable && (
+            <select
+              value={postLang}
+              onChange={(e) => setPostLangOverride(e.target.value as PostLanguageChoice)}
+              aria-label={t("Posting language")}
+              title={t("Language used when posting to GitHub (independent of display language)")}
+              disabled={approve.isPending}
+            >
+              <option value="repo">{`${t("Post in")}: ${t("Repo public")} (${LANGUAGE_CODE_LABEL[repoPubLang]})`}</option>
+              <option value="en">{`${t("Post in")}: English`}</option>
+              <option value="zh">{`${t("Post in")}: 中文`}</option>
+            </select>
+          )}
           {isFix && !isNewPr && (
             <select value={target} onChange={(e) => setTarget(e.target.value)} aria-label={t("Where the fix goes")}>
               <option value="pr">{t("As a PR into this PR")}</option>
@@ -631,6 +722,7 @@ function KindBody({
   raw,
   body,
   setBody,
+  displayBody,
   title,
   setTitle,
   script,
@@ -640,6 +732,7 @@ function KindBody({
   steps,
   setSteps,
   comments,
+  displayComments,
   setComments,
   files,
   diffLoading,
@@ -653,6 +746,7 @@ function KindBody({
   raw: boolean;
   body: string;
   setBody: (v: string) => void;
+  displayBody: string;
   title: string;
   setTitle: (v: string) => void;
   script: string;
@@ -662,6 +756,7 @@ function KindBody({
   steps: string;
   setSteps: (v: string) => void;
   comments: InlineComment[];
+  displayComments: InlineComment[];
   setComments: (v: InlineComment[]) => void;
   files: ReturnType<typeof parseDiff> | null;
   diffLoading: boolean;
@@ -776,7 +871,7 @@ function KindBody({
         editing ? (
           <textarea key="body" className="prose editor" value={body} onChange={(e) => setBody(e.target.value)} rows={Math.max(16, Math.min(60, body.split("\n").length + 4))} />
         ) : (
-          posted(str(payload.body))
+          posted(raw ? str(payload.body) : displayBody)
         ),
       );
     }
@@ -787,7 +882,7 @@ function KindBody({
         <span className="small muted">
           {comments.length} {t("inline comments")}
         </span>
-        {comments.map((c, i) => (
+        {(editing || raw ? comments : displayComments).map((c, i) => (
           <CommentOnDiff
             key={`${c.path}:${c.line}:${i}`}
             files={files}

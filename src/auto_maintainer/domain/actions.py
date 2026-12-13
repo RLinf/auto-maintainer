@@ -280,6 +280,8 @@ class ReviewPostPayload(_Payload):
     kind: Literal["review", "followup"] = "review"
     result: dict[str, Any] | None = None
     """The structured review result, kept for follow-ups; never posted."""
+    post_language: str | None = None
+    """Explicit posting language chosen by the approver (defaults to repo public)."""
 
 
 class ReviewUpdatePayload(_Payload):
@@ -300,11 +302,13 @@ class ReviewUpdatePayload(_Payload):
     author: str | None = None
     """Who posted the review: the maintainer's login when they posted it as
     themselves, since only they can edit it, or ``None`` for the service."""
+    post_language: str | None = None
 
 
 class ThreadReplyPayload(_Payload):
     comment_id: int
     body: str
+    post_language: str | None = None
 
 
 class ThreadResolvePayload(BaseModel):
@@ -318,6 +322,7 @@ class CommentUpsertPayload(_Payload):
     """One comment per purpose and PR, such as ``hygiene`` or ``ci``."""
     body: str
     runtime: str | None = None
+    post_language: str | None = None
 
 
 class ApproveRunsPayload(_Payload):
@@ -387,10 +392,12 @@ class PrEditPayload(_Payload):
 class NudgePayload(_Payload):
     body: str
     audience: Literal["reviewers", "author"] = "reviewers"
+    post_language: str | None = None
 
 
 class PrStatePayload(_Payload):
     body: str = ""
+    post_language: str | None = None
 
 
 class IssueLabelPayload(_Payload):
@@ -399,6 +406,7 @@ class IssueLabelPayload(_Payload):
 
 class IssueCommentPayload(_Payload):
     body: str
+    post_language: str | None = None
 
 
 class IssueEditPayload(_Payload):

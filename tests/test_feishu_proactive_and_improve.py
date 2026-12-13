@@ -269,6 +269,7 @@ async def test_proactive_feishu_notifications_and_personal_settings_api(
     action failures, and missing scopes — strictly honoring personal opt-outs."""
     h = await Harness.create(tmp_path)
     try:
+        h.service.settings.code_repo = REPO
         h.service.settings.owner = "maria"
         h.service.info.owner = "maria"
         h.service.settings.base_url = "https://am.example.com"
@@ -277,6 +278,14 @@ async def test_proactive_feishu_notifications_and_personal_settings_api(
         h.forge.set_permission(REPO, "alice", Permission.WRITE)
         h.feishu.app_configured = True
         h.feishu.webhook_configured = True
+        h.feishu.chat_members["oc_team_dm"] = [
+            {"open_id": "ou_maria", "name": "Maria"},
+            {"open_id": "ou_alice", "name": "Alice"},
+        ]
+        await h.store.set_state(
+            "feishu_known_chats",
+            [{"chat_id": "oc_team_dm", "last_seen_at": "2026-12-11T00:00:00Z"}],
+        )
 
         pr = make_pr(REPO, 55, title="feat: proactive notifications", author="contrib")
         h.forge.prs[(REPO, 55)] = pr
@@ -287,14 +296,17 @@ async def test_proactive_feishu_notifications_and_personal_settings_api(
         await h.store.save_member_dispatch(
             MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
         )
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="alice", feishu_open_id="ou_alice")
+        )
 
         app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
 
-        # 1. alice sets her own Feishu link & prefs via /api/settings/feishu/me and sends test DM
+        # 1. alice (a verified Feishu group member) configures her prefs via /api/settings/feishu/me and sends test DM
         async with _client(app, "alice") as c_alice:
             get0 = await c_alice.get("/api/settings/feishu/me")
             assert get0.status_code == 200
-            assert get0.json()["feishu_open_id"] == ""
+            assert get0.json()["feishu_open_id"] == "ou_alice"
             assert get0.json()["prefs"]["enabled"] is True
 
             put1 = await c_alice.put(
@@ -890,6 +902,11 @@ async def test_shared_group_chat_system_with_strict_permission_isolation(
         h.forge.set_permission(REPO, "bob", Permission.WRITE)
         h.feishu.app_configured = True
         h.feishu.bot_open_id = "ou_am_bot"
+        h.feishu.chat_members["oc_shared_team"] = [
+            {"open_id": "ou_maria", "name": "Maria"},
+            {"open_id": "ou_alice", "name": "Alice"},
+            {"open_id": "ou_bob", "name": "Bob"},
+        ]
         await h.store.save_member_dispatch(
             MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
         )
@@ -1272,6 +1289,7 @@ async def test_feishu_bot_reads_feishu_docs_via_prefetch_and_records_door(
 
     h = await Harness.create(tmp_path)
     try:
+        h.service.settings.code_repo = REPO
         h.service.settings.owner = "maria"
         h.service.info.owner = "maria"
         h.service.settings.base_url = "https://am.example.com"
@@ -1376,6 +1394,7 @@ async def test_chat_proposal_coerces_string_numbers_starts_fix_ci_and_unstick_gr
     # 2. End-to-end Feishu chat -> kind=fix_ci with string "1916" starts fix_ci job
     h = await Harness.create(tmp_path)
     try:
+        h.service.settings.code_repo = REPO
         h.service.settings.owner = "maria"
         h.service.info.owner = "maria"
         h.service.settings.base_url = "https://am.example.com"

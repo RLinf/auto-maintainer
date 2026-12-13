@@ -81,6 +81,7 @@ from .chat import (
     run_chat_with_escalation,
     turn_route,
 )
+from .feishu_access import can_see_feishu, invalidate_feishu_group_cache
 from .records import open_door, reading_line
 
 log = logging.getLogger(__name__)
@@ -772,6 +773,7 @@ async def record_feishu_chat(
     items = [x for x in items if x.get("chat_id") != cid]
     items.insert(0, {"chat_id": cid, "last_seen_at": now_iso})
     await store.set_state(_FEISHU_KNOWN_CHATS_STATE, items[:20])
+    invalidate_feishu_group_cache(store)
 
 
 async def list_known_feishu_chats(store: Any) -> list[str]:
@@ -1446,6 +1448,7 @@ async def sync_feishu_chat_members(
         )
 
     if matched:
+        invalidate_feishu_group_cache(service.store)
         await service.store.add_audit(
             AuditEntry(
                 kind="dispatch",
@@ -2007,7 +2010,9 @@ async def handle_feishu_message(
                 else "",
                 reading_line(user.login),
                 await prefetch_feishu_docs_block(
-                    service, recent_user_text, allowed=bool(repos)
+                    service,
+                    recent_user_text,
+                    allowed=bool(repos) and await can_see_feishu(service, user),
                 ),
                 notes_block(
                     await load_notes(service.store, user.login), "conversations"

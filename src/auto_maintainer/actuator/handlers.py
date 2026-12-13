@@ -1001,6 +1001,14 @@ async def _publish_fix(x: ExecContext, *args: Any, **kwargs: Any) -> str:
     A timed-out subprocess is re-raised as-is because the remote outcome is unknown.
     """
     assert x.publisher is not None
+    repo = str(args[0]) if args else str(kwargs.get("repo") or "")
+    branch = str(args[3]) if len(args) > 3 else str(kwargs.get("branch") or "")
+    push_to = str(kwargs.get("push_to") or repo)
+    allow_create = bool(kwargs.get("allow_create", True))
+    if allow_create and repo and push_to.lower() == repo.lower():
+        raise NotWritten(
+            f"creating a new branch ({branch!r}) on the main repository ({repo}) is forbidden"
+        )
     try:
         return await x.publisher.publish(*args, **kwargs)
     except (NotWritten, Stale, Noop):
@@ -1023,7 +1031,11 @@ async def _approver_fork(x: ExecContext, repo: str, approver: str) -> str:
             f"could not resolve {approver}'s personal fork of {repo} "
             f"(creating branches on the main repository is forbidden): {exc}"
         ) from exc
-    if not fork_repo or fork_repo.lower() == repo.lower():
+    if (
+        not fork_repo
+        or fork_repo.lower() == repo.lower()
+        or parse_repo(fork_repo).namespace.lower() == parse_repo(repo).namespace.lower()
+    ):
         raise NotWritten(
             f"creating a new branch on the main repository ({repo}) is forbidden; "
             f"please fork {repo} under your personal account first"
@@ -1133,6 +1145,12 @@ async def _pr_fix(
                 "was drafted; ask for it again"
             )
         is_main_repo = head_repo.lower() == action.repo.lower()
+        if is_main_repo:
+            default_branch = (await x.reader.get_repo(action.repo)).default_branch
+            if pr.head_ref in (default_branch, pr.base_ref):
+                raise NotWritten(
+                    f"refusing to push directly to protected branch {action.repo}:{pr.head_ref}"
+                )
         sha = await _publish_fix(
             x,
             action.repo,
@@ -1145,7 +1163,7 @@ async def _pr_fix(
             resolved=p.resolved,
             deleted=p.deleted,
             push_to=head_repo,
-            allow_create=not is_main_repo,
+            allow_create=False,
         )
         return {
             "pushed": f"{head_repo}:{pr.head_ref}",

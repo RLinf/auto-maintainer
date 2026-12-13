@@ -47,7 +47,7 @@ import { ACTIVE, PrWork, usePrWork } from "../jobs";
 import { openJob } from "../openJob";
 import { activePrActionPanel, describeRunCi, docsCheckLink, prMenuItems, type PrActionPanel } from "../prActions";
 import { MenuItem, Popover, Skeleton, Tabs, useTab, useToast } from "../ui";
-import { TranslateReview } from "../translate";
+import { TranslationBar, useAutoTranslateAction } from "../translate";
 import { forgeOf } from "../forges";
 import { prBreadcrumbs } from "../viewState";
 
@@ -362,7 +362,7 @@ export default function PrPage({ me }: { me: Me }) {
         <aside key={rest} className="side">
           <PrPeopleCards repo={full} number={pr.number} author={pr.author} assignees={d.assignees ?? []} me={me.login} />
           <PrClassificationCard repo={full} number={pr.number} classification={d.classification} />
-          <PrMainlineCard repo={full} number={pr.number} mainline={d.mainline} />
+          {me.can_see_feishu !== false && <PrMainlineCard repo={full} number={pr.number} mainline={d.mainline} />}
           <RelatedPrsCard repo={full} number={pr.number} related={d.related_prs} />
           <CodeOwnersCard repo={full} number={pr.number} head={pr.head_sha} />
           <QualityCard
@@ -493,6 +493,68 @@ function reviewBody(body: string): string {
   return body.replace(/^(#{1,6})\s+#{1,6}\s+/gm, "$1 ");
 }
 
+/** One posted review item, auto-displayed in the user's dashboard language when opened. */
+function PostedReviewItem({
+  review: r,
+  comments,
+  files,
+  diffLoading,
+  isOpen,
+  onToggle,
+}: {
+  review: PrDetail["reviews"][number];
+  comments: InlineComment[];
+  files: ReturnType<typeof parseDiff> | null;
+  diffLoading: boolean;
+  isOpen: boolean;
+  onToggle: (open: boolean) => void;
+}) {
+  const t = useT();
+  const hasBody = typeof r.result.body === "string";
+  const rawBody = hasBody ? reviewBody(r.result.body as string) : "";
+  const tr = useAutoTranslateAction({
+    actionId: r.action_id,
+    body: rawBody,
+    comments: comments.map((c) => c.body),
+    enabled: isOpen && hasBody,
+  });
+  const shownBody = tr.showingTranslation && tr.translatedBody !== null ? tr.translatedBody : rawBody;
+  const shownComments =
+    tr.showingTranslation && tr.translatedComments
+      ? comments.map((c, i) => ({ ...c, body: tr.translatedComments?.[i] ?? c.body }))
+      : comments;
+  return (
+    <details open={isOpen} onToggle={(e) => onToggle(e.currentTarget.open)}>
+      <summary className="small">
+        {t(r.kind === "followup" ? "Follow-up review" : "Review")} {t("at")} <code>{r.sha.slice(0, 7)}</code> · <When at={r.created_at} />
+        {comments.length > 0 && ` · ${comments.length} ${t("inline comments")}`}
+      </summary>
+      <div className="stack" style={{ marginTop: 10, gap: 12 }}>
+        {hasBody && <TranslationBar tr={tr} />}
+        {hasBody ? (
+          <Markdown text={shownBody} className="posted" />
+        ) : (
+          <Pre text={JSON.stringify(r.result, null, 2)} />
+        )}
+        {shownComments.map((c, j) => (
+          <CommentOnDiff
+            key={`${c.path}:${c.line}:${j}`}
+            files={files}
+            loading={diffLoading}
+            path={c.path}
+            line={c.line}
+            start={c.start_line}
+            side={c.side}
+            outdated={t("This line is no longer in the PR's diff.")}
+          >
+            <Markdown text={c.body} className="posted" />
+          </CommentOnDiff>
+        ))}
+      </div>
+    </details>
+  );
+}
+
 /** The reviews the service posted on the PR, newest first: the main comment as GitHub
  *  renders it, then each inline comment on the code it is about. */
 function ReviewsTab({ d, repo, number }: { d: PrDetail; repo: string; number: number }) {
@@ -515,41 +577,17 @@ function ReviewsTab({ d, repo, number }: { d: PrDetail; repo: string; number: nu
   return (
     <Section title={t("Reviews by the service")}>
       <div className="stack" style={{ gap: 12 }}>
-        {d.reviews.map((r, i) => {
-          const comments = commentsOf(r.action_id);
-          return (
-            <details key={i} open={open === i} onToggle={(e) => (e.currentTarget.open ? setOpen(i) : open === i && setOpen(-1))}>
-              <summary className="small">
-                {t(r.kind === "followup" ? "Follow-up review" : "Review")} {t("at")} <code>{r.sha.slice(0, 7)}</code> · <When at={r.created_at} />
-                {comments.length > 0 && ` · ${comments.length} ${t("inline comments")}`}
-              </summary>
-              <div className="stack" style={{ marginTop: 10, gap: 12 }}>
-                {typeof r.result.body === "string" ? (
-                  <Markdown text={reviewBody(r.result.body)} className="posted" />
-                ) : (
-                  <Pre text={JSON.stringify(r.result, null, 2)} />
-                )}
-                {typeof r.result.body === "string" && (
-                  <TranslateReview actionId={r.action_id} places={comments.map((c) => `${c.path}:${c.line}`)} />
-                )}
-                {comments.map((c, j) => (
-                  <CommentOnDiff
-                    key={`${c.path}:${c.line}:${j}`}
-                    files={files}
-                    loading={diff.isLoading}
-                    path={c.path}
-                    line={c.line}
-                    start={c.start_line}
-                    side={c.side}
-                    outdated={t("This line is no longer in the PR's diff.")}
-                  >
-                    <Markdown text={c.body} className="posted" />
-                  </CommentOnDiff>
-                ))}
-              </div>
-            </details>
-          );
-        })}
+        {d.reviews.map((r, i) => (
+          <PostedReviewItem
+            key={r.action_id || i}
+            review={r}
+            comments={commentsOf(r.action_id)}
+            files={files}
+            diffLoading={diff.isLoading}
+            isOpen={open === i}
+            onToggle={(next) => (next ? setOpen(i) : open === i && setOpen(-1))}
+          />
+        ))}
       </div>
     </Section>
   );

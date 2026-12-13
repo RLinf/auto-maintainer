@@ -100,6 +100,12 @@ from .api import (
 )
 from .auth import User, current_user
 from .chat import check_agent
+from .feishu_access import (
+    invalidate_feishu_group_cache,
+    is_protected_feishu_open_id_change,
+    is_service_manager,
+    require_feishu_access,
+)
 
 ACTIVE_JOBS = (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING)
 NEEDS_REVIEW_STATES = {
@@ -749,6 +755,7 @@ def build_router() -> APIRouter:
         request: Request, user: User = Depends(current_user)
     ) -> dict[str, Any]:
         service = service_of(request)
+        await require_feishu_access(service, user)
         gate = await shows_owner(service, user.login)
         if service.a.secrets is not None:
             by_name = {
@@ -785,6 +792,7 @@ def build_router() -> APIRouter:
     ) -> dict[str, Any]:
         """Signed-in user's own Feishu identity association and notification preferences."""
         service = service_of(request)
+        await require_feishu_access(service, user)
         st = (
             await service.a.feishu.status()
             if service.a.feishu is not None
@@ -823,6 +831,7 @@ def build_router() -> APIRouter:
     ) -> dict[str, Any]:
         """Update the signed-in user's own Feishu identity and personal Feishu preferences."""
         service = service_of(request)
+        await require_feishu_access(service, user)
         now = service.a.clock.now()
         feishu_id = ""
         if body.feishu_open_id is not None:
@@ -830,6 +839,19 @@ def build_router() -> APIRouter:
             active_repos = [
                 rec.repo for rec in await service.store.list_repos() if rec.active
             ]
+            manager = await is_service_manager(service, user.login)
+            existing_oids: set[str] = set()
+            for repo in active_repos:
+                for p in await service.store.list_member_dispatch(repo):
+                    if p.login.lower() == user.login.lower() and p.feishu_open_id:
+                        existing_oids.add(p.feishu_open_id.strip())
+            if not manager and is_protected_feishu_open_id_change(
+                feishu_id, existing_oids
+            ):
+                raise HTTPException(
+                    403,
+                    "only the service owner, a service admin, or the Feishu bot verification flow may bind a Feishu open_id (ou_...)",
+                )
             for repo in active_repos:
                 existing = {
                     p.login.lower(): p
@@ -854,6 +876,8 @@ def build_router() -> APIRouter:
                     )
                 )
                 await service.store.save_member_dispatch(updated)
+            if manager:
+                invalidate_feishu_group_cache(service.store)
         else:
             for rec in await service.store.list_repos():
                 if not rec.active:
@@ -899,6 +923,7 @@ def build_router() -> APIRouter:
     ) -> dict[str, Any]:
         """Send a test Feishu DM card to the signed-in user's own bound Feishu ID."""
         service = service_of(request)
+        await require_feishu_access(service, user)
         if service.a.feishu is None:
             raise HTTPException(409, "Feishu adapter is not enabled on this host")
         st = await service.a.feishu.status()
@@ -985,6 +1010,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_view(service, user, repo)
+        await require_feishu_access(service, user, repo)
         profile = await service.profiles.active(repo)
         gate = await shows_gate(service, user, repo, profile) if profile else None
         roadmap = await service.knowledge.mainlines(repo)
@@ -1176,6 +1202,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         profile = await service.profiles.active(repo)
         if profile is None:
             raise HTTPException(404, f"{repo} has no active profile yet")
@@ -1208,6 +1235,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         ref = parse_feishu_url(body.url)
         if ref is None:
             return {
@@ -1259,6 +1287,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         profile = await service.profiles.active(repo)
         if profile is None:
             raise HTTPException(404, f"{repo} has no active profile yet")
@@ -1330,6 +1359,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         profile = await service.profiles.active(repo)
         if profile is None:
             raise HTTPException(404, f"{repo} has no active profile yet")
@@ -1367,6 +1397,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         profile = await service.profiles.active(repo)
         if profile is None:
             raise HTTPException(404, f"{repo} has no active profile yet")
@@ -1419,6 +1450,7 @@ def build_router() -> APIRouter:
         await require_grant(
             service, user, repo, Grant.PR_ASSIGN, "configure Feishu feedback"
         )
+        await require_feishu_access(service, user, repo)
         raw = await service.store.get_state(FEEDBACK_CFG_STATE.format(repo=repo))
         next_cfg = dict(raw) if isinstance(raw, dict) else {}
         next_cfg["auto_writeback"] = body.auto_writeback
@@ -1438,6 +1470,7 @@ def build_router() -> APIRouter:
         await require_grant(
             service, user, repo, Grant.PR_ASSIGN, "push progress feedback to Feishu"
         )
+        await require_feishu_access(service, user, repo)
         res = await execute_feishu_feedback(
             service,
             repo,
@@ -1474,6 +1507,7 @@ def build_router() -> APIRouter:
         await require_grant(
             service, user, repo, Grant.SCORE, "sync mainlines and align PRs"
         )
+        await require_feishu_access(service, user, repo)
         chosen = body.agent.strip() if body.agent and body.agent.strip() else None
         if chosen:
             check_agent(service, chosen)
@@ -1502,6 +1536,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         chosen = body.agent.strip() if body.agent and body.agent.strip() else None
         if chosen:
             check_agent(service, chosen)
@@ -1528,6 +1563,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         profile = await service.profiles.active(repo)
         if profile is None:
             raise HTTPException(404, f"{repo} has no active profile yet")
@@ -1572,6 +1608,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         draft = await load_mainline_draft(service.store, repo)
         if isinstance(draft, dict):
             if isinstance(draft.get("doc_digest"), str) and draft["doc_digest"]:
@@ -1599,6 +1636,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         roadmap = await service.knowledge.mainlines(repo)
         alignments = await load_alignments(service.store, repo)
         now = service.a.clock.now()
@@ -1655,6 +1693,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         roadmap = await service.knowledge.mainlines(repo)
         if roadmap is None:
             raise HTTPException(404, "no roadmap configured")
