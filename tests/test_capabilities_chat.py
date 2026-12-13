@@ -28,6 +28,7 @@ import pytest
 
 from auto_maintainer.domain.actions import (
     ActionKind,
+    CodeUpdatePayload,
     ReviewPostPayload,
     make_action,
 )
@@ -149,6 +150,7 @@ async def test_web_chat_api_call_executes_permitted_actions_and_enforces_securit
 ) -> None:
     h = await Harness.create(
         tmp_path,
+        code_repo=CODE_REPO,
         layer={
             "policy": {
                 "review.post": {"level": "propose"},
@@ -303,6 +305,7 @@ async def test_feishu_bot_api_call_and_instant_proposal_approval(
 ) -> None:
     h = await Harness.create(
         tmp_path,
+        code_repo=CODE_REPO,
         layer={
             "policy": {
                 "review.post": {"level": "propose"},
@@ -446,5 +449,68 @@ async def test_feishu_bot_api_call_and_instant_proposal_approval(
         assert comment_prop_id in r3["decided"]
         cp = await h.store.get_proposal(comment_prop_id)
         assert cp is not None and cp.state in ("approved", "executed")
+
+        # 3. Approving a service-only code.update proposal via api_call with as_me=True
+        #    automatically clears invalid as_me=True and succeeds instead of HTTP 409!
+        svc_pr = make_pr(
+            repo=CODE_REPO,
+            number=95,
+            title="feat(jobs): pause and resume",
+            author="maria",
+            head_ref="am/self/pause-jobs",
+            head_repo=CODE_REPO,
+        )
+        h.forge.prs[(CODE_REPO, 95)] = svc_pr
+        await h.store.save_snapshot(svc_pr)
+        cu_act = make_action(
+            ActionKind.CODE_UPDATE,
+            CODE_REPO,
+            CodeUpdatePayload(
+                base_sha=svc_pr.head_sha,
+                title="fix(self): fix failing CI on #95",
+                patch="diff --git a/a.py b/a.py\n",
+                files=["a.py"],
+                requested_by="maria",
+            ),
+            number=95,
+            head_sha=svc_pr.head_sha,
+            discriminator="cu-95",
+        )
+        cu_act.draft_for = "maria"
+        await h.service.pipeline.submit(cu_act, force_propose=True)
+        cu_prop = await h.store.proposal_for_action(cu_act.id)
+        assert cu_prop is not None
+
+        h.runner.on(
+            TaskKind.CHAT,
+            lambda task: AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={
+                    "reply": f"已为你批准推送 #95 的 CI 修复 `{cu_prop.id}`。",
+                    "proposals": [
+                        {
+                            "kind": "api_call",
+                            "method": "POST",
+                            "path": f"/api/proposals/{cu_prop.id}/approve",
+                            "payload": {"as_me": True},
+                        }
+                    ],
+                },
+            ),
+        )
+        r4 = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_4",
+            chat_id="oc_dm_maria",
+            sender_open_id="ou_maria",
+            text="把 #95 的 CI 修复提交上去",
+            chat_type="p2p",
+        )
+        assert r4["ok"] is True
+        assert "HTTP 409" not in r4.get("reply", "")
+        cu_after = await h.store.get_proposal(cu_prop.id)
+        assert cu_after is not None and cu_after.state in ("approved", "executed")
     finally:
         await h.close()

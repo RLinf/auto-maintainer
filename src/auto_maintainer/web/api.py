@@ -1051,8 +1051,15 @@ class OverrideBody(BaseModel):
 
 class ApproveBody(BaseModel):
     payload: dict[str, Any] | None = None
-    as_me: bool = False
-    """Post this review draft with the approver's own GitHub account."""
+    as_me: bool = Field(
+        default=False,
+        description=(
+            "Act with the approver's own GitHub account. Required (true) for pr.fix, "
+            "pr.approve, pr.edit, issue.edit, ci.approve_run, thread.resolve; optional "
+            "for review.post/issue.comment; MUST be false/omitted for code.update and "
+            "other service-executed actions."
+        ),
+    )
     post_language: Literal["repo", "en", "zh"] | None = None
     """Optional posting language override: ``repo`` (repository public language),
     ``en``, or ``zh``. Translates the text before posting if needed."""

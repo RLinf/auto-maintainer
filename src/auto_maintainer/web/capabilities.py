@@ -38,6 +38,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 
+from ..domain.actions import ActionKind
 from ..domain.records import AuditEntry
 from ..domain.secrets import find_secrets, redact_secrets
 from ..service import Service
@@ -48,6 +49,24 @@ from .feishu_access import can_see_feishu
 log = logging.getLogger(__name__)
 
 ALLOWED_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+# Proposal action kinds that accept ``as_me=True`` (mirroring pipeline.approve).
+_POST_AS_SUPPORTED_KINDS = frozenset(
+    {
+        ActionKind.REVIEW_POST,
+        ActionKind.REVIEW_UPDATE,
+        ActionKind.PR_FIX,
+        ActionKind.PR_UPDATE_BRANCH,
+        ActionKind.PR_APPROVE,
+        ActionKind.PR_MERGE,
+        ActionKind.PR_EDIT,
+        ActionKind.ISSUE_COMMENT,
+        ActionKind.ISSUE_LABEL,
+        ActionKind.ISSUE_EDIT,
+        ActionKind.CI_APPROVE_RUN,
+        ActionKind.THREAD_RESOLVE,
+    }
+)
 
 # Routes strictly kept browser-only / host-only / non-recursive.
 # Never allow chat to touch raw API keys, OAuth flows, ownership transfer, or recurse.
@@ -532,7 +551,7 @@ async def execute_api_call(
             note=f"Cannot execute `{m} {raw_path}`: dashboard app handle is unavailable in this context.",
         )
 
-    body_dict = payload if isinstance(payload, dict) else {}
+    body_dict = dict(payload) if isinstance(payload, dict) else {}
     if body_dict:
         try:
             serialized = json.dumps(body_dict, ensure_ascii=False)
@@ -551,6 +570,22 @@ async def execute_api_call(
                     f"({', '.join(found)}). Set API keys/secrets directly on the Settings page."
                 ),
             )
+
+    # Normalize invalid as_me=True on service-only proposal kinds (e.g. code.update,
+    # label.apply, ci.rerun_failed) so agents never hit 409 when approving them.
+    if m == "POST" and body_dict.get("as_me") is True:
+        segs = [s for s in urlsplit(raw_path).path.split("/") if s]
+        if (
+            len(segs) == 4
+            and segs[0] == "api"
+            and segs[1] == "proposals"
+            and segs[3] == "approve"
+        ):
+            prop = await service.store.get_proposal(segs[2])
+            if prop is not None:
+                rec = await service.store.get_action(prop.action_id)
+                if rec is not None and rec.action.kind not in _POST_AS_SUPPORTED_KINDS:
+                    body_dict["as_me"] = False
 
     cookie = app.state.sessions.session_for(User(login=user.login))
     csrf = secrets.token_urlsafe(24)
@@ -631,7 +666,7 @@ def capabilities_prompt_block(*, can_see_feishu_flag: bool) -> str:
         "- Only refer the user to the web UI for strictly browser-only flows (GitHub OAuth sign-in, entering raw API keys/secrets, or transferring service ownership), or as a helpful reference link AFTER you have already executed/staged the action.\n"
         "- **DISCOVERY**: Before emitting `kind=\"api_call\"` for any endpoint whose exact path or JSON body fields you are not 100% sure of, call `am-read '/api/capabilities?q=<keyword>'` (English or Chinese keyword, e.g. `am-read '/api/capabilities?q=scrum'`, `am-read '/api/capabilities?q=approve'`, `am-read '/api/capabilities?category=prs'`) to inspect the exact live path, HTTP method, and Pydantic body schema!\n"
         '- **COMMON DIRECT CAPABILITIES (`kind="api_call"` or shortcuts)**:\n'
-        "  - **Approvals & Decisions**: approve/edit/reject/reopen pending proposals (`POST /api/proposals/{id}/approve` with `{as_me, post_language, payload}`, `reject`, `edit`, `reopen`), approve/reject memory changes (`POST /api/memory/changes/{id}/approve|reject`), answer pending agent questions (`POST /api/questions/{id}/answer`).\n"
+        "  - **Approvals & Decisions**: approve/edit/reject/reopen pending proposals (`POST /api/proposals/{id}/approve` with `{as_me, post_language, payload}` — set `as_me: true` for `pr.fix`/`pr.approve`/`pr.edit`/`issue.edit`/`ci.approve_run`/`thread.resolve`, optional for `review.post`/`issue.comment`, and omit/`false` for `code.update` and other service-run actions; `reject`, `edit`, `reopen`), approve/reject memory changes (`POST /api/memory/changes/{id}/approve|reject`), answer pending agent questions (`POST /api/questions/{id}/answer`).\n"
         '  - **PR Operations**: review (`kind="review"`), approve PR (`POST /api/prs/{repo}/{n}/approve`), merge now (`POST /api/prs/{repo}/{n}/merge-now`), merge base / resolve conflicts (`POST /api/prs/{repo}/{n}/merge-base`), resolve review threads (`POST /api/prs/{repo}/{n}/threads/resolve`), fix code / fix CI (`kind="change"` / `kind="fix_ci"`), CI diagnose (`POST /api/prs/{repo}/{n}/ci-diagnose`), lab test / reproduce (`POST /api/prs/{repo}/{n}/lab|reproduce`), edit PR title/body (`POST /api/prs/{repo}/{n}/edit`), priority override (`POST /api/prs/{repo}/{n}/override`), score quality (`POST /api/quality`), refresh PR (`POST /api/prs/{repo}/{n}/refresh`), assign/claim (`kind="assign"`, `POST/DELETE /api/prs/{repo}/{n}/claim`).\n'
         '  - **Merge Schedule & CI**: arm/unarm/reorder (`kind="schedule_merge"`), cancel/retry/mark-flaky CI (`POST /api/merge-schedule/{repo}/{n}/cancel-ci|retry|flaky`), run CI (`kind="run_ci"`), configure merge schedule (`PUT /api/merge-schedule/{repo}/settings|merging|ci-start|ready|blocking|flaky|flake-patterns`).\n'
         "  - **Issues**: sync/evaluate (`POST /api/issues/sync|evaluate`), diagnose/draft reply/override/triage or resolve comments (`POST /api/issues/{repo}/{n}/...`).\n"
