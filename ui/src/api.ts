@@ -482,12 +482,29 @@ export interface ReleaseInfo {
 
 export type ScrumEntryKind = "progress" | "todo" | "blocker" | "milestone";
 
+export interface EmbeddedBitableRef {
+  app_token: string;
+  table_id: string;
+  view_id: string | null;
+  title: string;
+  section_heading: string;
+  pr_field: string;
+  summary_field: string;
+  status_field: string;
+  status_options: string[];
+  owner_field: string;
+  reviewer_field: string;
+  comments_field: string;
+  score_field: string;
+}
+
 export interface ScrumEntry {
   id: string;
   mainline_id: string | null;
   mainline_title: string;
   deliverable_id?: string | null;
   subtopic: string;
+  indent?: number;
   text: string;
   kind: ScrumEntryKind;
   done: boolean;
@@ -499,9 +516,16 @@ export interface ScrumEntry {
 
 export interface ScrumTrackedPr {
   number: number;
+  record_id?: string | null;
+  summary?: string;
+  doc_status?: string;
+  owner_text?: string;
+  reviewer_text?: string;
+  score_text?: string;
   note: string;
   priority_tag: string;
   pinned: boolean;
+  dirty?: boolean;
 }
 
 export interface ScrumDay {
@@ -514,32 +538,79 @@ export interface ScrumDay {
   feishu_revision?: string | null;
 }
 
-export interface ScrumFocusPr {
+export interface ScrumPrAlert {
+  code: string;
+  label: string;
+  tone: "ok" | "accent" | "warn" | "bad" | "muted";
+}
+
+export interface ScrumPrMainlineRef {
+  mainline_id: string;
+  mainline_title: string;
+  mainline_priority: string;
+  mainline_color: CategoryColor;
+  deliverable_id: string | null;
+  deliverable_title: string | null;
+  alignment: string;
+  reason?: string;
+}
+
+export interface ScrumUnlistedPr {
   number: number;
   title: string;
+  ai_summary: string;
+  author: string;
+  is_internal: boolean;
+  tier: string | null;
+  priority_score: number | null;
+  mainline: ScrumPrMainlineRef | null;
+  age_hours: number;
+  reasons: string[];
+}
+
+export interface ScrumFocusPr {
+  number: number;
+  record_id?: string | null;
+  title: string;
+  summary?: string;
+  ai_summary?: string;
+  tier?: string | null;
+  priority_score?: number | null;
+  matched_goals?: string[];
+  is_internal?: boolean;
+  author_association?: string;
+  additions?: number;
+  deletions?: number;
+  files_count?: number;
+  size_bucket?: string;
+  has_conflict?: boolean;
   url: string;
   author: string;
   state: string;
   is_draft: boolean;
   age_hours: number;
+  idle_hours?: number;
   review_state: string;
   ci_state: string;
   armed: boolean;
   merge_phase: string;
   status_label: string;
+  doc_status?: string;
+  suggested_doc_status?: string;
+  suggested_action?: "" | "update_status" | "remove";
+  suggested_reason?: string;
+  owner_text?: string;
+  reviewer_text?: string;
+  score_text?: string;
   assignees: { login: string; role: string }[];
-  mainline: {
-    mainline_id: string;
-    mainline_title: string;
-    mainline_priority: string;
-    mainline_color: CategoryColor;
-    deliverable_id: string | null;
-    deliverable_title: string | null;
-    alignment: string;
-  } | null;
+  mainline: ScrumPrMainlineRef | null;
   tracked: boolean;
   note: string;
   priority_tag: string;
+  dirty?: boolean;
+  alerts?: ScrumPrAlert[];
+  has_drift?: boolean;
+  needs_attention?: boolean;
 }
 
 export interface ScrumSourceItem {
@@ -553,6 +624,35 @@ export interface ScrumSourceItem {
   last_synced_at?: string | null;
 }
 
+export interface ScrumDayDiff {
+  prev_date: string | null;
+  new_entry_ids: string[];
+  total_count: number;
+  new_count: number;
+  carried_count: number;
+}
+
+export interface ScrumDigestItem {
+  mainline: string;
+  topic: string;
+  owner: string;
+  summary: string;
+  pr_numbers: number[];
+}
+
+export interface ScrumAiDigest {
+  headline: string;
+  highlights: ScrumDigestItem[];
+  blockers: ScrumDigestItem[];
+  decisions: string[];
+  fingerprint?: string;
+  generated_at?: string;
+  generated_by?: string;
+  prev_date?: string | null;
+  new_count?: number;
+  stale?: boolean;
+}
+
 export interface ScrumBoardView {
   repo: string;
   today: string;
@@ -560,8 +660,12 @@ export interface ScrumBoardView {
   available_dates: string[];
   release: ReleaseInfo;
   day: ScrumDay;
+  day_diff?: ScrumDayDiff | null;
+  ai_digest?: ScrumAiDigest | null;
   tracked_prs: ScrumTrackedPr[];
+  embedded_bitable?: EmbeddedBitableRef | null;
   focus_prs: ScrumFocusPr[];
+  unlisted_high_prio?: ScrumUnlistedPr[];
   open_prs_picker: { number: number; title: string; author: string }[];
   members: { login: string; name: string; feishu_open_id: string }[];
   auto_sync_feishu: boolean;
@@ -572,6 +676,7 @@ export interface ScrumBoardView {
   last_synced_revision: string | null;
   last_synced_at: string | null;
   can_edit: boolean;
+  can_see_scores?: boolean;
 }
 
 export interface ScrumPushResult {

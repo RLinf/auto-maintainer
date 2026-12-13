@@ -962,3 +962,73 @@ async def test_invalid_output_without_usable_fallback_does_not_open_breaker() ->
     assert pair_router.output_breakers[("a", "review")].open_until is not None
     assert (await pair_router.run(_task(), pair_route)).runtime == "b"
     assert len(pair_a.tasks) == 2
+
+
+async def test_repair_turn_carries_fresh_prompt_for_session_runtimes() -> None:
+    """When a runtime advertises sessions (such as ACP) without a schema flag, the
+    repair turn still carries ``fresh_prompt`` with the full task and repair
+    instructions (without duplicating ``## Output format``) in case the CLI starts a
+    fresh session instead of loading the previous one."""
+    caps = Capabilities(schema_flag=False, sessions=True)
+    a = ScriptedAgentRuntime(
+        "a",
+        [_ok(text="not json", session="s-1"), _ok(text='```json\n{"ok": true}\n```')],
+        capabilities=caps,
+    )
+    router, _ = _router(a)
+    result = await router.run(
+        _task(prompt="Review PR #1."), Route(primary="a"), Verdict
+    )
+    assert result.ok and result.structured == {"ok": True, "note": ""}
+    repair = a.tasks[1]
+    assert repair.resume_session == "s-1"
+    assert repair.fresh_prompt is not None
+    assert repair.fresh_prompt.startswith("Review PR #1.")
+    assert "could not be used" in repair.fresh_prompt
+    assert repair.fresh_prompt.count("## Output format") == 1
+
+
+async def test_personal_fallback_does_not_open_sole_service_runtime_breaker() -> None:
+    """When only ``a`` is signed in on the service and ``maria`` has her own ``b``,
+    a failure on ``a`` still falls back to ``maria``'s ``b`` for her request without
+    opening ``a``'s shared service output breaker (or skipping ``SOLE_CRASH_COOLDOWN``)
+    for everyone else."""
+    from auto_maintainer.domain.agents import PersonalDefault
+
+    clock = FixedClock()
+    a = _own(
+        "a", [_ok(text="bad 1"), _ok(text="bad 2"), _fail("timeout"), _fail("crash")]
+    )
+    b = _own("b", [])
+    a.default = b.default = {"ok": True}
+    router, _ = _router(a, b, clock=clock, cooldown_seconds=1800)
+    people = _People()
+    people.chosen["maria"] = PersonalDefault(agent="a", own=False)
+    router.people = people  # type: ignore[assignment]
+
+    async def check(name: str) -> bool | None:
+        return name == "a"
+
+    router.signed_in_check = check
+    route = Route(primary="a", fallback=["b"])
+
+    # Invalid output on sole service runtime `a`: falls back to maria's own `b`,
+    # does NOT open the shared service output breaker for `a`.
+    inv = await router.run(_task(requested_by="maria"), route, Verdict)
+    assert inv.ok and inv.runtime == "b"
+    assert ("a", "review") not in router.output_breakers
+
+    # Timeout on sole service runtime `a`: falls back to maria's own `b`,
+    # does NOT open the shared service output breaker for `a`.
+    to = await router.run(_task(requested_by="maria"), route, Verdict)
+    assert to.ok and to.runtime == "b"
+    assert ("a", "review") not in router.output_breakers
+
+    # Crash on sole service runtime `a`: falls back to maria's own `b`,
+    # and keeps the short SOLE_CRASH_COOLDOWN (60s) rather than 30 minutes.
+    cr = await router.run(_task(requested_by="maria"), route, Verdict)
+    assert cr.ok and cr.runtime == "b"
+    assert "a" in router.breakers
+    clock.advance(seconds=61)
+    scheduled = await router.run(_task(), route, Verdict)
+    assert scheduled.ok and scheduled.runtime == "a"

@@ -358,7 +358,8 @@ class AgentRouter:
             if output_model is not None
             else task.output_schema
         )
-        names = list(dict.fromkeys([route.primary, *route.fallback]))
+        route_names = list(dict.fromkeys([route.primary, *route.fallback]))
+        names = route_names
         if (
             task.requested_by
             and not task.agent_chosen
@@ -366,7 +367,7 @@ class AgentRouter:
             and str(task.kind) not in KEEPS_OWN_PRIMARY
         ):
             first, on_service = await self.firsts(task.requested_by)
-            names = list(dict.fromkeys([*first, *names]))
+            names = list(dict.fromkeys([*first, *route_names]))
         else:
             on_service = set()
         skipped: list[str] = []
@@ -436,33 +437,39 @@ class AgentRouter:
                 if result.ok:
                     return result
             last = result
-            if result.error_kind == "crash" and not await self._has_other_usable(
-                name, names, whole, on_service
-            ):
+            if result.error_kind in ("crash", "invalid_output", "timeout"):
                 bkey = await self._breaker_key(runtime, attempt)
-                breaker = self.breakers.get(bkey)
-                if breaker is not None and breaker.reason == "crash":
-                    breaker.open_until = self.clock.now() + min(
-                        self.cooldown, SOLE_CRASH_COOLDOWN
+                has_other = await self._has_other_usable(name, names, whole, on_service)
+                # A service-wide breaker must not open (or skip the short crash
+                # cool-down) solely because this requester has a personal fallback:
+                # other users and scheduled jobs only have the service's runtimes.
+                can_open = (
+                    has_other
+                    if bkey != name or not whole.requested_by
+                    else await self._has_other_usable(
+                        name, route_names, whole, on_service, service_only=True
                     )
-            if result.error_kind == "invalid_output":
-                if await self._has_other_usable(name, names, whole, on_service):
-                    self._record_invalid_output(
-                        await self._breaker_key(runtime, attempt),
-                        str(attempt.kind),
-                        streak=2 if output_model is not None else 1,
-                    )
-                else:
-                    return result
-            if result.error_kind == "timeout":
-                if await self._has_other_usable(name, names, whole, on_service):
-                    self._open_timeout_breaker(
-                        await self._breaker_key(runtime, attempt), str(attempt.kind)
-                    )
-                    if attempt.lab_session:
+                )
+                if result.error_kind == "crash" and not can_open:
+                    breaker = self.breakers.get(bkey)
+                    if breaker is not None and breaker.reason == "crash":
+                        breaker.open_until = self.clock.now() + min(
+                            self.cooldown, SOLE_CRASH_COOLDOWN
+                        )
+                elif result.error_kind == "invalid_output":
+                    if can_open:
+                        self._record_invalid_output(
+                            bkey,
+                            str(attempt.kind),
+                            streak=2 if output_model is not None else 1,
+                        )
+                    if not has_other:
                         return result
-                else:
-                    return result
+                elif result.error_kind == "timeout":
+                    if can_open:
+                        self._open_timeout_breaker(bkey, str(attempt.kind))
+                    if not has_other or attempt.lab_session:
+                        return result
         if last is not None:
             return last
         limits = {s.split(": ", 1)[1] for s in skipped if ": token limit: " in s}
@@ -733,12 +740,17 @@ class AgentRouter:
         output_model: type[BaseModel] | None,
     ) -> AgentResult:
         caps = runtime.capabilities()
+        base_prompt = task.prompt
+        base_fresh = task.fresh_prompt
         if schema is not None and not caps.schema_flag:
-            task = task.model_copy(
-                update={
-                    "prompt": task.prompt + schema_instructions(schema, task.prompt)
-                }
-            )
+            updates: dict[str, Any] = {
+                "prompt": task.prompt + schema_instructions(schema, task.prompt)
+            }
+            if task.fresh_prompt:
+                updates["fresh_prompt"] = task.fresh_prompt + schema_instructions(
+                    schema, task.fresh_prompt
+                )
+            task = task.model_copy(update=updates)
         task = task.model_copy(update={"output_schema": schema})
         key = await self._breaker_key(runtime, task)
         result = await self._attempt(runtime, task)
@@ -756,15 +768,26 @@ class AgentRouter:
             return checked
 
         # One repair turn: resume the session when the runtime can, else start fresh.
+        # Carry ``fresh_prompt`` on a resumed repair too so an ACP CLI that cannot
+        # load the session starts a fresh one with the full task and repair prompt.
         assert schema is not None
         fix = repair_prompt(error or "invalid output", result.text, schema)
+        fresh_fix = f"{base_fresh or base_prompt}\n\n{fix}"
         if caps.sessions and result.session:
             repair = task.model_copy(
-                update={"prompt": fix, "resume_session": result.session}
+                update={
+                    "prompt": fix,
+                    "resume_session": result.session,
+                    "fresh_prompt": fresh_fix,
+                }
             )
         else:
             repair = task.model_copy(
-                update={"prompt": f"{task.prompt}\n\n{fix}", "resume_session": None}
+                update={
+                    "prompt": fresh_fix,
+                    "resume_session": None,
+                    "fresh_prompt": None,
+                }
             )
         repair = repair.model_copy(update={"id": f"{task.id}-repair"})
         second = await self._attempt(runtime, repair)
@@ -977,16 +1000,21 @@ class AgentRouter:
         names: list[str],
         whole: AgentTask,
         on_service: set[str],
+        *,
+        service_only: bool = False,
     ) -> bool:
         """Whether any runtime in ``names`` besides ``current`` can run ``whole`` now."""
         for other in names:
             if other == current:
                 continue
-            candidate = (
-                whole.model_copy(update={"service_account": True})
-                if other in on_service
-                else whole
-            )
+            if service_only:
+                candidate = whole.model_copy(
+                    update={"requested_by": None, "service_account": True}
+                )
+            elif other in on_service:
+                candidate = whole.model_copy(update={"service_account": True})
+            else:
+                candidate = whole
             if await self._unusable(other, str(candidate.kind), candidate) is None:
                 return True
         return False
