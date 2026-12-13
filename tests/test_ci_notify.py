@@ -1070,6 +1070,8 @@ async def test_ci_dm_alerts_toggle_standby_and_playbook_disable(tmp_path: Path) 
     )
     try:
         await _bind_members(h)
+        h.service.settings.code_repo = REPO
+        h.service.settings.owner = "maria"
         # Toggle ci_dm_alerts off via the dispatch config API.
         async with _client(h, tmp_path, "maria") as c:
             res = await c.put(
