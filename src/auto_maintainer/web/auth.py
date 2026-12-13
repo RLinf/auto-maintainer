@@ -46,6 +46,8 @@ from ..domain.forges import person_on
 SESSION_COOKIE = "am_session"
 CSRF_COOKIE = "am_csrf"
 SESSION_DAYS = 7
+SESSION_TTL_SECONDS = SESSION_DAYS * 86400
+SESSION_REFRESH_AFTER = 3600
 
 
 class User(BaseModel):
@@ -82,10 +84,19 @@ class Sessions:
             return None
         return data if data.get("exp", 0) > time.time() else None
 
-    def session_for(self, user: User) -> str:
-        return self.sign(
-            {**user.model_dump(), "exp": int(time.time()) + SESSION_DAYS * 86400}
-        )
+    def session_for(self, user: User, *, now: float | None = None) -> str:
+        cur = time.time() if now is None else now
+        return self.sign({**user.model_dump(), "exp": int(cur) + SESSION_TTL_SECONDS})
+
+    def needs_refresh(self, data: dict[str, Any], *, now: float | None = None) -> bool:
+        """True when an active session has aged past ``SESSION_REFRESH_AFTER``
+        and should have its idle expiry slid forward by ``SESSION_DAYS``."""
+        exp = data.get("exp")
+        if not isinstance(exp, (int, float)):
+            return False
+        cur = time.time() if now is None else now
+        remaining = exp - cur
+        return 0 < remaining <= SESSION_TTL_SECONDS - SESSION_REFRESH_AFTER
 
 
 def current_user(request: Request) -> User:
@@ -110,24 +121,51 @@ def set_session(request: Request, response: Any, user: User) -> Any:
         httponly=True,
         samesite="lax",
         secure=secure,
-        max_age=SESSION_DAYS * 86400,
+        max_age=SESSION_TTL_SECONDS,
     )
     issue_csrf(request, response)
     return response
 
 
-def issue_csrf(request: Request, response: Any) -> None:
-    """A fresh CSRF token for the dashboard to echo on every change (``am_csrf``,
+def refresh_session(request: Request, response: Any, data: dict[str, Any]) -> None:
+    """Slide an active session's expiry forward by ``SESSION_DAYS`` from now,
+    preserving any existing ``am_csrf`` token so concurrent tabs stay valid."""
+    login = data.get("login")
+    if not isinstance(login, str) or not login:
+        return
+    sessions: Sessions = request.app.state.sessions
+    user = User(
+        login=login,
+        name=data.get("name", ""),
+        avatar_url=data.get("avatar_url", ""),
+    )
+    response.set_cookie(
+        SESSION_COOKIE,
+        sessions.session_for(user),
+        httponly=True,
+        samesite="lax",
+        secure=request.app.state.cookie_secure,
+        max_age=SESSION_TTL_SECONDS,
+    )
+    if not any(
+        value.startswith(f"{CSRF_COOKIE}=")
+        for value in response.headers.getlist("set-cookie")
+    ):
+        issue_csrf(request, response, token=request.cookies.get(CSRF_COOKIE) or None)
+
+
+def issue_csrf(request: Request, response: Any, *, token: str | None = None) -> None:
+    """A CSRF token for the dashboard to echo on every change (``am_csrf``,
     readable by the page). It lives as long as the session: a token that lived only
     for the browser's session was lost whenever a phone closed its browser, while the
     person stayed signed in, and every change they made was then refused."""
     response.set_cookie(
         CSRF_COOKIE,
-        secrets.token_urlsafe(24),
+        token or secrets.token_urlsafe(24),
         httponly=False,
         samesite="strict",
         secure=request.app.state.cookie_secure,
-        max_age=SESSION_DAYS * 86400,
+        max_age=SESSION_TTL_SECONDS,
     )
 
 

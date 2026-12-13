@@ -97,6 +97,109 @@ async def test_a_browser_that_lost_its_csrf_token_gets_a_new_one(demo) -> None:
         ], "a browser that has one keeps it"
 
 
+async def test_active_session_slides_expiry_and_expires_after_idle(demo) -> None:
+    import time
+
+    from auto_maintainer.web import auth
+
+    h, app = demo
+    sessions: auth.Sessions = app.state.sessions
+    now = time.time()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test.example"
+    ) as client:
+        # 1. Fresh session (< SESSION_REFRESH_AFTER old) does not spam Set-Cookie.
+        await client.get("/auth/dev?login=maria", follow_redirects=False)
+        csrf_token = client.cookies.get(auth.CSRF_COOKIE)
+        assert csrf_token
+        fresh = await client.get("/api/me")
+        assert fresh.status_code == 200
+        assert not [
+            c
+            for c in fresh.headers.get_list("set-cookie")
+            if c.startswith(f"{auth.SESSION_COOKIE}=")
+        ]
+
+        # 2. Session idle for 5 days (2 days left) slides forward to ~7 days on use,
+        #    while keeping the exact same CSRF token so concurrent tabs stay valid.
+        aged = sessions.session_for(
+            auth.User(login="maria", name="Maria", avatar_url="https://example/a.png"),
+            now=now - 5 * 86400,
+        )
+        client.cookies.set(auth.SESSION_COOKIE, aged, domain="test.example")
+        refreshed = await client.get("/api/me")
+        assert refreshed.status_code == 200
+        set_cookies = refreshed.headers.get_list("set-cookie")
+        session_headers = [
+            c for c in set_cookies if c.startswith(f"{auth.SESSION_COOKIE}=")
+        ]
+        csrf_headers = [c for c in set_cookies if c.startswith(f"{auth.CSRF_COOKIE}=")]
+        assert len(session_headers) == 1
+        assert len(csrf_headers) == 1
+        assert f"max-age={auth.SESSION_TTL_SECONDS}" in session_headers[0].lower()
+        assert f"{auth.CSRF_COOKIE}={csrf_token};" in csrf_headers[0]
+        assert f"max-age={auth.SESSION_TTL_SECONDS}" in csrf_headers[0].lower()
+
+        raw_cookie = (client.cookies.get(auth.SESSION_COOKIE) or "").strip('"')
+        verified = sessions.verify(raw_cookie)
+        assert verified is not None
+        assert verified["login"] == "maria"
+        assert verified["name"] == "Maria"
+        assert verified["avatar_url"] == "https://example/a.png"
+        assert verified["exp"] >= int(now) + auth.SESSION_TTL_SECONDS - 5
+
+        # Next request is fresh again, and the preserved CSRF token still works.
+        follow = await client.post(
+            "/api/prs/refresh", json={}, headers={"x-am-csrf": csrf_token}
+        )
+        assert follow.status_code == 200
+        assert not [
+            c
+            for c in follow.headers.get_list("set-cookie")
+            if c.startswith(f"{auth.SESSION_COOKIE}=")
+        ]
+
+        # 3. A state-changing request with an aged session also slides it forward.
+        client.cookies.set(auth.SESSION_COOKIE, aged, domain="test.example")
+        post_refresh = await client.post(
+            "/api/prs/refresh", json={}, headers={"x-am-csrf": csrf_token}
+        )
+        assert post_refresh.status_code == 200
+        assert [
+            c
+            for c in post_refresh.headers.get_list("set-cookie")
+            if c.startswith(f"{auth.SESSION_COOKIE}=")
+        ]
+        assert client.cookies.get(auth.CSRF_COOKIE) == csrf_token
+
+        # 4. Logout with an aged session deletes cookies and is NOT re-issued.
+        client.cookies.set(auth.SESSION_COOKIE, aged, domain="test.example")
+        out = await client.post("/auth/logout")
+        assert out.status_code == 200
+        logout_session = [
+            c
+            for c in out.headers.get_list("set-cookie")
+            if c.startswith(f"{auth.SESSION_COOKIE}=")
+        ]
+        assert len(logout_session) == 1
+        assert "max-age=0" in logout_session[0].lower()
+
+        # 5. Session inactive for > 7 days expires and requires signing in again.
+        expired = sessions.session_for(
+            auth.User(login="maria", name="Maria"),
+            now=now - auth.SESSION_TTL_SECONDS - 60,
+        )
+        client.cookies.set(auth.SESSION_COOKIE, expired, domain="test.example")
+        denied = await client.get("/api/me")
+        assert denied.status_code == 401
+        assert not [
+            c
+            for c in denied.headers.get_list("set-cookie")
+            if c.startswith(f"{auth.SESSION_COOKIE}=")
+        ]
+
+
 async def test_settings_change_needs_a_maintainer(demo) -> None:
     h, app = demo
     yaml_text = "schema: 1\nextends: [dco]\nmerge: {enabled: false}\n"
