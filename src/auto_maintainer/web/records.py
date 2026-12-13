@@ -75,11 +75,13 @@ def reading_line(login: str) -> str:
     return (
         f"You see everything {login} may see on the dashboard, not only the page they "
         "have open: `am-read /api/<path>` prints what that path of the dashboard's API "
-        "answers them, read-only (`am-read --index` lists every path; the service "
-        "guide names the useful ones). Read what you need before you answer, as often "
-        "as you need. You can also read Feishu documents via "
-        "`am-read '/api/feishu/docs?repo=<owner>/<repo>'` (configured Plan/Scrum/Assignment docs) "
-        "or `am-read '/api/feishu/doc?url=<feishu_url>'` (any Feishu Docx/Wiki/Bitable/Sheet URL). "
+        "answers them, read-only (`am-read --index` lists read paths; "
+        "`am-read '/api/capabilities?q=<keyword>'` lists EVERY executable dashboard write "
+        "action with its exact HTTP method, path, and Pydantic JSON body fields). "
+        "Read what you need before you answer or act, as often as you need. You can also "
+        "read Feishu documents via `am-read '/api/feishu/docs?repo=<owner>/<repo>'` "
+        "(configured Plan/Scrum/Assignment docs) or `am-read '/api/feishu/doc?url=<feishu_url>'` "
+        "(any Feishu Docx/Wiki/Bitable/Sheet URL). "
         "The page they have open says where to look first; it is not a limit."
     )
 

@@ -45,6 +45,7 @@ from . import (
     aliases,
     api,
     auth,
+    capabilities,
     chat,
     dispatch,
     feishu_bot,
@@ -169,6 +170,7 @@ def create_app(
             WebhookCheck(verify_webhook, webhook_target, webhook_secret_env),
         )
     app.include_router(api.build_router())
+    app.include_router(capabilities.build_router())
     app.include_router(records_router())
     app.include_router(chat.build_router())
     app.include_router(settings.build_router())

@@ -156,6 +156,7 @@ from .api import (
     visible_repos,
 )
 from .auth import User, current_user
+from .capabilities import capabilities_prompt_block, execute_api_call
 from .feishu_access import (
     can_see_feishu,
     invalidate_feishu_group_cache,
@@ -832,6 +833,7 @@ class ProposedAction(BaseModel):
         "bind_feishu",
         "code_merge",
         "service_deploy",
+        "api_call",
     ]
     repo: str = Field(
         default="",
@@ -961,6 +963,18 @@ class ProposedAction(BaseModel):
     sha: str = Field(
         default="",
         description="For kind=service_deploy: optional commit SHA (7-40 hex characters) on the service's code repository default branch; omit to deploy the latest fetched tip (or the commit just created by a preceding code_merge in the same turn).",
+    )
+    method: Literal["POST", "PUT", "PATCH", "DELETE"] = Field(
+        default="POST",
+        description="For kind=api_call: HTTP write method (POST, PUT, PATCH, or DELETE) of the dashboard API endpoint.",
+    )
+    path: str = Field(
+        default="",
+        description="For kind=api_call: relative dashboard API path (e.g. '/api/proposals/prop_123/approve', '/api/repos/owner/repo/pause', '/api/me/language-prefs'). Discover exact paths and body schemas via `am-read '/api/capabilities?q=<keyword>'`.",
+    )
+    payload: dict[str, Any] = Field(
+        default_factory=dict,
+        description="For kind=api_call: JSON request body object matching the endpoint's schema from `/api/capabilities`.",
     )
 
     @field_validator("number", "run_id", mode="after")
@@ -1732,8 +1746,8 @@ async def _run_turn(
                 "(an improve request: the person who asked, when they are a member of a repository the service "
                 "manages, or else the owner of this service). Say "
                 "which of these happens; never ask the maintainer to approve a lesson they may save. Internal priorities "
-                "are private: never put them in public text. Before proposing improve, check the service guide below: "
-                "if the dashboard or a proposal already does what is asked, say how instead. When the maintainer asks for "
+                "are private: never put them in public text. Before proposing improve, check `/api/capabilities` and the service guide below: "
+                "if a dashboard API (`kind=api_call`) or another proposal kind ALREADY does what is asked, EXECUTE IT DIRECTLY for the user instead of proposing improve or telling them to click the web UI! When the maintainer asks for "
                 "something the service cannot do yet, or for a change in how it works that needs code rather than a "
                 "setting or a lesson, propose kind=improve with a request that says what they asked for, at the "
                 "size they asked for it, and leaves the design to the agent that implements it: once the card is "
@@ -1750,6 +1764,7 @@ async def _run_turn(
                 "(check `am-read /api/service` first for PR numbers, readiness, and commits); when they ask "
                 "to merge and then deploy, emit both and the service merges first and deploys the merged commit "
                 "only if the merge succeeds.",
+                capabilities_prompt_block(can_see_feishu_flag=feishu_ok),
                 await _guide(service),
                 f"Your working directory is {where}.",
                 "Files attached by the user are mounted read-only at the paths listed under "
@@ -1882,6 +1897,7 @@ async def _run_turn(
             agent=thread.agent,
             removed=removed,
             feishu_chat_id=thread.feishu_chat_id or "",
+            app=getattr(door, "app", None),
         )
         created = applied["created"]
         changes = applied["changes"]
@@ -3659,6 +3675,7 @@ async def apply_chat_proposals(
     agent: str | None = None,
     removed: list[str] | tuple[str, ...] = (),
     feishu_chat_id: str = "",
+    app: Any = None,
 ) -> dict[str, list[Any]]:
     """Apply all proposals returned by a chat turn (shared by Web chat and Feishu bot)."""
     created: list[str] = []
@@ -3813,6 +3830,24 @@ async def apply_chat_proposals(
             )
             if note:
                 notes.append(note)
+            continue
+        if p.kind == "api_call":
+            res = await execute_api_call(
+                app,
+                service,
+                user,
+                method=p.method,
+                path=p.path,
+                payload=p.payload,
+            )
+            if res.created_proposals:
+                created += res.created_proposals
+            if res.created_changes:
+                changes += res.created_changes
+            if res.created_jobs:
+                jobs += res.created_jobs
+            if res.note:
+                notes.append(res.note)
             continue
         if p.repo not in repos:
             continue
