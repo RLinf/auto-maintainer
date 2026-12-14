@@ -391,7 +391,8 @@ async def test_proactive_feishu_notifications_and_personal_settings_api(
         )
         assert h.feishu.sent_user_cards == []
 
-        # 3b. Proactive DM on PR review finished
+        # 3b. Proactive DM on human-requested PR review finished goes ONLY to requester
+        # (not to other PR assignees like alice).
         h.feishu.sent_user_cards.clear()
         rev_job = Job(
             key="review:acme/widget:55",
@@ -411,7 +412,7 @@ async def test_proactive_feishu_notifications_and_personal_settings_api(
             )
         )
         notified_review = {dest for dest, _ in h.feishu.sent_user_cards}
-        assert {"ou_maria", "ou_alice"} <= notified_review
+        assert notified_review == {"ou_maria"}
         assert any(
             "PR 评审完成" in c["header"]["title"]["content"]
             for _, c in h.feishu.sent_user_cards
@@ -421,6 +422,65 @@ async def test_proactive_feishu_notifications_and_personal_settings_api(
             md_txt = c["elements"][0]["content"]
             assert "https://am.example.com/pr/acme/widget/55" in md_txt
             assert "/prs/acme/widget/55" not in md_txt
+
+        # 3c. Automatic/unattended review (no human requester) falls back to PR assignees
+        h.feishu.sent_user_cards.clear()
+        auto_rev_job = Job(
+            key="review:acme/widget:55:auto",
+            playbook="review",
+            repo=REPO,
+            number=55,
+            status=JobStatus.DONE,
+            events=[
+                {
+                    "kind": "dashboard.command",
+                    "payload": {"command": "review", "source": "scan"},
+                }
+            ],
+        )
+        await h.store.upsert_job(auto_rev_job)
+        await h.emit(
+            Event(
+                kind=EventKind.JOB_FINISHED,
+                repo=REPO,
+                number=55,
+                payload={
+                    "job": auto_rev_job.id,
+                    "playbook": "review",
+                    "status": "done",
+                },
+            )
+        )
+        assert {dest for dest, _ in h.feishu.sent_user_cards} == {"ou_alice"}
+
+        # 3d. PR slash-command review (/am review) notifies only the comment author
+        h.feishu.sent_user_cards.clear()
+        cmd_rev_job = Job(
+            key="review:acme/widget:55:cmd",
+            playbook="review",
+            repo=REPO,
+            number=55,
+            status=JobStatus.DONE,
+            events=[
+                {
+                    "kind": "pr.comment",
+                    "payload": {
+                        "author": "maria",
+                        "commands": [{"name": "review", "args": []}],
+                    },
+                }
+            ],
+        )
+        await h.store.upsert_job(cmd_rev_job)
+        await h.emit(
+            Event(
+                kind=EventKind.JOB_FINISHED,
+                repo=REPO,
+                number=55,
+                payload={"job": cmd_rev_job.id, "playbook": "review", "status": "done"},
+            )
+        )
+        assert {dest for dest, _ in h.feishu.sent_user_cards} == {"ou_maria"}
 
         # 4. Proactive DM when self-improvement opens a PR (ACTION_EXECUTED code.pr)
         h.feishu.sent_user_cards.clear()
@@ -501,7 +561,8 @@ async def test_proactive_feishu_notifications_and_personal_settings_api(
             for dest, c in h.feishu.sent_user_cards
         )
 
-        # 6. Opt-out honored: alice disables notify_review_done -> no DM sent to her!
+        # 6. Opt-out honored: alice disables notify_review_done -> no DM sent to her
+        # even when she requested the review herself (or on an automatic review).
         async with _client(app, "alice") as c_alice:
             await c_alice.put(
                 "/api/settings/feishu/me",
@@ -519,7 +580,7 @@ async def test_proactive_feishu_notifications_and_personal_settings_api(
             repo=REPO,
             number=55,
             status=JobStatus.DONE,
-            events=[{"payload": {"by": "maria"}}],
+            events=[{"payload": {"by": "alice"}}],
         )
         await h.store.upsert_job(rev_job2)
         await h.emit(
@@ -531,8 +592,8 @@ async def test_proactive_feishu_notifications_and_personal_settings_api(
             )
         )
         dests2 = {dest for dest, _ in h.feishu.sent_user_cards}
-        assert "ou_maria" in dests2
         assert "ou_alice" not in dests2
+        assert "ou_maria" not in dests2
     finally:
         await h.close()
 

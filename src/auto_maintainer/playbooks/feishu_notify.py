@@ -384,13 +384,21 @@ def _format_job_result_summary(pb: str, res_dict: dict[str, Any], *, zh: bool) -
 
 def _job_requesters(job: Any) -> list[str]:
     out: list[str] = []
+    seen: set[str] = set()
     for ev in reversed(job.events or []):
-        payload = ev.get("payload") if isinstance(ev, dict) else None
+        if not isinstance(ev, dict):
+            continue
+        payload = ev.get("payload")
         if not isinstance(payload, dict):
             continue
-        for key in ("by", "requested_by", "approved_by"):
+        keys: tuple[str, ...] = ("by", "requested_by", "approved_by")
+        if ev.get("kind") == str(EventKind.PR_COMMENT):
+            keys = (*keys, "author")
+        for key in keys:
             val = str(payload.get(key) or "").strip()
-            if val and val not in out:
+            low = val.lower()
+            if val and low not in seen:
+                seen.add(low)
                 out.append(val)
     return out
 
@@ -550,9 +558,12 @@ class FeishuProactiveNotify(Playbook):
         pr_title = ""
         pr_author = ""
         if job.repo and job.number is not None:
-            for a in await ctx.store.list_assignees(job.repo, job.number):
-                if a.login not in recipients:
-                    recipients.append(a.login)
+            # Notify only the requester(s) who triggered the job; fall back to PR
+            # assignees only for automatic runs with no human requester (e.g. scan/push).
+            if not recipients:
+                for a in await ctx.store.list_assignees(job.repo, job.number):
+                    if a.login not in recipients:
+                        recipients.append(a.login)
             snap = await ctx.store.get_snapshot(job.repo, job.number)
             if snap is not None:
                 pr_title = snap.title
