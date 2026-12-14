@@ -31,6 +31,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from .feishu_prefs import ci_action_buttons
 from .ids import short_sha
 from .profile import RepoProfile
 from .records import CiObservation
@@ -429,13 +430,17 @@ def build_feishu_ci_actionable_card(
             else f"[View PR in Dashboard]({dashboard_url})"
         )
 
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": "\n".join(lines)}]
+    actions = ci_action_buttons(pr.repo, pr.number, kind, ci_state=ci_state, zh=zh)
+    if actions:
+        elements.append({"tag": "action", "actions": actions})
     return {
         "config": {"wide_screen_mode": True},
         "header": {
             "title": {"tag": "plain_text", "content": header_title},
             "template": template,
         },
-        "elements": [{"tag": "markdown", "content": "\n".join(lines)}],
+        "elements": elements,
     }
 
 
@@ -497,11 +502,15 @@ def build_feishu_ci_failure_card(
         if dashboard_url:
             lines.append(f"[View PR in Dashboard]({dashboard_url})")
 
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": "\n".join(lines)}]
+    actions = ci_action_buttons(pr.repo, pr.number, "failed", zh=zh)
+    if actions:
+        elements.append({"tag": "action", "actions": actions})
     return {
         "config": {"wide_screen_mode": True},
         "header": {
             "title": {"tag": "plain_text", "content": header_title},
             "template": "red",
         },
-        "elements": [{"tag": "markdown", "content": "\n".join(lines)}],
+        "elements": elements,
     }

@@ -1998,3 +1998,368 @@ async def test_feishu_group_improve_lifecycle_feedback_open_merge_deploy(
         assert "未能完成" in fail_cards[0]["header"]["title"]["content"]
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_feishu_notifications_web_parity_buttons_callbacks_and_text_commands(
+    tmp_path: Path,
+) -> None:
+    """Verify full Web UI parity in Feishu notifications and interactive callbacks:
+    1. fix_ci completion card includes changed files, proposal ID, and buttons to
+       push to branch as me / open fix PR as me / reject (plus 0-LLM text fallback).
+    2. pr.fix execution completion sends a follow-up confirmation DM with pushed SHA / PR URL.
+    3. review completion card includes verdict, inline count, and post-as-me / post-as-service buttons.
+    4. agent question card includes detail/paths and clickable option buttons (+ text fallback).
+    5. schedulable CI card buttons (schedule_merge) arm the PR directly via card.action.trigger."""
+    from auto_maintainer.domain.actions import (
+        FixPrPayload,
+        InlineComment,
+        Proposal,
+        ProposalState,
+        ReviewPostPayload,
+    )
+    from auto_maintainer.domain.agents import (
+        AgentQuestion,
+        QuestionKind,
+        QuestionOption,
+    )
+    from auto_maintainer.domain.settings import UserToken
+    from auto_maintainer.domain.snapshot import Review, ReviewEventState
+
+    h = await Harness.create(
+        tmp_path,
+        layer={"labels": {"roles": {"ci_gate": "run-ci"}}},
+    )
+    try:
+        h.service.settings.owner = "maria"
+        h.service.settings.code_repo = REPO
+        h.service.settings.base_url = "https://am.example.com"
+        h.service.info.base_url = "https://am.example.com"
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+        pr = make_pr(
+            number=77,
+            title="Fix flaky scheduler test",
+            author="alice",
+            reviews=[
+                Review(
+                    id=1,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=h.clock.now(),
+                )
+            ],
+        )
+        h.forge.put_pr(pr)
+        await h.store.save_snapshot(pr)
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+
+        async def _click(val: dict[str, Any], oid: str = "ou_maria") -> dict[str, Any]:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                r = await client.post(
+                    "/webhooks/feishu",
+                    json={
+                        "header": {"event_type": "card.action.trigger"},
+                        "event": {
+                            "operator": {"open_id": oid},
+                            "action": {"value": val},
+                        },
+                    },
+                )
+                assert r.status_code == 200
+                return r.json()
+
+        # 1. fix_ci finished with pending pr.fix proposal -> rich card + push/open-PR/reject buttons!
+        fix_job = Job(
+            key="fix_ci:acme/widget#77:1",
+            playbook="fix_ci",
+            repo=REPO,
+            number=77,
+            status=JobStatus.DONE,
+            events=[{"payload": {"by": "maria", "command": "fix_ci"}}],
+        )
+        await h.store.upsert_job(fix_job)
+        fix_act = make_action(
+            ActionKind.PR_FIX,
+            REPO,
+            FixPrPayload(
+                title="fix(ci): guard empty batch in scheduler",
+                body="Avoids ZeroDivisionError when batch is empty.",
+                patch="diff --git a/sched.py b/sched.py\n--- a/sched.py\n+++ b/sched.py\n",
+                base_sha=pr.head_sha,
+                target="pr",
+                files=["src/sched.py", "tests/test_sched.py"],
+                requested_by="maria",
+            ),
+            number=77,
+            head_sha=pr.head_sha,
+            discriminator="fix-ci-1",
+            draft_for="maria",
+            provenance=Provenance(job_id=fix_job.id, requested_by="maria"),
+        )
+        await h.store.add_action(
+            ActionRecord(action=fix_act, status=ActionStatus.PROPOSED)
+        )
+        fix_prop = Proposal(
+            action_id=fix_act.id,
+            repo=REPO,
+            state=ProposalState.PENDING,
+            requested_by="maria",
+        )
+        await h.store.add_proposal(fix_prop)
+
+        h.feishu.sent_user_cards.clear()
+        await h.emit(
+            Event(
+                kind=EventKind.JOB_FINISHED,
+                repo=REPO,
+                number=77,
+                payload={"job": fix_job.id, "playbook": "fix_ci", "status": "done"},
+            )
+        )
+        assert len(h.feishu.sent_user_cards) == 1
+        fix_card = h.feishu.sent_user_cards[0][1]
+        md = fix_card["elements"][0]["content"]
+        assert "fix(ci): guard empty batch in scheduler" in md
+        assert "`src/sched.py`" in md
+        assert fix_prop.id in md
+        action_blocks = [el for el in fix_card["elements"] if el.get("tag") == "action"]
+        assert len(action_blocks) == 1
+        btns = action_blocks[0]["actions"]
+        btn_vals = [b["value"] for b in btns]
+        assert any(
+            v.get("am_action") == "approve_proposal"
+            and v.get("target") == "branch"
+            and v.get("as_me") is True
+            for v in btn_vals
+        )
+        assert any(
+            v.get("am_action") == "approve_proposal"
+            and v.get("target") == "pr"
+            and v.get("as_me") is True
+            for v in btn_vals
+        )
+        assert any(v.get("am_action") == "reject_proposal" for v in btn_vals)
+
+        # Clicking "Push to branch as me" BEFORE signing in with GitHub -> clear error toast!
+        push_btn = next(v for v in btn_vals if v.get("target") == "branch")
+        no_tok = await _click(push_btn)
+        assert no_tok["toast"]["type"] == "error"
+        assert "GitHub" in no_tok["toast"]["content"]
+
+        # After signing in with GitHub, clicking "Push to branch as me" merges target="branch"
+        # onto existing FixPrPayload and approves with post_as="maria"!
+        await h.service.a.user_tokens.set("maria", UserToken(token="tok-maria"))  # type: ignore[union-attr]
+        ok_push = await _click(push_btn)
+        assert ok_push["toast"]["type"] == "success", ok_push
+        updated_prop = await h.store.get_proposal(fix_prop.id)
+        assert updated_prop is not None and updated_prop.state != ProposalState.PENDING
+        updated_rec = await h.store.get_action(fix_act.id)
+        assert updated_rec is not None
+        assert updated_rec.post_as == "maria"
+        assert updated_rec.action.payload["target"] == "branch"
+        assert "sched.py" in updated_rec.action.payload["patch"]
+
+        # 1b. Second pr.fix approved via 0-LLM instant text command: "开PR prop_xxx"
+        fix_act2 = make_action(
+            ActionKind.PR_FIX,
+            REPO,
+            FixPrPayload(
+                title="fix(ci): handle timeout",
+                body="Adds retry guard.",
+                patch="diff --git a/a.py b/a.py\n",
+                base_sha=pr.head_sha,
+                target="branch",
+                files=["src/a.py"],
+                requested_by="maria",
+            ),
+            number=77,
+            head_sha=pr.head_sha,
+            discriminator="fix-ci-2",
+            draft_for="maria",
+            provenance=Provenance(requested_by="maria"),
+        )
+        await h.store.add_action(
+            ActionRecord(action=fix_act2, status=ActionStatus.PROPOSED)
+        )
+        fix_prop2 = Proposal(
+            action_id=fix_act2.id,
+            repo=REPO,
+            state=ProposalState.PENDING,
+            requested_by="maria",
+        )
+        await h.store.add_proposal(fix_prop2)
+        llm_calls = 0
+
+        def _no_llm(_task: Any) -> AgentResult:
+            nonlocal llm_calls
+            llm_calls += 1
+            return AgentResult(runtime="fake", ok=True, structured={"reply": "x"})
+
+        h.runner.on(TaskKind.CHAT, _no_llm)
+        r_txt = await handle_feishu_message(
+            h.service,
+            app.state.records,
+            message_id="om_fix_open_pr",
+            chat_id="oc_dm_maria",
+            sender_open_id="ou_maria",
+            text=f"开PR {fix_prop2.id}",
+            chat_type="p2p",
+        )
+        assert llm_calls == 0
+        assert r_txt["ok"] is True
+        rec2 = await h.store.get_action(fix_act2.id)
+        assert rec2 is not None
+        assert rec2.post_as == "maria"
+        assert rec2.action.payload["target"] == "pr"
+        assert rec2.action.payload["draft"] is False
+
+        # 2. Both approved pr.fix actions execute through the real actuator and send
+        #    Feishu confirmation DMs (one pushed to branch, one opened as a fix PR)!
+        await h.service.actuator.drain()
+        await h.settle()
+        confirm_titles = [
+            c["header"]["title"]["content"] for _, c in h.feishu.sent_user_cards
+        ]
+        assert any("修复已推送" in t for t in confirm_titles), confirm_titles
+        assert any("已创建修复 PR" in t for t in confirm_titles), confirm_titles
+
+        # 3. review finished with pending review.post -> buttons to post as me / service / reject!
+        rev_job = Job(
+            key="review:acme/widget#77:1",
+            playbook="review",
+            repo=REPO,
+            number=77,
+            status=JobStatus.DONE,
+            events=[{"payload": {"by": "maria"}}],
+        )
+        await h.store.upsert_job(rev_job)
+        rev_act = make_action(
+            ActionKind.REVIEW_POST,
+            REPO,
+            ReviewPostPayload(
+                body="Looks solid overall, one minor edge case.",
+                event="COMMENT",
+                recommendation="ready",
+                comments=[
+                    InlineComment(
+                        path="src/sched.py", line=12, body="Check empty list."
+                    )
+                ],
+            ),
+            number=77,
+            head_sha=pr.head_sha,
+            discriminator="rev-1",
+            draft_for="maria",
+            provenance=Provenance(job_id=rev_job.id, requested_by="maria"),
+        )
+        await h.store.add_action(
+            ActionRecord(action=rev_act, status=ActionStatus.PROPOSED)
+        )
+        rev_prop = Proposal(
+            action_id=rev_act.id,
+            repo=REPO,
+            state=ProposalState.PENDING,
+            requested_by="maria",
+        )
+        await h.store.add_proposal(rev_prop)
+        h.feishu.sent_user_cards.clear()
+        await h.emit(
+            Event(
+                kind=EventKind.JOB_FINISHED,
+                repo=REPO,
+                number=77,
+                payload={"job": rev_job.id, "playbook": "review", "status": "done"},
+            )
+        )
+        rev_card = h.feishu.sent_user_cards[0][1]
+        assert "1 条行内评论" in rev_card["elements"][0]["content"]
+        rev_btns = [
+            b["value"]
+            for el in rev_card["elements"]
+            if el.get("tag") == "action"
+            for b in el["actions"]
+        ]
+        svc_btn = next(
+            v
+            for v in rev_btns
+            if v.get("am_action") == "approve_proposal" and v.get("as_me") is False
+        )
+        res_rev = await _click(svc_btn)
+        assert res_rev["toast"]["type"] == "success", res_rev
+
+        # 4. Agent question card carries detail + clickable option buttons -> answering works!
+        q = AgentQuestion(
+            id="q_test_perm",
+            kind=QuestionKind.PERMISSION,
+            title="Run pytest on tests/",
+            detail="uv run pytest tests/test_sched.py",
+            paths=["tests/test_sched.py"],
+            options=[
+                QuestionOption(id="opt_allow", label="Allow once", kind="allow"),
+                QuestionOption(id="opt_deny", label="Deny", kind="deny"),
+            ],
+            runtime="claude-code",
+            repo=REPO,
+            pr=77,
+            asked_for="maria",
+        )
+        await h.store.save_question(q)
+        h.feishu.sent_user_cards.clear()
+        await h.emit(
+            Event(
+                kind=EventKind.QUESTION_ASKED,
+                repo=REPO,
+                number=77,
+                payload={"id": q.id, "asked_for": "maria", "title": q.title},
+            )
+        )
+        q_card = h.feishu.sent_user_cards[0][1]
+        assert "uv run pytest tests/test_sched.py" in q_card["elements"][0]["content"]
+        q_btns = [
+            b["value"]
+            for el in q_card["elements"]
+            if el.get("tag") == "action"
+            for b in el["actions"]
+        ]
+        allow_btn = next(
+            v
+            for v in q_btns
+            if v.get("am_action") == "answer_question" and v.get("allow") is True
+        )
+        q_res = await _click(allow_btn)
+        assert q_res["toast"]["type"] == "success", q_res
+        answered = await h.store.get_question(q.id)
+        assert answered is not None and answered.answer is not None
+        assert answered.answer.allow is True
+        assert answered.answer.option_id == "opt_allow"
+
+        # 5. Clicking schedule_merge button from a CI notification arms the PR directly!
+        pr_ready = make_pr(
+            number=78,
+            title="Ready PR for merge schedule",
+            author="alice",
+            reviews=[
+                Review(
+                    id=2,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=h.clock.now(),
+                )
+            ],
+        )
+        h.forge.put_pr(pr_ready)
+        await h.store.save_snapshot(pr_ready)
+        sched_res = await _click(
+            {"am_action": "schedule_merge", "repo": REPO, "number": 78}
+        )
+        assert sched_res["toast"]["type"] == "success", sched_res
+        arm = await h.store.get_arm(REPO, 78)
+        assert arm is not None and arm.armed_by == "maria"
+    finally:
+        await h.close()

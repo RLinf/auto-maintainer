@@ -28,7 +28,7 @@ import logging
 from datetime import datetime
 from typing import Any, ClassVar, Literal
 
-from ..domain.actions import ActionKind, ActionStatus
+from ..domain.actions import ActionKind, ActionStatus, ProposalState
 from ..domain.ci_notify import (
     ci_notify_key,
     is_flaky_or_retry_merge_alert,
@@ -40,12 +40,18 @@ from ..domain.feishu_prefs import (
     FeishuUserPrefs,
     allows_notification,
     build_proactive_card,
+    ci_action_buttons,
     feishu_chat_url,
     feishu_mention,
     feishu_pr_url,
     feishu_user_prefs_key,
+    merge_problem_buttons,
     parse_feishu_user_prefs,
     pref_is_zh,
+    proposal_action_buttons,
+    question_action_buttons,
+    self_improve_deploy_buttons,
+    self_improve_pr_buttons,
 )
 from ..domain.ports import Store
 from ..domain.records import JobStatus
@@ -299,6 +305,83 @@ async def _send_to_users(
     return sent_to
 
 
+_JOB_EXPECTED_KINDS: dict[str, frozenset[str]] = {
+    "fix": frozenset({str(ActionKind.PR_FIX)}),
+    "fix_ci": frozenset({str(ActionKind.PR_FIX), str(ActionKind.CODE_UPDATE)}),
+    "merge_base": frozenset({str(ActionKind.PR_FIX), str(ActionKind.CODE_UPDATE)}),
+    "review": frozenset({str(ActionKind.REVIEW_POST), str(ActionKind.REVIEW_UPDATE)}),
+    "followup": frozenset({str(ActionKind.REVIEW_POST), str(ActionKind.REVIEW_UPDATE)}),
+}
+
+
+async def _find_job_proposal(
+    ctx: PlaybookContext, job: Any
+) -> tuple[Any | None, Any | None]:
+    """Find the newest pending ``(Proposal, ActionRecord)`` created by ``job``."""
+    proposals = await ctx.store.list_proposals(
+        state=ProposalState.PENDING, repo=job.repo or None
+    )
+    if not proposals:
+        return None, None
+    expected = _JOB_EXPECTED_KINDS.get(str(job.playbook or ""), frozenset())
+    fallback: tuple[Any, Any] | None = None
+    for prop in sorted(proposals, key=lambda p: p.created_at, reverse=True):
+        rec = await ctx.store.get_action(prop.action_id)
+        if rec is None:
+            continue
+        if rec.action.provenance.job_id == job.id:
+            return prop, rec
+        if (
+            fallback is None
+            and expected
+            and str(rec.action.kind) in expected
+            and rec.action.number == job.number
+        ):
+            fallback = (prop, rec)
+    return fallback if fallback is not None else (None, None)
+
+
+def _format_job_result_summary(pb: str, res_dict: dict[str, Any], *, zh: bool) -> str:
+    """Concise, secret-redacted summary for non-proposal job completions."""
+    if not res_dict:
+        return ""
+    if pb == "ci_root_cause":
+        raw_causes = res_dict.get("causes") or res_dict.get("diagnoses")
+        if isinstance(raw_causes, list) and raw_causes:
+            lines: list[str] = []
+            for item in raw_causes[:4]:
+                if isinstance(item, dict):
+                    chk = str(item.get("check") or item.get("name") or "").strip()
+                    origin = str(
+                        item.get("origin") or item.get("category") or ""
+                    ).strip()
+                    cause = str(
+                        item.get("cause") or item.get("explanation") or ""
+                    ).strip()
+                    txt, _ = redact_secrets(cause[:160])
+                    tag = f"[{origin}] " if origin else ""
+                    lines.append(f"- {tag}**{chk}**: {txt}" if chk else f"- {tag}{txt}")
+            if lines:
+                hdr = "**CI 诊断结论：**\n" if zh else "**CI Diagnosis:**\n"
+                return hdr + "\n".join(lines)
+        for key in ("summary", "explanation", "cause"):
+            val = str(res_dict.get(key) or "").strip()
+            if val:
+                txt, _ = redact_secrets(val[:320])
+                return f"**{'诊断结论' if zh else 'Diagnosis'}：** {txt}"
+    if pb == "reproduce":
+        verdict = str(res_dict.get("verdict") or res_dict.get("outcome") or "").strip()
+        summary = str(res_dict.get("summary") or "").strip()
+        parts: list[str] = []
+        if verdict:
+            parts.append(f"**{'复现结论' if zh else 'Verdict'}：** `{verdict}`")
+        if summary:
+            txt, _ = redact_secrets(summary[:320])
+            parts.append(f"**{'摘要' if zh else 'Summary'}：** {txt}")
+        return "\n".join(parts)
+    return ""
+
+
 def _job_requesters(job: Any) -> list[str]:
     out: list[str] = []
     for ev in reversed(job.events or []):
@@ -335,8 +418,10 @@ class FeishuProactiveNotify(Playbook):
             kind = str(event.payload.get("kind") or "")
             return kind in (
                 str(ActionKind.CODE_PR),
+                str(ActionKind.CODE_UPDATE),
                 str(ActionKind.CODE_MERGE),
                 str(ActionKind.SERVICE_DEPLOY),
+                str(ActionKind.PR_FIX),
                 str(ActionKind.PR_MERGE),
                 str(ActionKind.NOTIFY),
             )
@@ -492,6 +577,9 @@ class FeishuProactiveNotify(Playbook):
             if not ok
             else ("", False)
         )
+        pending_prop, pending_rec = (
+            await _find_job_proposal(ctx, job) if ok else (None, None)
+        )
 
         def _build_review(_lg: str, zh: bool) -> dict[str, Any]:
             label = (
@@ -508,36 +596,158 @@ class FeishuProactiveNotify(Playbook):
                 who = feishu_mention(author_oid, f"@{pr_author}")
                 author_md = f" · 作者 {who}" if zh else f" · by {who}"
             if ok:
-                if zh:
-                    md = (
+                card_actions: list[dict[str, Any]] = []
+                detail_lines: list[str] = []
+                if pending_prop is not None and pending_rec is not None:
+                    p_kind = str(pending_rec.action.kind)
+                    p_pay = pending_rec.action.payload or {}
+                    has_num = pending_rec.action.number is not None
+                    card_actions = proposal_action_buttons(
+                        pending_prop.id,
+                        p_kind,
+                        p_pay,
+                        has_pr_number=has_num,
+                        zh=zh,
+                    )
+                    if p_kind in (str(ActionKind.PR_FIX), str(ActionKind.CODE_UPDATE)):
+                        fix_title, _ = redact_secrets(
+                            str(p_pay.get("title") or "").strip()
+                        )
+                        files = [
+                            str(f).strip()
+                            for f in (p_pay.get("files") or [])
+                            if str(f).strip()
+                        ]
+                        fix_body, _ = redact_secrets(
+                            str(p_pay.get("body") or "").strip()
+                        )
+                        if fix_title:
+                            detail_lines.append(
+                                f"**{'修复标题' if zh else 'Fix title'}：** {fix_title[:120]}"
+                            )
+                        if files:
+                            shown = ", ".join(f"`{f}`" for f in files[:6])
+                            extra = (
+                                f" 等 {len(files)} 个文件"
+                                if len(files) > 6 and zh
+                                else f" (+{len(files) - 6} more)"
+                                if len(files) > 6
+                                else ""
+                            )
+                            detail_lines.append(
+                                f"**{'改动文件' if zh else 'Changed files'}：** {shown}{extra}"
+                            )
+                        if fix_body:
+                            excerpt = fix_body.splitlines()[0][:240]
+                            detail_lines.append(
+                                f"**{'摘要' if zh else 'Summary'}：** {excerpt}"
+                            )
+                        if p_kind == str(ActionKind.PR_FIX):
+                            if has_num:
+                                hint = (
+                                    f"💬 提案 `{pending_prop.id}` · 点击下方按钮直接以你的身份推送到 PR 分支或开修复 PR，也可回复：`推分支 {pending_prop.id}` / `开PR {pending_prop.id}` / `拒绝 {pending_prop.id}`"
+                                    if zh
+                                    else f"💬 Proposal `{pending_prop.id}` · Click below to push to the PR branch or open a fix PR as yourself, or reply: `push branch {pending_prop.id}` / `open pr {pending_prop.id}` / `reject {pending_prop.id}`"
+                                )
+                            else:
+                                hint = (
+                                    f"💬 提案 `{pending_prop.id}` · 点击下方按钮以你的身份开 PR 或草稿 PR，也可回复：`开PR {pending_prop.id}` / `开草稿PR {pending_prop.id}` / `拒绝 {pending_prop.id}`"
+                                    if zh
+                                    else f"💬 Proposal `{pending_prop.id}` · Click below to open a PR or draft PR as yourself, or reply: `open pr {pending_prop.id}` / `open draft {pending_prop.id}` / `reject {pending_prop.id}`"
+                                )
+                        else:
+                            hint = (
+                                f"💬 提案 `{pending_prop.id}` · 点击下方按钮批准并推送更新，也可回复：`批准 {pending_prop.id}` / `拒绝 {pending_prop.id}`"
+                                if zh
+                                else f"💬 Proposal `{pending_prop.id}` · Click below to approve & push, or reply: `approve {pending_prop.id}` / `reject {pending_prop.id}`"
+                            )
+                        detail_lines.append(hint)
+                    elif p_kind in (
+                        str(ActionKind.REVIEW_POST),
+                        str(ActionKind.REVIEW_UPDATE),
+                    ):
+                        rec_verdict = str(p_pay.get("recommendation") or "").strip()
+                        ev_type = str(p_pay.get("event") or "").strip()
+                        n_inline = len(p_pay.get("comments") or [])
+                        rev_body, _ = redact_secrets(
+                            str(p_pay.get("body") or "").strip()
+                        )
+                        meta: list[str] = []
+                        if rec_verdict:
+                            meta.append(f"`{rec_verdict}`")
+                        if ev_type:
+                            meta.append(f"`{ev_type}`")
+                        if n_inline:
+                            meta.append(
+                                f"{n_inline} 条行内评论"
+                                if zh
+                                else f"{n_inline} inline comment(s)"
+                            )
+                        if meta:
+                            detail_lines.append(
+                                f"**{'评审概览' if zh else 'Review summary'}：** {' · '.join(meta)}"
+                            )
+                        if rev_body:
+                            first_line = next(
+                                (
+                                    ln.strip()
+                                    for ln in rev_body.splitlines()
+                                    if ln.strip()
+                                ),
+                                "",
+                            )[:240]
+                            if first_line:
+                                detail_lines.append(f"> {first_line}")
+                        hint = (
+                            f"💬 提案 `{pending_prop.id}` · 点击下方按钮直接发布，也可回复：`以我发布 {pending_prop.id}` / `以服务发布 {pending_prop.id}` / `拒绝 {pending_prop.id}`"
+                            if zh
+                            else f"💬 Proposal `{pending_prop.id}` · Click below to publish, or reply: `post as me {pending_prop.id}` / `post as service {pending_prop.id}` / `reject {pending_prop.id}`"
+                        )
+                        detail_lines.append(hint)
+                    else:
+                        detail_lines.append(
+                            f"💬 待审批提案 `{pending_prop.id}`（`{p_kind}`）· 可直接点击下方按钮或回复 `批准 {pending_prop.id}` / `拒绝 {pending_prop.id}`"
+                            if zh
+                            else f"💬 Pending proposal `{pending_prop.id}` (`{p_kind}`) · Click below or reply `approve {pending_prop.id}` / `reject {pending_prop.id}`"
+                        )
+                else:
+                    summary_md = _format_job_result_summary(pb, res_dict, zh=zh)
+                    if summary_md:
+                        detail_lines.append(summary_md)
+                    if pb == "ci_root_cause" and job.repo and job.number is not None:
+                        card_actions = ci_action_buttons(
+                            job.repo, job.number, "failed", zh=zh
+                        )
+                    if not detail_lines:
+                        detail_lines.append(
+                            "评审草稿或结果已就绪，可前往 PR 页面查看并确认发布。"
+                            if zh
+                            else "The draft or result is ready to inspect on the PR page."
+                        )
+
+                header_line = (
+                    (
                         f"**{label}** 已完成：{ref_md}"
-                        + (f" — {pr_title[:80]}" if pr_title else "")
-                        + author_md
-                        + "\n\n评审草稿或结果已就绪，可前往 PR 页面查看并确认发布。"
+                        if zh
+                        else f"**{label}** finished for {ref_md}"
                     )
-                    return build_proactive_card(
-                        title=f"✅ {label}完成 · {ref}".strip(" ·"),
-                        markdown=md,
-                        template="green",
-                        link_url=pr_link,
-                        link_label="查看 PR 与草稿",
-                        secondary_url=inbox_link,
-                        secondary_label="前往审批页",
-                    )
-                md = (
-                    f"**{label}** finished for {ref_md}"
                     + (f" — {pr_title[:80]}" if pr_title else "")
                     + author_md
-                    + "\n\nThe draft or result is ready to inspect on the PR page."
                 )
+                md = header_line + "\n\n" + "\n".join(detail_lines)
                 return build_proactive_card(
-                    title=f"✅ {label} done · {ref}".strip(" ·"),
+                    title=(
+                        f"✅ {label}完成 · {ref}".strip(" ·")
+                        if zh
+                        else f"✅ {label} done · {ref}".strip(" ·")
+                    ),
                     markdown=md,
                     template="green",
                     link_url=pr_link,
-                    link_label="Open PR",
+                    link_label="查看 PR 与草稿" if zh else "Open PR",
                     secondary_url=inbox_link,
-                    secondary_label="Open Approvals",
+                    secondary_label="前往审批页" if zh else "Open Approvals",
+                    actions=card_actions or None,
                 )
             if zh:
                 md = (
@@ -641,6 +851,9 @@ class FeishuProactiveNotify(Playbook):
                 if requested_by
                 else ""
             )
+            pr_num_int = (
+                _to_int(raw_ref.get("pr")) if isinstance(raw_ref, dict) else None
+            )
 
             def _build_pr(
                 _lg: str, zh: bool, *, for_group: bool = False
@@ -651,6 +864,7 @@ class FeishuProactiveNotify(Playbook):
                     who_line = (
                         f"**发起人：** {who}" if zh else f"**Requested by:** {who}"
                     )
+                btns = self_improve_pr_buttons(pr_num_int, zh=zh)
                 if zh:
                     lines = [
                         f"自我改进已通过全部检查并成功开启 PR：**{title or ref_label or '新 PR'}**"
@@ -671,6 +885,7 @@ class FeishuProactiveNotify(Playbook):
                         link_label="打开 GitHub PR" if pr_url else "前往服务页",
                         secondary_url=service_url if pr_url else "",
                         secondary_label="前往服务页合并 / 部署" if pr_url else "",
+                        actions=btns or None,
                     )
                 lines = [
                     f"Self-improvement passed all checks and opened a PR: **{title or ref_label or 'New PR'}**"
@@ -689,6 +904,7 @@ class FeishuProactiveNotify(Playbook):
                     link_label="Open GitHub PR" if pr_url else "Open Service",
                     secondary_url=service_url if pr_url else "",
                     secondary_label="Merge / Deploy on Service" if pr_url else "",
+                    actions=btns or None,
                 )
 
             sent = await _send_to_users(ctx, recipients, "self_improve", _build_pr)
@@ -699,9 +915,6 @@ class FeishuProactiveNotify(Playbook):
                     (rec.action.repo if rec else "")
                     or event.repo
                     or str(getattr(ctx.service, "code_repo", "") or "")
-                )
-                pr_num_int = (
-                    _to_int(raw_ref.get("pr")) if isinstance(raw_ref, dict) else None
                 )
                 if pr_num_int is not None:
                     items = await _load_si_group_records(ctx.store)
@@ -813,6 +1026,7 @@ class FeishuProactiveNotify(Playbook):
                     link_label="查看 PR" if entry_url else "前往服务页",
                     secondary_url=service_url if entry_url else "",
                     secondary_label="前往服务页部署" if entry_url else "",
+                    actions=self_improve_deploy_buttons(merge_sha, zh=True) or None,
                 )
             else:
                 lines = [
@@ -835,6 +1049,7 @@ class FeishuProactiveNotify(Playbook):
                     link_label="Open PR" if entry_url else "Open Service",
                     secondary_url=service_url if entry_url else "",
                     secondary_label="Deploy on Service" if entry_url else "",
+                    actions=self_improve_deploy_buttons(merge_sha, zh=False) or None,
                 )
             group_sent = await _send_group_card(ctx, group_cid, card)
             return PlaybookResult(
@@ -1011,6 +1226,199 @@ class FeishuProactiveNotify(Playbook):
                 await _save_si_group_records(ctx.store, items)
             return PlaybookResult(result={"group_chats": sent_chats})
 
+        if kind == str(ActionKind.PR_FIX):
+            recipients = []
+            if rec is not None:
+                for who in (
+                    rec.post_as,
+                    rec.action.provenance.requested_by,
+                    rec.action.draft_for,
+                ):
+                    if who:
+                        recipients.append(who)
+            if not recipients:
+                return PlaybookResult(result={"skipped": "no pr.fix recipients"})
+            repo = (rec.action.repo if rec else "") or event.repo or ""
+            num = (
+                rec.action.number
+                if (rec is not None and rec.action.number is not None)
+                else event.number
+            )
+            pushed = (
+                str(raw_ref.get("pushed") or "").strip()
+                if isinstance(raw_ref, dict)
+                else ""
+            )
+            sha = (
+                str(raw_ref.get("sha") or "").strip()
+                if isinstance(raw_ref, dict)
+                else ""
+            )
+            is_draft = (
+                bool(raw_ref.get("draft")) if isinstance(raw_ref, dict) else False
+            )
+            fix_title = (
+                str(rec.action.payload.get("title") or "").strip() if rec else ""
+            )
+            pr_link = (
+                feishu_pr_url(base_url, repo, num)
+                if (base_url and repo and num is not None)
+                else base_url
+            )
+            pr_ref = f"{repo}#{num}" if (repo and num is not None) else repo
+
+            def _build_fix_done(_lg: str, zh: bool) -> dict[str, Any]:
+                if pushed:
+                    if zh:
+                        lines = [
+                            f"修复已推送至分支 `{pushed}`"
+                            + (f"（提交 `{sha[:12]}`）" if sha else "")
+                            + "。"
+                        ]
+                        if fix_title:
+                            lines.append(f"**提交标题：** {fix_title[:120]}")
+                        return build_proactive_card(
+                            title=f"✅ 修复已推送 · {pr_ref}".strip(" ·"),
+                            markdown="\n".join(lines),
+                            template="green",
+                            link_url=pr_link,
+                            link_label="查看 PR",
+                        )
+                    lines = [
+                        f"Fix pushed to `{pushed}`"
+                        + (f" (commit `{sha[:12]}`)" if sha else "")
+                        + "."
+                    ]
+                    if fix_title:
+                        lines.append(f"**Commit:** {fix_title[:120]}")
+                    return build_proactive_card(
+                        title=f"✅ Fix Pushed · {pr_ref}".strip(" ·"),
+                        markdown="\n".join(lines),
+                        template="green",
+                        link_url=pr_link,
+                        link_label="Open PR",
+                    )
+                if zh:
+                    kind_word = "草稿修复 PR" if is_draft else "修复 PR"
+                    lines = [
+                        f"已成功创建{kind_word}：**{fix_title or ref_label or pr_ref}**"
+                    ]
+                    if pr_url:
+                        lines.append(f"**PR 链接：** {pr_url}")
+                    if sha:
+                        lines.append(f"**提交：** `{sha[:12]}`")
+                    return build_proactive_card(
+                        title=f"✅ 已创建{kind_word} · {pr_ref}".strip(" ·"),
+                        markdown="\n".join(lines),
+                        template="green",
+                        link_url=pr_url or pr_link,
+                        link_label="打开 GitHub PR" if pr_url else "查看 PR",
+                        secondary_url=pr_link if (pr_url and pr_link) else "",
+                        secondary_label="在控制台查看原 PR"
+                        if (pr_url and pr_link)
+                        else "",
+                    )
+                kind_word_en = "draft fix PR" if is_draft else "fix PR"
+                lines = [
+                    f"Opened {kind_word_en}: **{fix_title or ref_label or pr_ref}**"
+                ]
+                if pr_url:
+                    lines.append(f"**PR:** {pr_url}")
+                if sha:
+                    lines.append(f"**Commit:** `{sha[:12]}`")
+                return build_proactive_card(
+                    title=f"✅ Opened {kind_word_en} · {pr_ref}".strip(" ·"),
+                    markdown="\n".join(lines),
+                    template="green",
+                    link_url=pr_url or pr_link,
+                    link_label="Open GitHub PR" if pr_url else "Open PR",
+                    secondary_url=pr_link if (pr_url and pr_link) else "",
+                    secondary_label="View PR in Dashboard"
+                    if (pr_url and pr_link)
+                    else "",
+                )
+
+            sent = await _send_to_users(
+                ctx, recipients, "review_done", _build_fix_done, repo_hint=repo or None
+            )
+            return PlaybookResult(result={"sent": sent})
+
+        if kind == str(ActionKind.CODE_UPDATE):
+            recipients = []
+            if rec is not None:
+                for who in (
+                    rec.action.provenance.requested_by,
+                    rec.action.payload.get("approved_by"),
+                    rec.action.draft_for,
+                ):
+                    if who:
+                        recipients.append(str(who))
+            owner = str(getattr(ctx.service, "owner", "") or "").strip()
+            if owner:
+                recipients.append(owner)
+            repo = (rec.action.repo if rec else "") or event.repo or ""
+            num = (
+                rec.action.number
+                if (rec is not None and rec.action.number is not None)
+                else event.number
+            )
+            pushed = (
+                str(raw_ref.get("pushed") or "").strip()
+                if isinstance(raw_ref, dict)
+                else ""
+            )
+            sha = (
+                str(raw_ref.get("sha") or "").strip()
+                if isinstance(raw_ref, dict)
+                else ""
+            )
+            pr_link = (
+                feishu_pr_url(base_url, repo, num)
+                if (base_url and repo and num is not None)
+                else f"{base_url}/service"
+                if base_url
+                else ""
+            )
+            pr_ref = f"{repo}#{num}" if (repo and num is not None) else repo
+
+            def _build_code_upd(_lg: str, zh: bool) -> dict[str, Any]:
+                if zh:
+                    lines = [f"自改进分支更新已推送至 {pr_ref or '服务仓库'}。"]
+                    if pushed:
+                        lines.append(f"**目标分支：** `{pushed}`")
+                    if sha:
+                        lines.append(f"**提交：** `{sha[:12]}`")
+                    return build_proactive_card(
+                        title=f"✅ 自改进 PR 已更新 · #{num}"
+                        if num
+                        else "✅ 自改进 PR 已更新",
+                        markdown="\n".join(lines),
+                        template="green",
+                        link_url=pr_link,
+                        link_label="查看 PR / 服务页",
+                    )
+                lines = [
+                    f"Self-improvement branch updated for {pr_ref or 'code repo'}."
+                ]
+                if pushed:
+                    lines.append(f"**Branch:** `{pushed}`")
+                if sha:
+                    lines.append(f"**Commit:** `{sha[:12]}`")
+                return build_proactive_card(
+                    title=f"✅ Self-improvement PR Updated · #{num}"
+                    if num
+                    else "✅ Self-improvement PR Updated",
+                    markdown="\n".join(lines),
+                    template="green",
+                    link_url=pr_link,
+                    link_label="Open PR / Service",
+                )
+
+            sent = await _send_to_users(
+                ctx, recipients, "self_improve", _build_code_upd, repo_hint=repo or None
+            )
+            return PlaybookResult(result={"sent": sent})
+
         if kind == str(ActionKind.PR_MERGE):
             recipients = []
             if rec is not None:
@@ -1135,6 +1543,7 @@ class FeishuProactiveNotify(Playbook):
                     who = feishu_mention(sched_oid, f"@{scheduler}")
                     people.append(f"调度人 {who}" if zh else f"Scheduled by {who}")
                 who_line = (" · ".join(people) + "\n") if people else ""
+                btns = merge_problem_buttons(repo, number, zh=zh)
                 if zh:
                     md = (
                         f"**{kind_zh}：** {pr_md}"
@@ -1149,6 +1558,7 @@ class FeishuProactiveNotify(Playbook):
                         link_label="查看 PR" if pr_link else "打开合并调度",
                         secondary_url=merge_link if pr_link else "",
                         secondary_label="合并调度队列" if pr_link else "",
+                        actions=btns or None,
                     )
                 md = (
                     f"**{kind_en}:** {pr_md}"
@@ -1163,6 +1573,7 @@ class FeishuProactiveNotify(Playbook):
                     link_label="Open PR" if pr_link else "Open Merge Schedule",
                     secondary_url=merge_link if pr_link else "",
                     secondary_label="Merge Schedule" if pr_link else "",
+                    actions=btns or None,
                 )
 
             sent = await _send_to_users(
@@ -1365,8 +1776,34 @@ class FeishuProactiveNotify(Playbook):
     async def _on_question_asked(
         self, ctx: PlaybookContext, event: Event, base_url: str
     ) -> PlaybookResult:
-        asked_for = str(event.payload.get("asked_for") or "").strip()
-        title = str(event.payload.get("title") or "").strip()
+        qid = str(event.payload.get("id") or "").strip()
+        question = await ctx.store.get_question(qid) if qid else None
+        asked_for = str(
+            event.payload.get("asked_for")
+            or (question.asked_for if question is not None else "")
+            or ""
+        ).strip()
+        title = str(
+            event.payload.get("title")
+            or (question.title if question is not None else "")
+            or ""
+        ).strip()
+        q_kind = str(
+            (question.kind.value if question is not None else "")
+            or event.payload.get("kind")
+            or "permission"
+        ).strip()
+        detail_txt = ""
+        paths: list[str] = []
+        raw_options: list[dict[str, Any]] = []
+        raw_inputs: list[dict[str, Any]] = []
+        if question is not None:
+            if question.detail:
+                detail_txt, _ = redact_secrets(question.detail.strip())
+            paths = list(question.paths or [])[:4]
+            raw_options = [o.model_dump(mode="json") for o in (question.options or [])]
+            raw_inputs = [iq.model_dump(mode="json") for iq in (question.inputs or [])]
+
         recipients: list[str] = [asked_for] if asked_for else []
         if not recipients and event.repo and ctx.governance is not None:
             recipients = sorted(await ctx.governance.maintainers_of(event.repo))
@@ -1388,24 +1825,50 @@ class FeishuProactiveNotify(Playbook):
         ref_md = f"[{ref}]({pr_link})" if pr_link else f"**{ref}**"
 
         def _build_q(_lg: str, zh: bool) -> dict[str, Any]:
-            if zh:
-                return build_proactive_card(
-                    title=f"❓ 智能体等待你的回复 · {ref}",
-                    markdown=f"**对象：** {ref_md}\n**问题：** {title or '智能体正在等待你的确认'}\n\n请前往「智能体提问」回复，回复后任务将继续执行。",
-                    template="orange",
-                    link_url=q_link,
-                    link_label="前往回复问题",
-                    secondary_url=pr_link,
-                    secondary_label="查看 PR" if pr_link else "",
+            btns = question_action_buttons(qid, q_kind, raw_options, raw_inputs, zh=zh)
+            lines: list[str] = [
+                f"**{'对象' if zh else 'Target'}：** {ref_md}",
+                f"**{'问题' if zh else 'Question'}：** {title or ('智能体正在等待你的确认' if zh else 'An agent is waiting for your answer.')}",
+            ]
+            if detail_txt:
+                lines.append(f"**{'详情' if zh else 'Detail'}：** `{detail_txt[:300]}`")
+            if paths:
+                lines.append(
+                    f"**{'涉及路径' if zh else 'Paths'}：** "
+                    + ", ".join(f"`{p}`" for p in paths)
+                )
+            if qid:
+                if btns:
+                    lines.append(
+                        f"\n💬 问题 `{qid}` · 可直接点击下方按钮响应，或回复：`允许 {qid}` / `拒绝 {qid}`"
+                        if zh
+                        else f"\n💬 Question `{qid}` · Click a button below or reply: `allow {qid}` / `deny {qid}`"
+                    )
+                else:
+                    lines.append(
+                        f"\n💬 问题 `{qid}` · 请回复 `回答 {qid} <你的回答>` 或前往「智能体提问」回复，回复后任务将继续执行。"
+                        if zh
+                        else f"\n💬 Question `{qid}` · Reply `answer {qid} <response>` or answer on the Questions page so the job can continue."
+                    )
+            else:
+                lines.append(
+                    "\n请前往「智能体提问」回复，回复后任务将继续执行。"
+                    if zh
+                    else "\nAnswer on the Questions page so the job can continue."
                 )
             return build_proactive_card(
-                title=f"❓ Agent Question Waiting · {ref}",
-                markdown=f"**Target:** {ref_md}\n**Question:** {title or 'An agent is waiting for your answer.'}\n\nAnswer on the Questions page so the job can continue.",
+                title=(
+                    f"❓ 智能体等待你的回复 · {ref}"
+                    if zh
+                    else f"❓ Agent Question Waiting · {ref}"
+                ),
+                markdown="\n".join(lines),
                 template="orange",
                 link_url=q_link,
-                link_label="Answer Question",
+                link_label="前往回复问题" if zh else "Answer Question",
                 secondary_url=pr_link,
-                secondary_label="Open PR" if pr_link else "",
+                secondary_label=("查看 PR" if zh else "Open PR") if pr_link else "",
+                actions=btns or None,
             )
 
         sent = await _send_to_users(

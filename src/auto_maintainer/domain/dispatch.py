@@ -1432,13 +1432,29 @@ def build_feishu_assignment_card(
         if dashboard_url:
             lines.append(f"[Open {prefix} in Dashboard]({dashboard_url})")
         header_title = f"Task Dispatched · {prefix} #{number}"
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": "\n".join(lines)}]
+    if kind == "pr" and repo and number > 0:
+        from .feishu_prefs import feishu_button
+
+        elements.append(
+            {
+                "tag": "action",
+                "actions": [
+                    feishu_button(
+                        "👀 启动智能体评审" if zh else "👀 Start agent review",
+                        {"am_action": "start_review", "repo": repo, "number": number},
+                        kind="primary",
+                    )
+                ],
+            }
+        )
     return {
         "config": {"wide_screen_mode": True},
         "header": {
             "title": {"tag": "plain_text", "content": header_title},
             "template": "indigo",
         },
-        "elements": [{"tag": "markdown", "content": "\n".join(lines)}],
+        "elements": elements,
     }
 
 

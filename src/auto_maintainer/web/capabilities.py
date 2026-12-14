@@ -571,9 +571,11 @@ async def execute_api_call(
                 ),
             )
 
-    # Normalize invalid as_me=True on service-only proposal kinds (e.g. code.update,
-    # label.apply, ci.rerun_failed) so agents never hit 409 when approving them.
-    if m == "POST" and body_dict.get("as_me") is True:
+    # Normalize proposal approval calls:
+    # 1. Strip invalid as_me=True on service-only kinds (e.g. code.update, label.apply).
+    # 2. Merge partial payload overrides (e.g. {"target": "branch"} or {"draft": True}
+    #    on pr.fix) onto the existing action payload so callers never need to resend full diffs.
+    if m == "POST":
         segs = [s for s in urlsplit(raw_path).path.split("/") if s]
         if (
             len(segs) == 4
@@ -584,8 +586,17 @@ async def execute_api_call(
             prop = await service.store.get_proposal(segs[2])
             if prop is not None:
                 rec = await service.store.get_action(prop.action_id)
-                if rec is not None and rec.action.kind not in _POST_AS_SUPPORTED_KINDS:
-                    body_dict["as_me"] = False
+                if rec is not None:
+                    if (
+                        body_dict.get("as_me") is True
+                        and rec.action.kind not in _POST_AS_SUPPORTED_KINDS
+                    ):
+                        body_dict["as_me"] = False
+                    if isinstance(body_dict.get("payload"), dict):
+                        body_dict["payload"] = {
+                            **(rec.action.payload or {}),
+                            **body_dict["payload"],
+                        }
 
     cookie = app.state.sessions.session_for(User(login=user.login))
     csrf = secrets.token_urlsafe(24)

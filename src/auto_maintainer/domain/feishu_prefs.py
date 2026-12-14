@@ -369,6 +369,432 @@ def allows_notification(
     return bool(mapping.get(category, True))
 
 
+def feishu_button(
+    label: str,
+    value: dict[str, Any],
+    *,
+    kind: Literal["primary", "default", "danger"] = "default",
+) -> dict[str, Any]:
+    """Build one Feishu Interactive Card button carrying a structured callback value."""
+    return {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": label[:40]},
+        "type": kind,
+        "value": value,
+    }
+
+
+def proposal_action_buttons(
+    proposal_id: str,
+    action_kind: str,
+    payload: Mapping[str, Any] | None = None,
+    *,
+    has_pr_number: bool = True,
+    zh: bool = True,
+) -> list[dict[str, Any]]:
+    """Build Feishu interactive buttons matching the Web UI controls for a pending proposal."""
+    pid = (proposal_id or "").strip()
+    if not pid:
+        return []
+    p = payload if isinstance(payload, Mapping) else {}
+    kind = str(action_kind or "")
+    btns: list[dict[str, Any]] = []
+
+    if kind == "pr.fix":
+        if has_pr_number:
+            btns.append(
+                feishu_button(
+                    "🚀 以我身份推到分支" if zh else "🚀 Push to branch as me",
+                    {
+                        "am_action": "approve_proposal",
+                        "proposal_id": pid,
+                        "as_me": True,
+                        "target": "branch",
+                    },
+                    kind="primary",
+                )
+            )
+            btns.append(
+                feishu_button(
+                    "🔀 以我身份开修复 PR" if zh else "🔀 Open fix PR as me",
+                    {
+                        "am_action": "approve_proposal",
+                        "proposal_id": pid,
+                        "as_me": True,
+                        "target": "pr",
+                        "draft": False,
+                    },
+                    kind="default",
+                )
+            )
+        else:
+            btns.append(
+                feishu_button(
+                    "🚀 以我身份开 PR" if zh else "🚀 Open PR as me",
+                    {
+                        "am_action": "approve_proposal",
+                        "proposal_id": pid,
+                        "as_me": True,
+                        "target": "pr",
+                        "draft": False,
+                    },
+                    kind="primary",
+                )
+            )
+            btns.append(
+                feishu_button(
+                    "📝 以我身份开草稿 PR" if zh else "📝 Open draft PR as me",
+                    {
+                        "am_action": "approve_proposal",
+                        "proposal_id": pid,
+                        "as_me": True,
+                        "target": "pr",
+                        "draft": True,
+                    },
+                    kind="default",
+                )
+            )
+    elif kind == "code.update":
+        btns.append(
+            feishu_button(
+                "🚀 批准并推送更新" if zh else "🚀 Approve & push update",
+                {
+                    "am_action": "approve_proposal",
+                    "proposal_id": pid,
+                    "as_me": False,
+                },
+                kind="primary",
+            )
+        )
+    elif kind == "review.post":
+        btns.append(
+            feishu_button(
+                "✍️ 以我身份发布" if zh else "✍️ Post as me",
+                {
+                    "am_action": "approve_proposal",
+                    "proposal_id": pid,
+                    "as_me": True,
+                },
+                kind="primary",
+            )
+        )
+        btns.append(
+            feishu_button(
+                "🤖 以服务身份发布" if zh else "🤖 Post as service",
+                {
+                    "am_action": "approve_proposal",
+                    "proposal_id": pid,
+                    "as_me": False,
+                },
+                kind="default",
+            )
+        )
+    elif kind == "review.update":
+        has_author = bool(str(p.get("author") or "").strip())
+        btns.append(
+            feishu_button(
+                ("✍️ 以我身份更新评审" if has_author else "🤖 更新评审")
+                if zh
+                else ("✍️ Update review as me" if has_author else "🤖 Update review"),
+                {
+                    "am_action": "approve_proposal",
+                    "proposal_id": pid,
+                    "as_me": has_author,
+                },
+                kind="primary",
+            )
+        )
+    elif kind in (
+        "pr.approve",
+        "pr.edit",
+        "issue.edit",
+        "ci.approve_run",
+        "thread.resolve",
+    ):
+        btns.append(
+            feishu_button(
+                "✅ 以我身份批准执行" if zh else "✅ Approve as me",
+                {
+                    "am_action": "approve_proposal",
+                    "proposal_id": pid,
+                    "as_me": True,
+                },
+                kind="primary",
+            )
+        )
+    elif kind in ("issue.comment", "issue.label", "pr.update_branch"):
+        btns.append(
+            feishu_button(
+                "✍️ 以我身份执行" if zh else "✍️ Run as me",
+                {
+                    "am_action": "approve_proposal",
+                    "proposal_id": pid,
+                    "as_me": True,
+                },
+                kind="primary",
+            )
+        )
+        btns.append(
+            feishu_button(
+                "🤖 以服务身份执行" if zh else "🤖 Run as service",
+                {
+                    "am_action": "approve_proposal",
+                    "proposal_id": pid,
+                    "as_me": False,
+                },
+                kind="default",
+            )
+        )
+    else:
+        btns.append(
+            feishu_button(
+                "✅ 批准执行" if zh else "✅ Approve",
+                {
+                    "am_action": "approve_proposal",
+                    "proposal_id": pid,
+                    "as_me": False,
+                },
+                kind="primary",
+            )
+        )
+
+    btns.append(
+        feishu_button(
+            "拒绝" if zh else "Reject",
+            {"am_action": "reject_proposal", "proposal_id": pid},
+            kind="danger",
+        )
+    )
+    return btns
+
+
+def memory_change_buttons(change_id: str, *, zh: bool = True) -> list[dict[str, Any]]:
+    """Interactive approve/reject buttons for an open MemoryChange."""
+    cid = (change_id or "").strip()
+    if not cid:
+        return []
+    return [
+        feishu_button(
+            "✅ 批准变更" if zh else "✅ Approve change",
+            {"am_action": "approve_memory_change", "change_id": cid},
+            kind="primary",
+        ),
+        feishu_button(
+            "拒绝" if zh else "Reject",
+            {"am_action": "reject_memory_change", "change_id": cid},
+            kind="danger",
+        ),
+    ]
+
+
+def question_action_buttons(
+    question_id: str,
+    kind: str,
+    options: list[Mapping[str, Any]] | None = None,
+    inputs: list[Mapping[str, Any]] | None = None,
+    *,
+    zh: bool = True,
+) -> list[dict[str, Any]]:
+    """Interactive answer buttons for a pending AgentQuestion (permission or single-select input)."""
+    qid = (question_id or "").strip()
+    if not qid:
+        return []
+    btns: list[dict[str, Any]] = []
+    if kind == "permission":
+        if options:
+            for opt in options[:4]:
+                oid = str(opt.get("id") or "").strip()
+                label = str(opt.get("label") or oid).strip()
+                okind = str(opt.get("kind") or "deny").strip()
+                allow = okind in ("allow", "allow_session")
+                bkind: Literal["primary", "default", "danger"] = (
+                    "primary"
+                    if okind == "allow"
+                    else "default"
+                    if okind == "allow_session"
+                    else "danger"
+                )
+                btns.append(
+                    feishu_button(
+                        label,
+                        {
+                            "am_action": "answer_question",
+                            "question_id": qid,
+                            "allow": allow,
+                            "option_id": oid,
+                        },
+                        kind=bkind,
+                    )
+                )
+        else:
+            btns.append(
+                feishu_button(
+                    "✅ 允许" if zh else "✅ Allow",
+                    {
+                        "am_action": "answer_question",
+                        "question_id": qid,
+                        "allow": True,
+                    },
+                    kind="primary",
+                )
+            )
+            btns.append(
+                feishu_button(
+                    "❌ 拒绝" if zh else "❌ Deny",
+                    {
+                        "am_action": "answer_question",
+                        "question_id": qid,
+                        "allow": False,
+                    },
+                    kind="danger",
+                )
+            )
+    elif kind == "input" and inputs and len(inputs) == 1:
+        q0 = inputs[0]
+        iq_id = str(q0.get("id") or "").strip()
+        q_opts = [str(o).strip() for o in (q0.get("options") or []) if str(o).strip()]
+        if iq_id and 1 <= len(q_opts) <= 4:
+            for idx, choice in enumerate(q_opts):
+                btns.append(
+                    feishu_button(
+                        choice,
+                        {
+                            "am_action": "answer_question",
+                            "question_id": qid,
+                            "allow": True,
+                            "answers": {iq_id: [choice]},
+                        },
+                        kind="primary" if idx == 0 else "default",
+                    )
+                )
+    return btns
+
+
+def ci_action_buttons(
+    repo: str,
+    number: int,
+    kind: Literal["gated", "schedulable", "approval", "failed"],
+    *,
+    ci_state: str = "",
+    zh: bool = True,
+) -> list[dict[str, Any]]:
+    """Interactive buttons for proactive CI actionable / failure cards."""
+    if not repo or number <= 0:
+        return []
+    if kind == "failed":
+        return [
+            feishu_button(
+                "🔄 重跑失败 CI" if zh else "🔄 Rerun failed CI",
+                {"am_action": "run_ci", "repo": repo, "number": number},
+                kind="primary",
+            ),
+            feishu_button(
+                "🛠️ 智能体修复 CI" if zh else "🛠️ Fix CI with agent",
+                {"am_action": "fix_ci", "repo": repo, "number": number},
+                kind="default",
+            ),
+            feishu_button(
+                "🔍 诊断 CI" if zh else "🔍 Diagnose CI",
+                {"am_action": "diagnose_ci", "repo": repo, "number": number},
+                kind="default",
+            ),
+        ]
+    if kind == "approval":
+        return [
+            feishu_button(
+                "✅ 以我身份批准 CI" if zh else "✅ Approve CI as me",
+                {"am_action": "run_ci", "repo": repo, "number": number},
+                kind="primary",
+            ),
+            feishu_button(
+                "🚀 加入合并队列" if zh else "🚀 Schedule merge",
+                {"am_action": "schedule_merge", "repo": repo, "number": number},
+                kind="default",
+            ),
+        ]
+    if kind == "schedulable" and ci_state == "passed":
+        return [
+            feishu_button(
+                "🚀 加入合并队列" if zh else "🚀 Schedule merge",
+                {"am_action": "schedule_merge", "repo": repo, "number": number},
+                kind="primary",
+            ),
+        ]
+    return [
+        feishu_button(
+            "🚀 加入合并队列" if zh else "🚀 Schedule merge",
+            {"am_action": "schedule_merge", "repo": repo, "number": number},
+            kind="primary",
+        ),
+        feishu_button(
+            "▶️ 运行 CI" if zh else "▶️ Run CI",
+            {"am_action": "run_ci", "repo": repo, "number": number},
+            kind="default",
+        ),
+    ]
+
+
+def merge_problem_buttons(
+    repo: str, number: int, *, zh: bool = True
+) -> list[dict[str, Any]]:
+    """Interactive buttons for merge-schedule failure/stalled/blocked alert cards."""
+    if not repo or number <= 0:
+        return []
+    return [
+        feishu_button(
+            "🔄 重试调度" if zh else "🔄 Retry schedule",
+            {"am_action": "merge_retry", "repo": repo, "number": number},
+            kind="primary",
+        ),
+        feishu_button(
+            "⚡ 标记 Flaky 并重跑" if zh else "⚡ Mark flaky & retry",
+            {"am_action": "merge_flaky", "repo": repo, "number": number},
+            kind="default",
+        ),
+        feishu_button(
+            "🛠️ 智能体修复 CI" if zh else "🛠️ Fix CI with agent",
+            {"am_action": "fix_ci", "repo": repo, "number": number},
+            kind="default",
+        ),
+        feishu_button(
+            "移出队列" if zh else "Unschedule",
+            {"am_action": "merge_unschedule", "repo": repo, "number": number},
+            kind="danger",
+        ),
+    ]
+
+
+def self_improve_pr_buttons(
+    pr_number: int | None, *, zh: bool = True
+) -> list[dict[str, Any]]:
+    """Interactive merge button for a self-improvement PR opened notification."""
+    if not pr_number or pr_number <= 0:
+        return []
+    return [
+        feishu_button(
+            "🔀 合并自改进 PR" if zh else "🔀 Merge self-improve PR",
+            {"am_action": "code_merge", "number": pr_number},
+            kind="primary",
+        ),
+    ]
+
+
+def self_improve_deploy_buttons(
+    merge_sha: str, *, zh: bool = True
+) -> list[dict[str, Any]]:
+    """Interactive deploy button for a merged self-improvement PR notification."""
+    sha = (merge_sha or "").strip()
+    if len(sha) < 7:
+        return []
+    return [
+        feishu_button(
+            "🚀 立即部署上线" if zh else "🚀 Deploy now",
+            {"am_action": "service_deploy", "sha": sha},
+            kind="primary",
+        ),
+    ]
+
+
 def build_proactive_card(
     *,
     title: str,
@@ -378,6 +804,7 @@ def build_proactive_card(
     link_label: str = "",
     secondary_url: str = "",
     secondary_label: str = "",
+    actions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a crisp, consistent Feishu Interactive Card for proactive alerts."""
     parts = [markdown.strip()] if markdown.strip() else []
@@ -388,13 +815,18 @@ def build_proactive_card(
         links.append(f"[{secondary_label}]({secondary_url})")
     if links:
         parts.append(" · ".join(links))
+    elements: list[dict[str, Any]] = [
+        {"tag": "markdown", "content": "\n\n".join(parts) or "(empty)"}
+    ]
+    if actions:
+        elements.append({"tag": "action", "actions": actions})
     return {
         "config": {"wide_screen_mode": True},
         "header": {
             "title": {"tag": "plain_text", "content": title[:100]},
             "template": template,
         },
-        "elements": [{"tag": "markdown", "content": "\n\n".join(parts) or "(empty)"}],
+        "elements": elements,
     }
 
 

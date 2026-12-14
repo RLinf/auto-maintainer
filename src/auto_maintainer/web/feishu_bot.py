@@ -51,7 +51,9 @@ from ..domain.dispatch import MemberDispatchProfile
 from ..domain.feishu_prefs import (
     feishu_chat_url,
     feishu_user_prefs_key,
+    memory_change_buttons,
     parse_feishu_user_prefs,
+    proposal_action_buttons,
 )
 from ..domain.ids import new_id
 from ..domain.records import AuditEntry, ChatMessage, ChatThread
@@ -1172,6 +1174,596 @@ async def _pending_proposals_and_changes_for_thread(
     return out
 
 
+_DIRECT_ITEM_CMD_RE = re.compile(
+    r"^(?:/?"
+    r"(推分支|推送分支|push\s+branch|"
+    r"开草稿\s*pr|开草稿|open\s+draft(?:\s+pr)?|"
+    r"开修复\s*pr|开\s*pr|提\s*pr|open\s+(?:fix\s+)?pr|"
+    r"以我身份发布|以我发布|用我身份发布|以我身份批准|post\s+as\s+me|approve\s+as\s+me|"
+    r"以服务身份发布|以服务发布|post\s+as\s+service|"
+    r"允许|allow|同意|批准|approve|拒绝|reject|decline|deny|回答|answer)"
+    r")\s+((?:prop|chg|mc|q)_[A-Za-z0-9_-]+)(?:\s+(.+))?\s*$",
+    re.IGNORECASE,
+)
+
+_ONLY_AS_PERSON_KINDS = frozenset(
+    {
+        "pr.fix",
+        "pr.approve",
+        "pr.edit",
+        "issue.edit",
+        "ci.approve_run",
+        "thread.resolve",
+    }
+)
+
+
+async def _handle_feishu_direct_item_command(
+    service: Service,
+    *,
+    user: User,
+    thread: ChatThread,
+    cleaned: str,
+    message_id: str,
+    chat_id: str,
+    base_url: str,
+    zh: bool,
+    app: Any = None,
+) -> dict[str, Any] | None:
+    """Instant 0-LLM text fallback for acting on any pending proposal, memory change,
+    or agent question by ID (e.g. ``推分支 prop_xxx``, ``开PR prop_xxx``, ``以我发布 prop_xxx``,
+    ``允许 q_xxx``) — works even when the card came from a proactive notification."""
+    if app is None:
+        return None
+    m = _DIRECT_ITEM_CMD_RE.match((cleaned or "").strip())
+    if not m:
+        return None
+    verb = re.sub(r"\s+", " ", (m.group(1) or "").strip().lower())
+    item_id = (m.group(2) or "").strip()
+    extra_text = (m.group(3) or "").strip()
+
+    if item_id.startswith("prop_"):
+        prop = await service.store.get_proposal(item_id)
+        if prop is None:
+            return None
+        rec = await service.store.get_action(prop.action_id)
+        if verb in ("拒绝", "reject", "decline", "deny"):
+            res = await execute_api_call(
+                app,
+                service,
+                user,
+                method="POST",
+                path=f"/api/proposals/{item_id}/reject",
+                payload={"reason": extra_text or "rejected in Feishu"},
+            )
+            action_desc = "已拒绝" if zh else "Rejected"
+        else:
+            body: dict[str, Any] = {}
+            if verb in ("推分支", "推送分支", "push branch"):
+                body = {"as_me": True, "payload": {"target": "branch"}}
+                action_desc = (
+                    "已以你的身份提交推送到 PR 分支"
+                    if zh
+                    else "Queued push to PR branch as you"
+                )
+            elif verb in (
+                "开草稿 pr",
+                "开草稿pr",
+                "开草稿",
+                "open draft",
+                "open draft pr",
+            ):
+                body = {"as_me": True, "payload": {"target": "pr", "draft": True}}
+                action_desc = (
+                    "已以你的身份提交创建草稿 PR"
+                    if zh
+                    else "Queued draft PR creation as you"
+                )
+            elif verb in (
+                "开修复 pr",
+                "开修复pr",
+                "开 pr",
+                "开pr",
+                "提 pr",
+                "提pr",
+                "open pr",
+                "open fix pr",
+            ):
+                body = {"as_me": True, "payload": {"target": "pr", "draft": False}}
+                action_desc = (
+                    "已以你的身份提交创建修复 PR"
+                    if zh
+                    else "Queued fix PR creation as you"
+                )
+            elif verb in (
+                "以我身份发布",
+                "以我发布",
+                "用我身份发布",
+                "以我身份批准",
+                "post as me",
+                "approve as me",
+            ):
+                body = {"as_me": True}
+                action_desc = "已以你的身份批准执行" if zh else "Approved as you"
+            elif verb in ("以服务身份发布", "以服务发布", "post as service"):
+                body = {"as_me": False}
+                action_desc = "已以服务身份批准执行" if zh else "Approved as service"
+            else:
+                as_me = bool(
+                    rec is not None and str(rec.action.kind) in _ONLY_AS_PERSON_KINDS
+                )
+                body = {"as_me": as_me}
+                action_desc = "已批准执行" if zh else "Approved"
+            res = await execute_api_call(
+                app,
+                service,
+                user,
+                method="POST",
+                path=f"/api/proposals/{item_id}/approve",
+                payload=body,
+            )
+    elif item_id.startswith(("chg_", "mc_")):
+        ch = await service.store.get_memory_change(item_id)
+        if ch is None:
+            return None
+        is_rej = verb in ("拒绝", "reject", "decline", "deny")
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/memory/changes/{item_id}/{'reject' if is_rej else 'approve'}",
+            payload={"reason": extra_text or "rejected in Feishu"} if is_rej else {},
+        )
+        action_desc = (
+            ("已拒绝变更" if is_rej else "已批准变更")
+            if zh
+            else ("Rejected change" if is_rej else "Approved change")
+        )
+    elif item_id.startswith("q_"):
+        q = await service.store.get_question(item_id)
+        if q is None:
+            return None
+        is_deny = verb in ("拒绝", "reject", "decline", "deny")
+        q_body: dict[str, Any] = {"allow": not is_deny}
+        if q.kind.value == "permission" and q.options:
+            wanted = ("deny", "cancel") if is_deny else ("allow", "allow_session")
+            opt = next((o for o in q.options if o.kind in wanted), None)
+            if opt is not None:
+                q_body["option_id"] = opt.id
+        if extra_text:
+            if (
+                q.kind.value == "input"
+                and q.inputs
+                and len(q.inputs) == 1
+                and not is_deny
+            ):
+                q_body["answers"] = {q.inputs[0].id: [extra_text]}
+            else:
+                q_body["message"] = extra_text
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/questions/{item_id}/answer",
+            payload=q_body,
+        )
+        action_desc = (
+            ("已拒绝智能体请求" if is_deny else "已回复智能体提问")
+            if zh
+            else ("Denied agent request" if is_deny else "Answered agent question")
+        )
+    else:
+        return None
+
+    msg = (
+        f"✅ {action_desc}：`{item_id}`"
+        if res.ok
+        else f"⚠️ `{item_id}` 操作未成功：{res.note}"
+    )
+    card = _reply_card(
+        "auto-maintainer · 操作已完成"
+        if res.ok and zh
+        else "auto-maintainer · 操作失败"
+        if zh
+        else "auto-maintainer · Done"
+        if res.ok
+        else "auto-maintainer · Failed",
+        msg,
+        template="green" if res.ok else "orange",
+        dashboard_url=feishu_chat_url(base_url, thread.id) if base_url else "",
+        zh=zh,
+    )
+    await _send_reply(service, message_id, chat_id, card)
+    return {
+        "ok": res.ok,
+        "bound": True,
+        "decided": [item_id] if res.ok else [],
+        "reply": msg,
+    }
+
+
+async def _handle_card_action(
+    app: Any,
+    service: Service,
+    val: dict[str, Any],
+    clicker_oid: str,
+) -> dict[str, Any]:
+    """Execute a Feishu Interactive Card button click under the clicker's real identity."""
+    action_name = str(val.get("am_action") or "").strip()
+    if not action_name:
+        return {"code": 0, "ignored": "unknown card action"}
+
+    gh_login, _, _ = await resolve_feishu_sender(service, clicker_oid)
+    if not gh_login:
+        return {
+            "toast": {
+                "type": "error",
+                "content": "未关联 GitHub 身份，请先私聊机器人完成绑定",
+            }
+        }
+    user = User(login=gh_login)
+
+    if action_name == "decide_request":
+        tid = str(val.get("thread_id") or "").strip()
+        rid = str(val.get("request_id") or "").strip()
+        dec = str(val.get("decision") or "").strip()
+        if dec not in ("approve", "decline") or not tid or not rid:
+            return {"toast": {"type": "error", "content": "无效的审批请求参数"}}
+        try:
+            _, updated = await decide_chat_request(
+                service,
+                user,
+                tid,
+                rid,
+                "approve" if dec == "approve" else "decline",
+            )
+        except HTTPException as exc:
+            return {"toast": {"type": "error", "content": str(exc.detail)[:120]}}
+        ok_toast = (
+            f"已批准并加入顺序队列 ({updated.job or updated.id})"
+            if dec == "approve"
+            else f"已拒绝请求 {updated.id}"
+        )
+        return {"toast": {"type": "success", "content": ok_toast}}
+
+    def _repo_num() -> tuple[str, int] | None:
+        repo = str(val.get("repo") or "").strip()
+        raw_num = val.get("number")
+        if (
+            not repo
+            or ".." in repo
+            or "?" in repo
+            or "#" in repo
+            or not isinstance(raw_num, int)
+            or raw_num <= 0
+        ):
+            return None
+        return repo, raw_num
+
+    if action_name == "approve_proposal":
+        pid = str(val.get("proposal_id") or "").strip()
+        if not pid:
+            return {"toast": {"type": "error", "content": "缺少提案 ID"}}
+        body: dict[str, Any] = {"as_me": bool(val.get("as_me", False))}
+        overrides: dict[str, Any] = {}
+        target = val.get("target")
+        if target in ("branch", "pr"):
+            overrides["target"] = target
+        if isinstance(val.get("draft"), bool):
+            overrides["draft"] = val["draft"]
+        if overrides:
+            body["payload"] = overrides
+        if val.get("post_language") in ("repo", "en", "zh"):
+            body["post_language"] = val["post_language"]
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/proposals/{pid}/approve",
+            payload=body,
+        )
+        if not res.ok:
+            return {"toast": {"type": "error", "content": res.note[:140]}}
+        if target == "branch":
+            msg = "已以你的身份提交推送到 PR 分支，完成后会发送通知"
+        elif target == "pr" and val.get("draft") is True:
+            msg = "已以你的身份提交创建草稿 PR，完成后会发送链接"
+        elif target == "pr":
+            msg = "已以你的身份提交创建修复 PR，完成后会发送链接"
+        elif body["as_me"]:
+            msg = f"已以你的身份批准执行 ({pid})"
+        else:
+            msg = f"已批准并提交执行 ({pid})"
+        return {"toast": {"type": "success", "content": msg}}
+
+    if action_name == "reject_proposal":
+        pid = str(val.get("proposal_id") or "").strip()
+        if not pid:
+            return {"toast": {"type": "error", "content": "缺少提案 ID"}}
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/proposals/{pid}/reject",
+            payload={"reason": "rejected in Feishu"},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已拒绝提案 ({pid})" if res.ok else res.note[:140],
+            }
+        }
+
+    if action_name in ("approve_memory_change", "reject_memory_change"):
+        cid = str(val.get("change_id") or "").strip()
+        if not cid:
+            return {"toast": {"type": "error", "content": "缺少变更 ID"}}
+        is_rej = action_name == "reject_memory_change"
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/memory/changes/{cid}/{'reject' if is_rej else 'approve'}",
+            payload={"reason": "rejected in Feishu"} if is_rej else {},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": (
+                    f"已{'拒绝' if is_rej else '批准'}变更 ({cid})"
+                    if res.ok
+                    else res.note[:140]
+                ),
+            }
+        }
+
+    if action_name == "answer_question":
+        qid = str(val.get("question_id") or "").strip()
+        if not qid:
+            return {"toast": {"type": "error", "content": "缺少问题 ID"}}
+        q_body: dict[str, Any] = {"allow": bool(val.get("allow", False))}
+        if val.get("option_id"):
+            q_body["option_id"] = str(val["option_id"])
+        if isinstance(val.get("answers"), dict):
+            q_body["answers"] = val["answers"]
+        if val.get("message"):
+            q_body["message"] = str(val["message"])
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/questions/{qid}/answer",
+            payload=q_body,
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": (
+                    "已回复智能体，任务将继续执行" if res.ok else res.note[:140]
+                ),
+            }
+        }
+
+    if action_name == "schedule_merge":
+        rn = _repo_num()
+        if rn is None:
+            return {"toast": {"type": "error", "content": "无效的 PR 参数"}}
+        repo, number = rn
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/merge-schedule/{repo}/schedule",
+            payload={"number": number},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": (
+                    f"已将 #{number} 加入合并调度队列" if res.ok else res.note[:140]
+                ),
+            }
+        }
+
+    if action_name == "run_ci":
+        rn = _repo_num()
+        if rn is None:
+            return {"toast": {"type": "error", "content": "无效的 PR 参数"}}
+        repo, number = rn
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/prs/{repo}/{number}/ci",
+            payload={},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已触发 #{number} 的 CI" if res.ok else res.note[:140],
+            }
+        }
+
+    if action_name == "diagnose_ci":
+        rn = _repo_num()
+        if rn is None:
+            return {"toast": {"type": "error", "content": "无效的 PR 参数"}}
+        repo, number = rn
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/prs/{repo}/{number}/ci-diagnose",
+            payload={},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已启动 #{number} 的 CI 根因诊断"
+                if res.ok
+                else res.note[:140],
+            }
+        }
+
+    if action_name == "fix_ci":
+        rn = _repo_num()
+        if rn is None:
+            return {"toast": {"type": "error", "content": "无效的 PR 参数"}}
+        repo, number = rn
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/prs/{repo}/{number}/fix-ci",
+            payload={},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已启动 #{number} 的智能体 CI 修复"
+                if res.ok
+                else res.note[:140],
+            }
+        }
+
+    if action_name == "merge_retry":
+        rn = _repo_num()
+        if rn is None:
+            return {"toast": {"type": "error", "content": "无效的 PR 参数"}}
+        repo, number = rn
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/merge-schedule/{repo}/{number}/retry",
+            payload={},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已重试调度 #{number}" if res.ok else res.note[:140],
+            }
+        }
+
+    if action_name == "merge_flaky":
+        rn = _repo_num()
+        if rn is None:
+            return {"toast": {"type": "error", "content": "无效的 PR 参数"}}
+        repo, number = rn
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/merge-schedule/{repo}/{number}/flaky",
+            payload={},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已标记 #{number} 为 Flaky 并重跑"
+                if res.ok
+                else res.note[:140],
+            }
+        }
+
+    if action_name == "merge_unschedule":
+        rn = _repo_num()
+        if rn is None:
+            return {"toast": {"type": "error", "content": "无效的 PR 参数"}}
+        repo, number = rn
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="DELETE",
+            path=f"/api/merge-schedule/{repo}/{number}",
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已将 #{number} 移出合并队列" if res.ok else res.note[:140],
+            }
+        }
+
+    if action_name == "code_merge":
+        raw_num = val.get("number")
+        if not isinstance(raw_num, int) or raw_num <= 0:
+            return {"toast": {"type": "error", "content": "无效的自改进 PR 编号"}}
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/service/prs/{raw_num}/merge",
+            payload={},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已提交合并自改进 PR #{raw_num}"
+                if res.ok
+                else res.note[:140],
+            }
+        }
+
+    if action_name == "service_deploy":
+        sha = str(val.get("sha") or "").strip()
+        if not re.fullmatch(r"[0-9a-f]{7,40}", sha):
+            return {"toast": {"type": "error", "content": "无效的部署 commit SHA"}}
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path="/api/service/deploy",
+            payload={"sha": sha},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已批准部署 {sha[:12]}，服务将校验并重启"
+                if res.ok
+                else res.note[:140],
+            }
+        }
+
+    if action_name == "start_review":
+        rn = _repo_num()
+        if rn is None:
+            return {"toast": {"type": "error", "content": "无效的 PR 参数"}}
+        repo, number = rn
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/prs/{repo}/{number}/review",
+            payload={},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已为 #{number} 启动智能体评审"
+                if res.ok
+                else res.note[:140],
+            }
+        }
+
+    return {"code": 0, "ignored": f"unknown card action: {action_name}"}
+
+
 async def _handle_feishu_decision_command(
     service: Service,
     *,
@@ -1954,8 +2546,21 @@ async def handle_feishu_message(
         zh=zh,
     )
 
-    # Instant in-Feishu approve/decline for pending requests, proposals, or memory changes
+    # Instant in-Feishu approve/decline for pending requests, proposals, questions, or memory changes
     if message_type == "text" and not resources:
+        direct = await _handle_feishu_direct_item_command(
+            service,
+            user=user,
+            thread=thread,
+            cleaned=plain_cleaned,
+            message_id=message_id,
+            chat_id=chat_id,
+            base_url=base_url,
+            zh=zh,
+            app=getattr(door, "app", None),
+        )
+        if direct is not None:
+            return direct
         decided = await _handle_feishu_decision_command(
             service,
             user=user,
@@ -2322,6 +2927,28 @@ async def handle_feishu_message(
             else f"⚙️ Drafted **{len(changes)}** settings/lesson change(s) ({id_list}){link} — reply **`approve`** / **`reject`** right here to apply."
         )
     card_actions: list[dict[str, Any]] = []
+    if created_proposals:
+        for pid in created_proposals[:2]:
+            prop_obj = await service.store.get_proposal(pid)
+            if prop_obj is None or str(prop_obj.state) != "pending":
+                continue
+            rec_obj = await service.store.get_action(prop_obj.action_id)
+            if rec_obj is None:
+                continue
+            p_btns = proposal_action_buttons(
+                pid,
+                str(rec_obj.action.kind),
+                rec_obj.action.payload,
+                has_pr_number=rec_obj.action.number is not None,
+                zh=zh,
+            )
+            if len(card_actions) + len(p_btns) <= 6:
+                card_actions.extend(p_btns)
+    if changes:
+        for cid in changes[:2]:
+            c_btns = memory_change_buttons(cid, zh=zh)
+            if len(card_actions) + len(c_btns) <= 6:
+                card_actions.extend(c_btns)
     if requests_list:
         req_lines = [
             f"- `{r.id}` (**{r.kind}**): {r.text.splitlines()[0][:80]}"
@@ -2677,41 +3304,7 @@ def build_router() -> APIRouter:
             clicker_oid = str(
                 op_obj.get("open_id") or payload.get("open_id") or ""
             ).strip()
-            if val.get("am_action") == "decide_request":
-                tid = str(val.get("thread_id") or "").strip()
-                rid = str(val.get("request_id") or "").strip()
-                dec = str(val.get("decision") or "").strip()
-                gh_login, _, _ = await resolve_feishu_sender(service, clicker_oid)
-                if not gh_login:
-                    return {
-                        "toast": {
-                            "type": "error",
-                            "content": "未关联 GitHub 身份，请先私聊机器人完成绑定",
-                        }
-                    }
-                if dec not in ("approve", "decline") or not tid or not rid:
-                    return {"toast": {"type": "error", "content": "无效的审批请求参数"}}
-                try:
-                    _, updated = await decide_chat_request(
-                        service,
-                        User(login=gh_login),
-                        tid,
-                        rid,
-                        "approve" if dec == "approve" else "decline",
-                    )
-                except HTTPException as exc:
-                    return {
-                        "toast": {"type": "error", "content": str(exc.detail)[:120]}
-                    }
-                ok_toast = (
-                    f"已批准并加入顺序队列 ({updated.job or updated.id})"
-                    if dec == "approve"
-                    else f"已拒绝请求 {updated.id}"
-                )
-                return {
-                    "toast": {"type": "success", "content": ok_toast},
-                }
-            return {"code": 0, "ignored": "unknown card action"}
+            return await _handle_card_action(request.app, service, val, clicker_oid)
 
         # 3. Event callback v2.0 (im.message.receive_v1)
         if event_type != "im.message.receive_v1":
