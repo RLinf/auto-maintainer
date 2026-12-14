@@ -2422,5 +2422,114 @@ async def test_feishu_notifications_web_parity_buttons_callbacks_and_text_comman
         assert sched_res["toast"]["type"] == "success", sched_res
         arm = await h.store.get_arm(REPO, 78)
         assert arm is not None and arm.armed_by == "maria"
+
+        # 6. Clicking schedule_merge again (or with stringified number) returns a friendly
+        # info toast instead of a raw 409 error!
+        sched_again = await _click(
+            {"am_action": "schedule_merge", "repo": REPO, "number": "78"}
+        )
+        assert sched_again["toast"]["type"] == "info", sched_again
+        assert "已在合并调度队列中" in sched_again["toast"]["content"]
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_feishu_card_timeout_falls_back_to_async_followup_and_local_sender_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Slow Feishu card actions (>1.8s) must reply within Feishu's 3s callback limit
+    with an info toast, deduplicate retries, deliver the final result as a follow-up
+    card, and resolve bound senders from SQLite without calling get_user_info."""
+    import asyncio
+
+    from auto_maintainer.web import feishu_bot as fb
+
+    h = await Harness.create(tmp_path)
+    try:
+        h.service.settings.base_url = "https://am.example.com"
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.feishu.app_configured = True
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
+        )
+
+        # 1. Bound open_id resolves purely from local SQLite (0 get_user_info HTTP calls)
+        get_info_calls: list[str] = []
+
+        async def _spy_user_info(oid: str) -> dict[str, Any]:
+            get_info_calls.append(oid)
+            return {}
+
+        monkeypatch.setattr(h.feishu, "get_user_info", _spy_user_info)
+        login, _, _ = await fb.resolve_feishu_sender(h.service, "ou_maria")
+        assert login == "maria"
+        assert get_info_calls == []
+
+        # 2. Slow card action exceeds inline timeout -> returns info toast immediately,
+        # deduplicates retry event_id, and delivers final success card asynchronously!
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        monkeypatch.setattr(fb, "CARD_CALLBACK_INLINE_TIMEOUT", 0.05)
+        run_count = 0
+
+        async def _slow_handle(
+            _app: Any, _service: Any, _val: dict[str, Any], _oid: str
+        ) -> dict[str, Any]:
+            nonlocal run_count
+            run_count += 1
+            await asyncio.sleep(0.15)
+            return {
+                "toast": {
+                    "type": "success",
+                    "content": "已将 #91 加入合并调度队列",
+                }
+            }
+
+        monkeypatch.setattr(fb, "_handle_card_action", _slow_handle)
+        h.feishu.sent_user_cards.clear()
+
+        payload = {
+            "schema": "2.0",
+            "header": {
+                "event_id": "evt_card_slow_91",
+                "event_type": "card.action.trigger",
+            },
+            "event": {
+                "operator": {"open_id": "ou_maria"},
+                "context": {
+                    "open_chat_id": "oc_dm_maria",
+                    "open_message_id": "om_card_91",
+                },
+                "action": {
+                    "value": {
+                        "am_action": "schedule_merge",
+                        "repo": REPO,
+                        "number": 91,
+                    }
+                },
+            },
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as c:
+            r1 = await c.post("/webhooks/feishu", json=payload)
+            assert r1.status_code == 200
+            body1 = r1.json()
+            assert body1["toast"]["type"] == "info"
+            assert "正在处理" in body1["toast"]["content"]
+
+            # Duplicate Feishu retry with same event_id does NOT double-execute
+            r2 = await c.post("/webhooks/feishu", json=payload)
+            assert r2.status_code == 200
+            assert r2.json()["toast"]["type"] == "info"
+
+            # Wait for the background task to complete and deliver follow-up DM card
+            await asyncio.sleep(0.25)
+
+        assert run_count == 1
+        assert len(h.feishu.sent_user_cards) == 1
+        dest, card = h.feishu.sent_user_cards[0]
+        assert dest == "ou_maria"
+        assert "已将 #91 加入合并调度队列" in card["elements"][0]["content"]
     finally:
         await h.close()

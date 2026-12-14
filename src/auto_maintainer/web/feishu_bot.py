@@ -1384,6 +1384,91 @@ async def _handle_feishu_direct_item_command(
     }
 
 
+CARD_CALLBACK_INLINE_TIMEOUT = 1.8
+"""Wait at most 1.8 s synchronously on a Feishu ``card.action.trigger`` callback
+(Feishu's hard timeout is 3.0 s, failing with code 200340 on timeout); slower
+actions finish in the background and deliver the outcome as a follow-up card."""
+
+_CARD_IN_FLIGHT: dict[str, asyncio.Task[dict[str, Any]]] = {}
+
+
+def _clean_card_error(note: str, limit: int = 140) -> str:
+    """Strip internal ``✗ Failed POST /api/... (409): `` boilerplate from card toasts."""
+    s = (note or "").strip()
+    m = re.match(
+        r"^[✗×]\s*Failed\s+`?[A-Z]+\s+/api/[^`\s]+`?\s*(?:\(\d+\))?:\s*(.+)$",
+        s,
+        flags=re.DOTALL,
+    )
+    if m:
+        s = m.group(1).strip()
+    return s[:limit] if s else "操作未能完成"
+
+
+async def _deliver_card_action_result(
+    service: Service,
+    *,
+    clicker_oid: str,
+    open_message_id: str,
+    open_chat_id: str,
+    val: dict[str, Any],
+    result: dict[str, Any],
+) -> None:
+    """Send a follow-up result card when a slow Feishu card action finished after the
+    inline 1.8 s acknowledgement window."""
+    if service.a.feishu is None:
+        return
+    toast = result.get("toast") if isinstance(result.get("toast"), dict) else {}
+    t_type = str(toast.get("type") or "info").strip()
+    content = str(toast.get("content") or "").strip()
+    if not content:
+        return
+    repo = str(val.get("repo") or "").strip()
+    raw_num = val.get("number")
+    num = (
+        raw_num
+        if isinstance(raw_num, int) and not isinstance(raw_num, bool)
+        else int(raw_num)
+        if isinstance(raw_num, str) and raw_num.strip().isdigit()
+        else None
+    )
+    base_url = str(getattr(service.settings, "base_url", "") or "").rstrip("/")
+    dash_url = (
+        f"{base_url}/pr/{repo}/{num}"
+        if (base_url and repo and num)
+        else (f"{base_url}/merge" if base_url else "")
+    )
+    if t_type == "success":
+        title = "✅ 飞书卡片操作已完成"
+        tpl = "green"
+    elif t_type == "error":
+        title = "⚠️ 飞书卡片操作失败"
+        tpl = "red"
+    else:
+        title = "ℹ️ 飞书卡片操作提示"
+        tpl = "blue"
+    pr_prefix = f"**{repo}#{num}** · " if (repo and num) else ""
+    card = _reply_card(
+        title,
+        f"{pr_prefix}{content}",
+        template=tpl,
+        dashboard_url=dash_url,
+        zh=True,
+    )
+    if clicker_oid:
+        try:
+            if await service.a.feishu.send_user_card(clicker_oid, card):
+                return
+        except Exception:
+            log.debug(
+                "card follow-up DM to %s failed; falling back to chat reply",
+                clicker_oid,
+                exc_info=True,
+            )
+    if open_message_id or open_chat_id:
+        await _send_reply(service, open_message_id, open_chat_id, card)
+
+
 async def _handle_card_action(
     app: Any,
     service: Service,
@@ -1428,19 +1513,20 @@ async def _handle_card_action(
         )
         return {"toast": {"type": "success", "content": ok_toast}}
 
+    def _parse_pos_int(raw: Any) -> int | None:
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+        if isinstance(raw, str) and raw.strip().isdigit():
+            n = int(raw.strip())
+            return n if n > 0 else None
+        return None
+
     def _repo_num() -> tuple[str, int] | None:
         repo = str(val.get("repo") or "").strip()
-        raw_num = val.get("number")
-        if (
-            not repo
-            or ".." in repo
-            or "?" in repo
-            or "#" in repo
-            or not isinstance(raw_num, int)
-            or raw_num <= 0
-        ):
+        num = _parse_pos_int(val.get("number"))
+        if not repo or ".." in repo or "?" in repo or "#" in repo or num is None:
             return None
-        return repo, raw_num
+        return repo, num
 
     if action_name == "approve_proposal":
         pid = str(val.get("proposal_id") or "").strip()
@@ -1466,7 +1552,7 @@ async def _handle_card_action(
             payload=body,
         )
         if not res.ok:
-            return {"toast": {"type": "error", "content": res.note[:140]}}
+            return {"toast": {"type": "error", "content": _clean_card_error(res.note)}}
         if target == "branch":
             msg = "已以你的身份提交推送到 PR 分支，完成后会发送通知"
         elif target == "pr" and val.get("draft") is True:
@@ -1494,7 +1580,9 @@ async def _handle_card_action(
         return {
             "toast": {
                 "type": "success" if res.ok else "error",
-                "content": f"已拒绝提案 ({pid})" if res.ok else res.note[:140],
+                "content": (
+                    f"已拒绝提案 ({pid})" if res.ok else _clean_card_error(res.note)
+                ),
             }
         }
 
@@ -1517,7 +1605,7 @@ async def _handle_card_action(
                 "content": (
                     f"已{'拒绝' if is_rej else '批准'}变更 ({cid})"
                     if res.ok
-                    else res.note[:140]
+                    else _clean_card_error(res.note)
                 ),
             }
         }
@@ -1545,7 +1633,9 @@ async def _handle_card_action(
             "toast": {
                 "type": "success" if res.ok else "error",
                 "content": (
-                    "已回复智能体，任务将继续执行" if res.ok else res.note[:140]
+                    "已回复智能体，任务将继续执行"
+                    if res.ok
+                    else _clean_card_error(res.note)
                 ),
             }
         }
@@ -1563,14 +1653,22 @@ async def _handle_card_action(
             path=f"/api/merge-schedule/{repo}/schedule",
             payload={"number": number},
         )
-        return {
-            "toast": {
-                "type": "success" if res.ok else "error",
-                "content": (
-                    f"已将 #{number} 加入合并调度队列" if res.ok else res.note[:140]
-                ),
+        if res.ok:
+            return {
+                "toast": {
+                    "type": "success",
+                    "content": f"已将 #{number} 加入合并调度队列",
+                }
             }
-        }
+        detail = _clean_card_error(res.note)
+        if res.status == 409 and "already scheduled" in detail.lower():
+            return {
+                "toast": {
+                    "type": "info",
+                    "content": f"#{number} 已在合并调度队列中",
+                }
+            }
+        return {"toast": {"type": "error", "content": detail}}
 
     if action_name == "run_ci":
         rn = _repo_num()
@@ -1588,7 +1686,9 @@ async def _handle_card_action(
         return {
             "toast": {
                 "type": "success" if res.ok else "error",
-                "content": f"已触发 #{number} 的 CI" if res.ok else res.note[:140],
+                "content": (
+                    f"已触发 #{number} 的 CI" if res.ok else _clean_card_error(res.note)
+                ),
             }
         }
 
@@ -1610,7 +1710,7 @@ async def _handle_card_action(
                 "type": "success" if res.ok else "error",
                 "content": f"已启动 #{number} 的 CI 根因诊断"
                 if res.ok
-                else res.note[:140],
+                else _clean_card_error(res.note),
             }
         }
 
@@ -1632,7 +1732,7 @@ async def _handle_card_action(
                 "type": "success" if res.ok else "error",
                 "content": f"已启动 #{number} 的智能体 CI 修复"
                 if res.ok
-                else res.note[:140],
+                else _clean_card_error(res.note),
             }
         }
 
@@ -1652,7 +1752,9 @@ async def _handle_card_action(
         return {
             "toast": {
                 "type": "success" if res.ok else "error",
-                "content": f"已重试调度 #{number}" if res.ok else res.note[:140],
+                "content": (
+                    f"已重试调度 #{number}" if res.ok else _clean_card_error(res.note)
+                ),
             }
         }
 
@@ -1674,7 +1776,7 @@ async def _handle_card_action(
                 "type": "success" if res.ok else "error",
                 "content": f"已标记 #{number} 为 Flaky 并重跑"
                 if res.ok
-                else res.note[:140],
+                else _clean_card_error(res.note),
             }
         }
 
@@ -1693,28 +1795,32 @@ async def _handle_card_action(
         return {
             "toast": {
                 "type": "success" if res.ok else "error",
-                "content": f"已将 #{number} 移出合并队列" if res.ok else res.note[:140],
+                "content": (
+                    f"已将 #{number} 移出合并队列"
+                    if res.ok
+                    else _clean_card_error(res.note)
+                ),
             }
         }
 
     if action_name == "code_merge":
-        raw_num = val.get("number")
-        if not isinstance(raw_num, int) or raw_num <= 0:
+        pr_num = _parse_pos_int(val.get("number"))
+        if pr_num is None:
             return {"toast": {"type": "error", "content": "无效的自改进 PR 编号"}}
         res = await execute_api_call(
             app,
             service,
             user,
             method="POST",
-            path=f"/api/service/prs/{raw_num}/merge",
+            path=f"/api/service/prs/{pr_num}/merge",
             payload={},
         )
         return {
             "toast": {
                 "type": "success" if res.ok else "error",
-                "content": f"已提交合并自改进 PR #{raw_num}"
+                "content": f"已提交合并自改进 PR #{pr_num}"
                 if res.ok
-                else res.note[:140],
+                else _clean_card_error(res.note),
             }
         }
 
@@ -1735,7 +1841,7 @@ async def _handle_card_action(
                 "type": "success" if res.ok else "error",
                 "content": f"已批准部署 {sha[:12]}，服务将校验并重启"
                 if res.ok
-                else res.note[:140],
+                else _clean_card_error(res.note),
             }
         }
 
@@ -1757,7 +1863,7 @@ async def _handle_card_action(
                 "type": "success" if res.ok else "error",
                 "content": f"已为 #{number} 启动智能体评审"
                 if res.ok
-                else res.note[:140],
+                else _clean_card_error(res.note),
             }
         }
 
@@ -2192,12 +2298,23 @@ async def resolve_feishu_sender(
 ) -> tuple[str | None, str, str]:
     """Resolve a Feishu ``open_id`` to a GitHub login via MemberDispatchProfile bindings.
 
-    Matches either direct ``open_id`` (``ou_...``) or the user's Feishu email fetched
-    from ``feishu.get_user_info(open_id)``. Returns ``(github_login, email, display_name)``.
+    Checks local SQLite ``open_id`` bindings first (zero network latency) and only calls
+    ``feishu.get_user_info(open_id)`` when ``open_id`` is not yet bound locally (to fall
+    back to email matching or fetch a display name for first-time binding).
+    Returns ``(github_login, email, display_name)``.
     """
     oid = (open_id or "").strip()
     if not oid:
         return None, "", ""
+    oid_low = oid.lower()
+
+    active_repos = [rec.repo for rec in await service.store.list_repos() if rec.active]
+    for repo in active_repos:
+        for prof in await service.store.list_member_dispatch(repo):
+            bound = (prof.feishu_open_id or "").strip().lower()
+            if bound and bound == oid_low:
+                return prof.login, "", ""
+
     email = ""
     display_name = ""
     if service.a.feishu is not None:
@@ -2205,17 +2322,12 @@ async def resolve_feishu_sender(
         email = str(info.get("email") or "").strip().lower()
         display_name = str(info.get("name") or "").strip()
 
-    targets = {oid.lower()}
     if email:
-        targets.add(email)
-
-    for rec in await service.store.list_repos():
-        if not rec.active:
-            continue
-        for prof in await service.store.list_member_dispatch(rec.repo):
-            bound = (prof.feishu_open_id or "").strip().lower()
-            if bound and bound in targets:
-                return prof.login, email, display_name
+        for repo in active_repos:
+            for prof in await service.store.list_member_dispatch(repo):
+                bound = (prof.feishu_open_id or "").strip().lower()
+                if bound and bound == email:
+                    return prof.login, email, display_name
     return None, email, display_name
 
 
@@ -3304,7 +3416,119 @@ def build_router() -> APIRouter:
             clicker_oid = str(
                 op_obj.get("open_id") or payload.get("open_id") or ""
             ).strip()
-            return await _handle_card_action(request.app, service, val, clicker_oid)
+            ctx_obj = (
+                ev_obj.get("context") if isinstance(ev_obj.get("context"), dict) else {}
+            )
+            open_chat_id = str(
+                ctx_obj.get("open_chat_id") or payload.get("open_chat_id") or ""
+            ).strip()
+            open_message_id = str(
+                ctx_obj.get("open_message_id") or payload.get("open_message_id") or ""
+            ).strip()
+            card_event_id = str(
+                header.get("event_id") or ev_obj.get("token") or ""
+            ).strip()
+            if card_event_id and _mark_seen(f"card:{card_event_id}"):
+                return {
+                    "toast": {
+                        "type": "info",
+                        "content": "该操作正在处理中，请稍候",
+                    }
+                }
+
+            inflight_key = (
+                f"{clicker_oid}:{json.dumps(val, sort_keys=True, ensure_ascii=False)}"
+            )
+            existing = _CARD_IN_FLIGHT.get(inflight_key)
+            if existing is not None and not existing.done():
+                return {
+                    "toast": {
+                        "type": "info",
+                        "content": "该操作正在处理中，请稍候",
+                    }
+                }
+
+            started_at = time.monotonic()
+
+            async def _run_card() -> dict[str, Any]:
+                try:
+                    return await _handle_card_action(
+                        request.app, service, val, clicker_oid
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "feishu card action %s failed",
+                        val.get("am_action"),
+                        exc_info=True,
+                    )
+                    msg, _ = redact_secrets(str(exc))
+                    return {
+                        "toast": {
+                            "type": "error",
+                            "content": f"操作异常：{msg[:120]}",
+                        }
+                    }
+
+            card_task = asyncio.create_task(_run_card())
+            _CARD_IN_FLIGHT[inflight_key] = card_task
+            bg_tasks.add(card_task)
+
+            def _cleanup(t: asyncio.Task[dict[str, Any]]) -> None:
+                bg_tasks.discard(t)
+                if _CARD_IN_FLIGHT.get(inflight_key) is t:
+                    _CARD_IN_FLIGHT.pop(inflight_key, None)
+
+            card_task.add_done_callback(_cleanup)
+            try:
+                res = await asyncio.wait_for(
+                    asyncio.shield(card_task), timeout=CARD_CALLBACK_INLINE_TIMEOUT
+                )
+                log.info(
+                    "feishu card action %s completed inline in %.0fms (%s)",
+                    val.get("am_action"),
+                    (time.monotonic() - started_at) * 1000,
+                    (res.get("toast") or {}).get("type")
+                    if isinstance(res.get("toast"), dict)
+                    else "ok",
+                )
+                return res
+            except TimeoutError:
+                log.info(
+                    "feishu card action %s exceeded %.1fs inline window; continuing in background",
+                    val.get("am_action"),
+                    CARD_CALLBACK_INLINE_TIMEOUT,
+                )
+
+                async def _finish_and_notify() -> None:
+                    try:
+                        final_res = await card_task
+                    except Exception:
+                        return
+                    try:
+                        await _deliver_card_action_result(
+                            service,
+                            clicker_oid=clicker_oid,
+                            open_message_id=open_message_id,
+                            open_chat_id=open_chat_id,
+                            val=val,
+                            result=final_res,
+                        )
+                    except Exception:
+                        log.warning(
+                            "feishu card follow-up delivery failed for %s",
+                            val.get("am_action"),
+                            exc_info=True,
+                        )
+
+                ftask = asyncio.create_task(_finish_and_notify())
+                bg_tasks.add(ftask)
+                ftask.add_done_callback(bg_tasks.discard)
+                return {
+                    "toast": {
+                        "type": "info",
+                        "content": "已收到操作，正在处理，完成后会发消息通知你…",
+                    }
+                }
 
         # 3. Event callback v2.0 (im.message.receive_v1)
         if event_type != "im.message.receive_v1":
