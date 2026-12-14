@@ -614,10 +614,10 @@ export function ScrumPrTableTab({
         <thead>
           <tr>
             <th style={{ width: 136 }}>PR</th>
-            <th style={{ minWidth: 340 }}>{t("Title, AI Summary & Mainline")}</th>
+            <th className="scrum-col-summary">{t("Title, AI Summary & Mainline")}</th>
             <th style={{ width: 184 }}>{t("System / Table Status")}</th>
             <th style={{ width: 156 }}>{t("Owner / Reviewer")}</th>
-            <th style={{ minWidth: 230 }}>{t("Progress Comments")}</th>
+            <th className="scrum-col-comments">{t("Progress Comments")}</th>
             {data.can_edit && <th style={{ width: 34 }} aria-label={t("Actions")} />}
           </tr>
         </thead>

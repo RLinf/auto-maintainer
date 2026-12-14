@@ -896,6 +896,7 @@ textarea.mono-input { width: 100%; }
 .work-icon.live { background: var(--accent-soft); color: var(--accent); }
 .pill.job-running, .pill.job-queued { background: var(--accent-soft); color: var(--accent); display: inline-flex; align-items: center; gap: 6px; }
 .pill.job-waiting { background: var(--surface-2); color: var(--text-2); }
+.pill.job-paused { background: var(--warn-bg); color: var(--warn); }
 .pill.job-done { background: var(--ok-bg); color: var(--ok); }
 .pill.job-failed, .pill.job-cancelled { background: var(--surface-2); color: var(--bad); }
 
@@ -2727,6 +2728,14 @@ details.pv-section[open] > summary { margin-bottom: 6px; }
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
   letter-spacing: 0.02em;
+}
+
+.scrum-table thead th.scrum-col-summary {
+  min-width: 340px;
+}
+
+.scrum-table thead th.scrum-col-comments {
+  min-width: 230px;
 }
 
 .scrum-table tbody td {

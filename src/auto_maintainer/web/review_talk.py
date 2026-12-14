@@ -71,7 +71,7 @@ from ..domain.secrets import redact_secrets
 from ..domain.snapshot import PrSnapshot
 from ..playbooks.base import author_is_team
 from ..playbooks.person_notes import load_notes, notes_block, remember_said
-from ..playbooks.prompts import reproduction_block, schema_hint, told_block
+from ..playbooks.prompts import reproduction_block, schema_hint
 from ..playbooks.review import reproduction_record
 from ..playbooks.review_revise import (
     answer_model,
@@ -475,6 +475,8 @@ def build_router() -> APIRouter:
                 ),
                 "live_run": thread.live_run if thread else None,
                 "listening": service.a.agents.listening(job.id),
+                "paused": job.status == JobStatus.PAUSED,
+                "can_steer": job.status in ACTIVE,
                 "posted": False,
                 "revision": None,
                 "messages": [
@@ -506,6 +508,8 @@ def build_router() -> APIRouter:
             ),
             "live_run": thread.live_run if thread else None,
             "listening": service.a.agents.listening(job.id),
+            "paused": job.status == JobStatus.PAUSED,
+            "can_steer": job.status in ACTIVE,
             "posted": bool(record and _posted(record)),
             "revision": revision.action.id if revision else None,
             "messages": [
@@ -624,7 +628,7 @@ def build_router() -> APIRouter:
         assert job.repo
         if body.agent:
             check_agent(service, body.agent)
-        if service.a.agents.listening(job.id):
+        if service.a.agents.listening(job.id) or job.status in ACTIVE:
             return await _tell(service, user, job, body.text, body.agent)
         if job.playbook in CHANGE_TALKS:
             return await _fix_say(request, service, user, job, body)
@@ -738,12 +742,22 @@ async def _tell(
     said: str,
     agent: str | None = None,
 ) -> dict[str, Any]:
-    """Bring a reviewer's message to the agent writing the review; the review it
-    finishes answers it, and later turns read it in the conversation."""
+    """Bring a reviewer's message to the agent writing the review (or queue it on
+    an active/paused job for its next step or resume); the review it finishes
+    answers it, and later turns read it in the conversation."""
     assert job.repo
-    text, removed = redact_secrets(said)
-    if not service.a.agents.tell(job.id, user.login, told_block(user.login, text)):
+    listening = service.a.agents.listening(job.id)
+    outcome = await service.steer_job(
+        job,
+        user.login,
+        said,
+        deliver_live=listening,
+        note=not listening,
+    )
+    if listening and not outcome["delivered"] and job.status not in ACTIVE:
         raise HTTPException(409, "the agent finished this step; send it again")
+    text = outcome["instruction"].text
+    removed = outcome["removed_secrets"]
     thread = await service.store.get_thread(thread_id_of(job)) or ChatThread(
         id=thread_id_of(job),
         owner=user.login,
@@ -781,7 +795,7 @@ async def _tell(
                 "before the agent read it.",
             )
         )
-    return message.model_dump(mode="json")
+    return {**message.model_dump(mode="json"), "delivered": outcome["delivered"]}
 
 
 async def _turn(

@@ -48,6 +48,9 @@ export function ReviewTalk({ job, me, active }: { job: AgentJob; me: string; act
     refetchInterval: active ? 3000 : false,
   });
   const listening = !!talk.data?.listening;
+  const paused = !!talk.data?.paused || job.status === "paused";
+  const canSteer = !!talk.data?.can_steer || active;
+  const steering = listening || canSteer;
   const agent = pickedAgent ?? talk.data?.agent ?? talk.data?.runtime ?? job.agent ?? "";
   const send = useMutation({
     mutationFn: async ({ said, chosen, wasListening }: { said: string; chosen: string | undefined; wasListening: boolean }) => {
@@ -76,8 +79,8 @@ export function ReviewTalk({ job, me, active }: { job: AgentJob; me: string; act
     },
     onSettled: () => {
       setPendingText("");
-      // A revision changes the draft; a lesson adds a memory change.
-      for (const queryKey of [["job", job.id, "talk"], ["proposals"], ["pr"], ["memory"]]) void client.invalidateQueries({ queryKey });
+      // A revision changes the draft; a lesson adds a memory change; steering updates the job view.
+      for (const queryKey of [["job", job.id, "talk"], ["job"], ["proposals"], ["pr"], ["memory"]]) void client.invalidateQueries({ queryKey });
     },
   });
   const busy = send.isPending || !!talk.data?.live_run;
@@ -100,7 +103,7 @@ export function ReviewTalk({ job, me, active }: { job: AgentJob; me: string; act
   const myCopy = talk.data?.fork ?? null;
   // A copy starts from the work's result, so it waits until the agent is done.
   const canSend =
-    access === "read" ? false : forking ? !active && (fix ? !!talk.data?.open : !!draft) : fix ? listening || !!talk.data?.open : !!draft || listening;
+    access === "read" ? false : forking ? !active && (fix ? !!talk.data?.open : !!draft) : fix ? steering || !!talk.data?.open : !!draft || steering;
   const proposals = useProposals();
   const revision = talk.data?.revision ? (proposals.data ?? []).find((p) => p.action_id === talk.data?.revision) : undefined;
   // The service keeps the message as soon as the turn starts; show it once.
@@ -114,7 +117,7 @@ export function ReviewTalk({ job, me, active }: { job: AgentJob; me: string; act
     if (!clean || !canSend) return;
     setPendingText(clean);
     setText("");
-    send.mutate({ said: clean, chosen: pickedAgent, wasListening: listening });
+    send.mutate({ said: clean, chosen: pickedAgent, wasListening: steering });
   };
 
   // A merge into a self-improvement PR has no conversation: the service answers 404.
@@ -146,26 +149,32 @@ export function ReviewTalk({ job, me, active }: { job: AgentJob; me: string; act
       )}
       {access === "talk" && !messages.length && !pendingText && fix && (
         <span className="small muted">
-          {listening
-            ? t("The agent is making the change. Tell it what to do or leave out: your message reaches it at work.")
-            : !talk.data?.open
-              ? t("You can talk to the agent once it has drafted the change.")
-              : talk.data?.draft_pending
-                ? t("Ask why it changed something, or have it change the diff. The draft's diff is replaced; nothing is pushed until you push it.")
-                : t("Ask for more changes, or for a different one: they become a new draft for you to push.")}
+          {paused
+            ? t("This job is paused. Send instructions here to queue them for when you resume it — newly added repository lessons will also be applied.")
+            : listening
+              ? t("The agent is making the change. Tell it what to do or leave out: your message reaches it at work.")
+              : canSteer
+                ? t("The agent is between steps. Instructions sent here are queued for its next step.")
+                : !talk.data?.open
+                  ? t("You can talk to the agent once it has drafted the change.")
+                  : talk.data?.draft_pending
+                    ? t("Ask why it changed something, or have it change the diff. The draft's diff is replaced; nothing is pushed until you push it.")
+                    : t("Ask for more changes, or for a different one: they become a new draft for you to push.")}
         </span>
       )}
       {access === "talk" && !messages.length && !pendingText && !fix && (
         <span className="small muted">
-          {listening
-            ? t("The agent is writing the review. Tell it what to check or what to leave out: your message reaches it at work, and the review it finishes answers it.")
-            : draft
-              ? talk.data?.posted
-                ? t("Ask why it found something, disagree with a finding, or ask it to check more. This review is posted: a change becomes a draft that edits the posted review once it is approved.")
-                : t("Ask why it found something, disagree with a finding, have it change the draft, or ask it to check more. Changes are saved on the draft; nothing is posted until someone posts it.")
-              : active
-                ? t("You can talk to the agent once it starts writing the review.")
-                : t("The conversation opens once the review has a draft.")}
+          {paused
+            ? t("This job is paused. Send instructions here to queue them for when you resume it — newly added repository lessons will also be applied.")
+            : listening
+              ? t("The agent is writing the review. Tell it what to check or what to leave out: your message reaches it at work, and the review it finishes answers it.")
+              : canSteer
+                ? t("The agent is between steps. Instructions sent here are queued for its next step.")
+                : draft
+                  ? talk.data?.posted
+                    ? t("Ask why it found something, disagree with a finding, or ask it to check more. This review is posted: a change becomes a draft that edits the posted review once it is approved.")
+                    : t("Ask why it found something, disagree with a finding, have it change the draft, or ask it to check more. Changes are saved on the draft; nothing is posted until someone posts it.")
+                  : t("The conversation opens once the review has a draft.")}
         </span>
       )}
       {messages.map((m, i) => (
@@ -220,8 +229,14 @@ export function ReviewTalk({ job, me, active }: { job: AgentJob; me: string; act
           {pendingText}
         </MessageBubble>
       )}
-      {last?.role === "user" && last.while_running && listening && !send.isPending && (
-        <span className="small muted">{t("The agent has your message; the review it finishes answers it.")}</span>
+      {last?.role === "user" && last.while_running && steering && !send.isPending && (
+        <span className="small muted">
+          {paused
+            ? t("Queued: this instruction will be applied when you resume the job.")
+            : listening
+              ? t("The agent has your message; the review it finishes answers it.")
+              : t("Queued: this instruction will be applied on the agent's next step.")}
+        </span>
       )}
       {busy &&
         (live.data?.steps.length ? (
@@ -284,13 +299,19 @@ export function ReviewTalk({ job, me, active }: { job: AgentJob; me: string; act
           value={text}
           minRows={2}
           placeholder={
-            fix
-              ? listening
-                ? t("Tell the agent what to do while it works…")
-                : t("Ask about the change, or ask for another…")
-              : listening
-                ? t("Tell the agent what to check while it reviews…")
-                : t("Ask about the review, or ask for a change…")
+            paused
+              ? t("Add instructions for when this job resumes…")
+              : fix
+                ? listening
+                  ? t("Tell the agent what to do while it works…")
+                  : canSteer
+                    ? t("Add instructions for the agent…")
+                    : t("Ask about the change, or ask for another…")
+                : listening
+                  ? t("Tell the agent what to check while it reviews…")
+                  : canSteer
+                    ? t("Add instructions for the agent…")
+                    : t("Ask about the review, or ask for a change…")
           }
           aria-label={t("Message")}
           disabled={!canSend}
@@ -302,8 +323,8 @@ export function ReviewTalk({ job, me, active }: { job: AgentJob; me: string; act
             }
           }}
         />
-        {busy && !listening && <StopButton url={`/api/jobs/${job.id}/talk/stop`} />}
-        <button className="primary icon" disabled={!text.trim() || !canSend} aria-label={t("Send")} title={busy && !listening ? t("Stop the agent and send this instead") : undefined}>
+        {busy && !steering && <StopButton url={`/api/jobs/${job.id}/talk/stop`} />}
+        <button className="primary icon" disabled={!text.trim() || !canSend} aria-label={t("Send")} title={busy && !steering ? t("Stop the agent and send this instead") : undefined}>
           <Icon name="send" size={15} />
         </button>
       </form>
@@ -312,7 +333,7 @@ export function ReviewTalk({ job, me, active }: { job: AgentJob; me: string; act
           <span className="kbd">↵</span> {t("send")} · <span className="kbd">⇧</span>
           <span className="kbd">↵</span> {t("new line")}
         </span>
-        <AgentPicker compact purpose="answer" task={fix ? "fix" : "review"} value={agent} onChange={setPickedAgent} disabled={listening} />
+        <AgentPicker compact purpose="answer" task={fix ? "fix" : "review"} value={agent} onChange={setPickedAgent} disabled={steering} />
       </div>
       <ErrorBox error={send.error || talk.error} />
     </section>

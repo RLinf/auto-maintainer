@@ -939,6 +939,69 @@ async def test_claude_reads_a_message_when_its_turn_ends(
     assert [u["message"]["content"] for u in users][1:] == ["check the docs too"]
 
 
+async def test_codex_reads_a_message_when_its_turn_ends(
+    tmp_path: Path, talking_cli
+) -> None:
+    from auto_maintainer.agents.exec import Inbox
+
+    cli = talking_cli(
+        [
+            {"wait": '"initialize"', "emit": [{"id": 1, "result": {}}]},
+            {
+                "wait": '"thread/start"',
+                "emit": [{"id": 2, "result": {"thread": {"id": "th_steer"}}}],
+            },
+            {
+                "wait": '"turn/start"',
+                "emit": [
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "item": {"type": "agentMessage", "text": "Reading the diff"}
+                        },
+                    }
+                ],
+            },
+            {
+                "sleep": 0.4,
+                "emit": [
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"status": "completed"}},
+                    }
+                ],
+            },
+            {
+                "wait": "check the docs too",
+                "emit": [
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "item": {"type": "agentMessage", "text": '{"ok": true}'}
+                        },
+                    },
+                    {
+                        "method": "turn/completed",
+                        "params": {"turn": {"status": "completed"}},
+                    },
+                ],
+            },
+        ]
+    )
+    inbox = Inbox()
+    rt = CodexRuntime(binary=str(cli.path), runs_dir=tmp_path / "runs")
+    rt.inbox = inbox
+    task = _task(tmp_path, output_schema=SCHEMA, job_id="job1", messages=True)
+    events, result, told = await _run_telling(rt, task, inbox, "check the docs too")
+    assert told and result.ok and result.structured == {"ok": True}, result.error
+    turns = _sent(cli, "method", "turn/start")
+    assert len(turns) == 2
+    assert turns[1]["params"]["threadId"] == "th_steer"
+    assert turns[1]["params"]["input"][0]["text"] == "check the docs too"
+    assert any(e.data.get("told_by") == "maria" for e in events)
+    assert not inbox.listening("job1")
+
+
 async def test_a_task_that_does_not_listen_takes_no_message(
     tmp_path: Path, talking_cli
 ) -> None:
