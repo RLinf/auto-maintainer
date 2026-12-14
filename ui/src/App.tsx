@@ -103,9 +103,15 @@ function Shell({ me }: { me: Me }) {
   };
   const waiting = counts.questions + counts.proposals + counts.memory;
 
+  const canSeeFeishu = me.can_see_feishu !== false;
+  const nav = useMemo(
+    () => (canSeeFeishu ? NAV : NAV.filter((n) => n.to !== "/roadmap")),
+    [canSeeFeishu],
+  );
+
   useHotkey("mod+k", () => setPalette((o) => !o));
   useHotkey("?", () => setHelp(true));
-  useGoKeys((to) => navigate(navHref(to, location)));
+  useGoKeys((to) => navigate(navHref(to, location)), nav);
   useEffect(() => {
     const onAsk = (e: Event) =>
       toast({
@@ -189,7 +195,7 @@ function Shell({ me }: { me: Me }) {
             <Logo size={28} />
             <span className="name">auto-maintainer</span>
           </Link>
-          <TopNav waiting={waiting} counts={counts} />
+          <TopNav nav={nav} waiting={waiting} counts={counts} />
           <button className="search-trigger" onClick={() => setPalette(true)} aria-label={t("Search")} title={t("Search or run a command")}>
             <Icon name="search" />
             <span className="grow">{t("Search")}</span>
@@ -415,18 +421,18 @@ function Shell({ me }: { me: Me }) {
         </button>
       )}
       <CommandPalette open={palette} onClose={() => setPalette(false)} commands={commands} me={me} />
-      {help && <ShortcutsDialog onClose={() => setHelp(false)} />}
+      {help && <ShortcutsDialog nav={nav} onClose={() => setHelp(false)} />}
     </>
   );
 }
 
 /** ``g`` then a letter goes to a page (``g h`` home, ``g p`` pull requests, …). */
-function useGoKeys(go: (to: string) => void) {
+function useGoKeys(go: (to: string) => void, nav: typeof NAV) {
   const saved = useRef(go);
   saved.current = go;
   const armed = useRef(0);
   useEffect(() => {
-    const targets = Object.fromEntries(NAV.filter((n) => n.keys).map((n) => [n.keys!.split(" ")[1], n.to]));
+    const targets = Object.fromEntries(nav.filter((n) => n.keys).map((n) => [n.keys!.split(" ")[1], n.to]));
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement;
       if (["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) || el.isContentEditable || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -440,10 +446,10 @@ function useGoKeys(go: (to: string) => void) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [nav]);
 }
 
-function ShortcutsDialog({ onClose }: { onClose: () => void }) {
+function ShortcutsDialog({ nav, onClose }: { nav: typeof NAV; onClose: () => void }) {
   const t = useT();
   useHotkey("escape", onClose);
   const rows: [string[], string][] = [
@@ -453,7 +459,7 @@ function ShortcutsDialog({ onClose }: { onClose: () => void }) {
     [["j", "k"], "Move through a list"],
     [["↵"], "Open the highlighted row"],
     [["x"], "Select the highlighted row"],
-    ...NAV.filter((n) => n.keys).map((n) => [n.keys!.split(" "), `${t("Go to")} ${t(n.label)}`] as [string[], string]),
+    ...nav.filter((n) => n.keys).map((n) => [n.keys!.split(" "), `${t("Go to")} ${t(n.label)}`] as [string[], string]),
     [["?"], "Show this list"],
   ];
   return (
@@ -490,7 +496,7 @@ function ShortcutsDialog({ onClose }: { onClose: () => void }) {
 /** The top bar's pages: as many as fit, in ``NAV`` order, and the rest under More. A
  * hidden copy of every tab measures the widths, so the split follows the window, the
  * language, and the fonts. */
-function TopNav({ waiting, counts }: { waiting: number; counts: { questions: number; proposals: number; memory: number } }) {
+function TopNav({ nav, waiting, counts }: { nav: typeof NAV; waiting: number; counts: { questions: number; proposals: number; memory: number } }) {
   const t = useT();
   const { lang } = useLang();
   const navigate = useNavigate();
@@ -500,7 +506,7 @@ function TopNav({ waiting, counts }: { waiting: number; counts: { questions: num
   const [fit, setFit] = useState(3);
   // The More button shows the current page's name when that page is under it, so it
   // is measured with that name.
-  const current = NAV.find((n) => n.to !== "/" && location.pathname.startsWith(n.to));
+  const current = nav.find((n) => n.to !== "/" && location.pathname.startsWith(n.to));
   const badge = (to: string) =>
     to === "/" ? waiting : to === "/inbox" ? counts.proposals : to === "/questions" ? counts.questions : to === "/memory" ? counts.memory : 0;
 
@@ -536,10 +542,10 @@ function TopNav({ waiting, counts }: { waiting: number; counts: { questions: num
     observer.observe(ruler);
     void document.fonts?.ready.then(compute);
     return () => observer.disconnect();
-  }, [lang, waiting, counts.questions, counts.proposals, counts.memory, current]);
+  }, [lang, waiting, counts.questions, counts.proposals, counts.memory, current, nav]);
 
-  const shown = NAV.slice(0, fit);
-  const rest = NAV.slice(fit);
+  const shown = nav.slice(0, fit);
+  const rest = nav.slice(fit);
   const restActive = rest.find((n) => n.to !== "/" && location.pathname.startsWith(n.to));
   const tab = (n: (typeof NAV)[number]) => (
     <>
@@ -603,7 +609,7 @@ function TopNav({ waiting, counts }: { waiting: number; counts: { questions: num
       </nav>
       <div className="nav-ruler-box" aria-hidden="true">
       <div className="tabs-nav nav-ruler" ref={measure}>
-        {NAV.map((n) => (
+        {nav.map((n) => (
           <a key={n.to}>{tab(n)}</a>
         ))}
         <a>

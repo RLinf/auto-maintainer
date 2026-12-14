@@ -85,12 +85,23 @@ async def test_a_poll_tells_dashboards_of_changes_that_start_no_playbook(
         await h.poll()
         h.forge.put_pr(
             pr.model_copy(
-                update={"threads": [thread.model_copy(update={"is_resolved": True})]}
+                update={
+                    "threads": [
+                        thread.model_copy(
+                            update={
+                                "comments": [
+                                    *thread.comments,
+                                    ThreadComment(id=2, author="alice", body="y"),
+                                ]
+                            }
+                        )
+                    ]
+                }
             )
         )
         told.clear()
         events = await h.poll()
-        assert events == [], "a resolved thread starts nothing"
+        assert events == [], "a reply in a thread starts nothing"
         assert told.count(("pr.refreshed", pr.repo)) == 1
     finally:
         await h.close()

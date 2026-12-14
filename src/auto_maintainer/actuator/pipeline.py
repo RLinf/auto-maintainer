@@ -513,6 +513,10 @@ class ActionPipeline:
             return []
         entities = await self.knowledge.internal_entities(profile.repo, profile)
         out: list[str] = []
+        explicit_lang = str(action.payload.get("post_language") or "").strip().lower()
+        enforce_lang = action.kind != ActionKind.PR_MERGE and (
+            not explicit_lang or explicit_lang.startswith("en")
+        )
         for text in _public_texts(action):
             result = check_text(
                 text,
@@ -520,7 +524,7 @@ class ActionPipeline:
                 {"*"},
                 entities,
                 tiers=action.kind not in TIER_BLIND,
-                language=action.kind != ActionKind.PR_MERGE,
+                language=enforce_lang,
             )
             out += [
                 f"blocked: {e}" for e in result.errors if "mentions @" not in e

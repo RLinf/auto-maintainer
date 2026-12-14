@@ -45,6 +45,12 @@ from ..domain.records import AuditEntry
 from ..playbooks.dispatch_plan import load_digest_config
 from .api import access_of, permissions_of, service_of, shows_owner
 from .auth import User, current_user
+from .feishu_access import (
+    can_see_feishu,
+    invalidate_feishu_group_cache,
+    is_protected_feishu_open_id_change,
+    is_service_manager,
+)
 from .feishu_bot import (
     list_known_feishu_chats,
     record_feishu_chat,
@@ -223,14 +229,16 @@ def build_router() -> APIRouter:
             for p in await service.store.list_member_dispatch(record.repo):
                 if p.login.lower() == user.login.lower():
                     my_profiles.append(p)
+        feishu_ok = await can_see_feishu(service, user)
         return {
             "login": user.login,
             "owner": owner,
             "admin": service.access.is_admin(user.login),
             "manages": owner or service.access.is_admin(user.login),
+            "can_see_feishu": feishu_ok,
             "repos": repos,
             "profile": _merge_profiles(my_profiles),
-            "feishu_configured": await _feishu_ready(service),
+            "feishu_configured": (await _feishu_ready(service)) if feishu_ok else False,
             **_catalog(),
         }
 
@@ -414,13 +422,12 @@ def build_router() -> APIRouter:
         if not target:
             raise HTTPException(400, "login is required")
         is_self = user.login.lower() == target.lower()
-        if not is_self:
-            owner = (await shows_owner(service, user.login)).allowed
-            if not (owner or service.access.is_admin(user.login)):
-                raise HTTPException(
-                    403,
-                    "only the person themselves, the owner, or a service admin may edit this profile",
-                )
+        manager = await is_service_manager(service, user.login)
+        if not is_self and not manager:
+            raise HTTPException(
+                403,
+                "only the person themselves, the owner, or a service admin may edit this profile",
+            )
 
         if body.repo:
             target_repos = [body.repo.strip()]
@@ -428,6 +435,20 @@ def build_router() -> APIRouter:
             target_repos = [
                 r.repo for r in await service.store.list_repos() if r.active
             ]
+        # Prevent non-managers from self-binding an arbitrary Feishu open_id (ou_...)
+        # which would bypass the Feishu group membership access gate.
+        existing_oids: set[str] = set()
+        for repo in target_repos:
+            for p in await service.store.list_member_dispatch(repo):
+                if p.login.lower() == target.lower() and p.feishu_open_id:
+                    existing_oids.add(p.feishu_open_id.strip())
+        if not manager and is_protected_feishu_open_id_change(
+            body.feishu_open_id, existing_oids
+        ):
+            raise HTTPException(
+                403,
+                "only the service owner, a service admin, or the Feishu bot verification flow may bind a Feishu open_id (ou_...)",
+            )
         now = service.a.clock.now()
         saved: list[MemberDispatchProfile] = []
         for repo in target_repos:
@@ -447,6 +468,8 @@ def build_router() -> APIRouter:
             )
             await service.store.save_member_dispatch(prof)
             saved.append(prof)
+        if manager:
+            invalidate_feishu_group_cache(service.store)
 
         await service.store.add_audit(
             AuditEntry(

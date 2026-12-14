@@ -69,6 +69,7 @@ from ..playbooks.prompts import schema_hint, untrusted
 from ..service import Service
 from .api import _repo, access_of, require_propose, require_view, service_of
 from .auth import User, current_user
+from .feishu_access import require_feishu_access
 from .mainlines import _commit_roadmap, pr_mainline_row
 
 
@@ -1156,6 +1157,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_view(service, user, repo)
+        await require_feishu_access(service, user, repo)
         roadmap = await service.knowledge.mainlines(repo)
         board = await load_scrum_board(service, repo)
         board = await _bootstrap_from_cache(service, repo, board, roadmap)
@@ -1261,6 +1263,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         day_iso = normalize_date_iso(date)
         if day_iso is None:
             raise HTTPException(422, f"invalid date {date!r}; expected YYYY-MM-DD")
@@ -1313,6 +1316,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         day_iso = normalize_date_iso(date)
         if day_iso is None:
             raise HTTPException(422, f"invalid date {date!r}")
@@ -1403,6 +1407,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_view(service, user, repo)
+        await require_feishu_access(service, user, repo)
         day_iso = normalize_date_iso(date)
         if day_iso is None:
             raise HTTPException(422, f"invalid date {date!r}; expected YYYY-MM-DD")
@@ -1522,6 +1527,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         board = await load_scrum_board(service, repo)
         board.release = body.release
         await save_scrum_board(service, board)
@@ -1537,6 +1543,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         board = await load_scrum_board(service, repo)
         prev_by_num = {tp.number: tp for tp in board.tracked_prs}
         seen: set[int] = set()
@@ -1579,6 +1586,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         roadmap = await service.knowledge.mainlines(repo)
         board = await load_scrum_board(service, repo)
         focus_prs, _, _ = await _build_focus_prs(service, repo, board, roadmap)
@@ -1628,6 +1636,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         board = await load_scrum_board(service, repo)
         if body.auto_sync_feishu is not None:
             board.auto_sync_feishu = body.auto_sync_feishu
@@ -1650,6 +1659,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         if service.a.feishu is None:
             raise HTTPException(400, "Feishu adapter is not enabled")
         roadmap = await service.knowledge.mainlines(repo)
@@ -1741,6 +1751,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         roadmap = await service.knowledge.mainlines(repo)
         board = await load_scrum_board(service, repo)
         return await _push_scrum_to_feishu(
@@ -1770,6 +1781,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         profile = await service.profiles.active(repo)
         if profile is None:
             raise HTTPException(404, f"{repo} has no active profile yet")

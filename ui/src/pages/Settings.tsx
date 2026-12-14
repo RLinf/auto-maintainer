@@ -14,7 +14,7 @@ import { Link } from "react-router-dom";
 import { api, type AgentChoices, type AgentInstall, type LabMachine, type MachineCheck, type MachineDraft, type SettingsAgent, type SettingsCheck, type SandboxView, type SettingsProvider, type SettingsView } from "../api";
 import { useAgent, type AgentContext } from "../agent";
 import { Diff, Empty, ErrorBox, PageHead, Section, Status, useAct, When, GrowingTextarea } from "../components";
-import { useRepos, useSettings } from "../data";
+import { useMe, useRepos, useSettings } from "../data";
 import { useT } from "../i18n";
 import { Icon, type IconName } from "../icons";
 import { agentName } from "../agentPicker";
@@ -23,6 +23,7 @@ import { SettingsChangeCard } from "../settingsChange";
 import { ModelInput, MyAgentsSection, MyApisSection, MyDefaultChoice, ServiceSignIn } from "../agentAccounts";
 import { MyMachinesSection } from "../myMachines";
 import { MyNotesSection } from "../personNotes";
+import { LanguagePrefsCard } from "../translate";
 import { ApiForm, ApiSummary, modelsFor, PROTOCOLS } from "../providerForm";
 import { ForgesCard } from "../forgeSetup";
 import { FeishuSettingsCard, MyFeishuSettingsCard } from "../mainlines";
@@ -62,6 +63,8 @@ const TASKS: Record<string, string> = {
 export default function SettingsPage() {
   const t = useT();
   const agent = useAgent();
+  const me = useMe();
+  const canSeeFeishu = me.data?.can_see_feishu !== false;
   const view = useSettings();
   const tabs = [
     { id: "agents", label: t("Agents"), count: view.data?.agents.filter((a) => a.enabled).length },
@@ -69,7 +72,7 @@ export default function SettingsPage() {
     { id: "routing", label: t("Task routing") },
     { id: "usage", label: t("Usage") },
     { id: "labs", label: t("Test machines"), count: view.data?.labs.length },
-    { id: "feishu", label: t("Feishu") },
+    ...(canSeeFeishu ? [{ id: "feishu", label: t("Feishu") }] : []),
     { id: "system", label: t("System") },
     { id: "file", label: t("Settings file") },
   ];
@@ -154,6 +157,7 @@ export default function SettingsPage() {
           <AgentChoice v={v} ask={ask} />
           <AgentsTab v={v} ask={ask} />
           <MyAgentsSection />
+          <LanguagePrefsCard />
           <MyNotesSection />
           <SandboxCard />
         </div>
@@ -172,7 +176,7 @@ export default function SettingsPage() {
           <MyMachinesSection />
         </div>
       )}
-      {tab === "feishu" && (
+      {tab === "feishu" && canSeeFeishu && (
         <div className="stack" style={{ gap: 16 }}>
           <MyFeishuSettingsCard />
           <FeishuSettingsCard />

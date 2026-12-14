@@ -232,9 +232,10 @@ export function ReviewCard({
   const staffed: Staffed = rawStaffed in STAFFED ? (rawStaffed as Staffed) : "";
   const rawNeed = params.get("need") ?? "";
   const need: Needed = rawNeed in NEEDED ? (rawNeed as Needed) : "";
+  const canSeeFeishu = me.can_see_feishu !== false;
   const rawGroup = params.get("rgroup") ?? "";
   const groupBy: "" | "mainline" | "category" | "topic" =
-    rawGroup === "mainline" || rawGroup === "category" || rawGroup === "topic" ? rawGroup : "";
+    (rawGroup === "mainline" && canSeeFeishu) || rawGroup === "category" || rawGroup === "topic" ? rawGroup : "";
   const order = resolveHomeOrder(params);
   const urlOrder = params.get("rorder");
   useEffect(() => {
@@ -417,7 +418,7 @@ export function ReviewCard({
             className="review-sort"
           >
             <option value="">{t("No grouping")}</option>
-            <option value="mainline">{t("Group by mainline")}</option>
+            {canSeeFeishu && <option value="mainline">{t("Group by mainline")}</option>}
             <option value="category">{t("Group by category")}</option>
             <option value="topic">{t("Group by task")}</option>
           </select>

@@ -76,6 +76,13 @@ from .api import (
 )
 from .auth import User, current_user
 from .chat import check_agent
+from .feishu_access import (
+    can_see_feishu,
+    invalidate_feishu_group_cache,
+    is_protected_feishu_open_id_change,
+    is_service_manager,
+    require_feishu_access,
+)
 from .feishu_bot import sync_feishu_chat_members
 from .mainlines import execute_feishu_feedback, pr_mainline_row
 
@@ -484,15 +491,20 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_view(service, user, repo)
+        feishu_ok = await can_see_feishu(service, user, repo)
         st = await _gather_dispatch_state(service, repo, user.login)
         profile = st["profile"]
         gate = await shows_gate(service, user, repo, profile) if profile else None
         acc = await access_of(service, user, repo)
-        sprint_plan = await load_dispatch_plan(service.store, repo)
-        digest_config = await load_digest_config(service.store, repo)
+        sprint_plan = (
+            await load_dispatch_plan(service.store, repo) if feishu_ok else None
+        )
+        digest_config = (
+            await load_digest_config(service.store, repo) if feishu_ok else {}
+        )
         feishu_st = (
             await service.a.feishu.status()
-            if service.a.feishu is not None
+            if (feishu_ok and service.a.feishu is not None)
             else {"app_configured": False, "webhook_configured": False}
         )
         active_jobs = await service.store.list_jobs(
@@ -507,20 +519,47 @@ def build_router() -> APIRouter:
             if active_jobs
             else None
         )
+        workloads = [w.model_dump(mode="json") for w in st["workloads"]]
+        unstaffed_prs = st["unstaffed_prs"]
+        assigned_prs = st["assigned_prs"]
+        my_desk = st["my_desk"].model_dump(mode="json")
+        if not feishu_ok:
+            for w in workloads:
+                w["feishu_open_id"] = ""
+            unstaffed_prs = [{**p, "mainline": None} for p in unstaffed_prs]
+            assigned_prs = [{**p, "mainline": None} for p in assigned_prs]
+            for bucket in (
+                "my_reviews",
+                "my_owned_prs",
+                "my_issues",
+                "recommended_for_me",
+            ):
+                if isinstance(my_desk.get(bucket), list):
+                    my_desk[bucket] = [
+                        {**item, "mainline_title": ""}
+                        if isinstance(item, dict)
+                        else item
+                        for item in my_desk[bucket]
+                    ]
         return {
             "repo": repo,
-            "workloads": [w.model_dump(mode="json") for w in st["workloads"]],
+            "workloads": workloads,
             "court_counts": st["court_counts"],
-            "unstaffed_prs": st["unstaffed_prs"],
-            "assigned_prs": st["assigned_prs"],
+            "unstaffed_prs": unstaffed_prs,
+            "assigned_prs": assigned_prs,
             "unowned_issues": st["unowned_issues"],
             "sla_alerts": [a.model_dump(mode="json") for a in st["sla_alerts"]],
-            "my_desk": st["my_desk"].model_dump(mode="json"),
+            "my_desk": my_desk,
             "sprint_plan": sprint_plan,
             "digest_config": digest_config,
-            "digest_preview": st["digest_preview"],
-            "feishu_configured": bool(
-                feishu_st.get("app_configured") or feishu_st.get("webhook_configured")
+            "digest_preview": st["digest_preview"] if feishu_ok else "",
+            "feishu_configured": (
+                bool(
+                    feishu_st.get("app_configured")
+                    or feishu_st.get("webhook_configured")
+                )
+                if feishu_ok
+                else False
             ),
             "can_assign": Grant.PR_ASSIGN in acc.grants,
             "can_configure": bool(gate and gate.allowed),
@@ -548,6 +587,24 @@ def build_router() -> APIRouter:
             if not decision.allowed:
                 raise HTTPException(403, decision.reason)
 
+        manager = await is_service_manager(service, user.login)
+        existing_oids = {
+            p.feishu_open_id.strip()
+            for p in await service.store.list_member_dispatch(repo)
+            if p.login.lower() == login.lower() and p.feishu_open_id
+        }
+        if not manager and is_protected_feishu_open_id_change(
+            body.feishu_open_id, existing_oids
+        ):
+            raise HTTPException(
+                403,
+                "only the service owner, a service admin, or the Feishu bot verification flow may bind a Feishu open_id (ou_...)",
+            )
+        feishu_val = body.feishu_open_id.strip()
+        if not feishu_val and not await can_see_feishu(service, user, repo):
+            # Preserve hidden existing open_id when a non-Feishu caller edits OOO/capacity.
+            feishu_val = next(iter(existing_oids), "")
+
         prof = MemberDispatchProfile(
             repo=repo,
             login=login.strip(),
@@ -556,13 +613,15 @@ def build_router() -> APIRouter:
             ooo_until=(body.ooo_until or "").strip() or None,
             ooo_note=body.ooo_note.strip(),
             focus_areas=[a.strip() for a in body.focus_areas if a.strip()],
-            feishu_open_id=body.feishu_open_id.strip(),
+            feishu_open_id=feishu_val,
             exclude_from_review=body.exclude_from_review,
             exclude_reason=body.exclude_reason.strip(),
             updated_by=user.login,
             updated_at=service.a.clock.now(),
         )
         await service.store.save_member_dispatch(prof)
+        if manager:
+            invalidate_feishu_group_cache(service.store)
         await service.store.add_audit(
             AuditEntry(
                 kind="dispatch",
@@ -592,6 +651,8 @@ def build_router() -> APIRouter:
                 service, user, repo, Grant.PR_ASSIGN, "assign PRs and issues to others"
             )
 
+        feishu_ok = await can_see_feishu(service, user, repo)
+        notify_feishu = bool(body.notify_feishu and feishu_ok)
         now = service.a.clock.now()
         profiles_by_low = {
             p.login.lower(): p for p in await service.store.list_member_dispatch(repo)
@@ -646,7 +707,7 @@ def build_router() -> APIRouter:
                     title = isnap.title
                 applied += 1
 
-            if body.notify_feishu and service.a.feishu is not None:
+            if notify_feishu and service.a.feishu is not None:
                 prof = profiles_by_low.get(login.lower())
                 by_prof = profiles_by_low.get(user.login.lower())
                 b_url = str(getattr(service.settings, "base_url", "") or "").rstrip("/")
@@ -692,7 +753,7 @@ def build_router() -> APIRouter:
 
         # Best-effort: refresh any connected Feishu PR Assignment doc with write_back enabled
         docs_refreshed = 0
-        if applied > 0 and service.a.feishu is not None:
+        if applied > 0 and feishu_ok and service.a.feishu is not None:
             roadmap = await service.knowledge.mainlines(repo)
             if roadmap is not None:
                 assign_doc_ids = [
@@ -766,6 +827,7 @@ def build_router() -> APIRouter:
         await require_grant(
             service, user, repo, Grant.SCORE, "generate weekly sprint & dispatch plan"
         )
+        await require_feishu_access(service, user, repo)
         chosen = body.agent.strip() if body.agent and body.agent.strip() else None
         if chosen:
             check_agent(service, chosen)
@@ -788,6 +850,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         profile = await service.profiles.active(repo)
         if profile is None:
             raise HTTPException(404, f"{repo} has no active profile yet")
@@ -807,6 +870,7 @@ def build_router() -> APIRouter:
             "last_sent_at": prev.get("last_sent_at"),
         }
         await save_digest_config(service.store, repo, cfg)
+        invalidate_feishu_group_cache(service.store)
         await service.store.add_audit(
             AuditEntry(
                 kind="dispatch",
@@ -830,6 +894,7 @@ def build_router() -> APIRouter:
         await require_grant(
             service, user, repo, Grant.PR_ASSIGN, "send Feishu task center digest"
         )
+        await require_feishu_access(service, user, repo)
         if service.a.feishu is None:
             raise HTTPException(409, "Feishu adapter is not enabled on this host")
         st = await _gather_dispatch_state(service, repo, user.login)
@@ -911,6 +976,7 @@ def build_router() -> APIRouter:
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
+        await require_feishu_access(service, user, repo)
         profile = await service.profiles.active(repo)
         if profile is None:
             raise HTTPException(404, f"{repo} has no active profile yet")

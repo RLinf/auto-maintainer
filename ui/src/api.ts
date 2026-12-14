@@ -80,6 +80,13 @@ export function qs(params: Record<string, string | number | boolean | undefined 
 
 // ---- Types mirroring the API responses (only the fields the UI reads). ----
 
+export type PostLanguageChoice = "repo" | "en" | "zh";
+
+export interface UserLanguagePrefs {
+  display_in_user_language: boolean;
+  post_language: PostLanguageChoice;
+}
+
 export interface Me {
   login: string;
   name: string;
@@ -92,6 +99,10 @@ export interface Me {
   paused: boolean;
   pending_questions: number;
   can_post_as_me?: boolean;
+  /** Whether the user passes the Feishu group membership gate for Feishu/Roadmap/Mainlines. */
+  can_see_feishu?: boolean;
+  /** User's review/comment display & posting language preferences. */
+  language_prefs?: UserLanguagePrefs;
   /** A read of their access on the forge is under way: ask again shortly. */
   rechecking?: boolean;
 }
@@ -1158,6 +1169,8 @@ export interface ProposalWithAction extends Proposal {
   waits_on_me?: boolean;
   /** Whether the viewer may change it: whoever decides it, and the owners of its PR. */
   can_edit?: boolean;
+  /** The repository's configured public language (``en`` or ``zh``). */
+  public_language?: string;
   /** For a fix or merge: whether the viewer may push to the PR's branch (``null``: unknown). */
   can_push?: boolean | null;
 }

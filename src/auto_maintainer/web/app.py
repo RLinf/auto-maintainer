@@ -45,6 +45,7 @@ from . import (
     aliases,
     api,
     auth,
+    capabilities,
     chat,
     dispatch,
     feishu_bot,
@@ -169,6 +170,7 @@ def create_app(
             WebhookCheck(verify_webhook, webhook_target, webhook_secret_env),
         )
     app.include_router(api.build_router())
+    app.include_router(capabilities.build_router())
     app.include_router(records_router())
     app.include_router(chat.build_router())
     app.include_router(settings.build_router())
@@ -346,7 +348,9 @@ def install_recent(app: FastAPI) -> None:
 def install_csrf(app: FastAPI) -> None:
     """Every state-changing ``/api`` call must echo the ``am_csrf`` cookie in a header.
     A signed-in browser that lost the cookie gets a new one with its next read, so a
-    reload is enough to make changes again."""
+    reload is enough to make changes again. Active sessions also slide their expiry
+    forward automatically so only ``SESSION_DAYS`` of inactivity requires signing in
+    again."""
 
     @app.middleware("http")
     async def csrf(request: Request, call_next: Any) -> Response:
@@ -359,15 +363,28 @@ def install_csrf(app: FastAPI) -> None:
                     {"detail": "missing or wrong CSRF token"}, status_code=403
                 )
         response = await call_next(request)
+        if response.status_code >= 500 or response.status_code == 401:
+            return response
+        sessions: auth.Sessions = request.app.state.sessions
+        sess = sessions.verify(request.cookies.get(auth.SESSION_COOKIE))
+        if sess is None:
+            return response
+        set_cookies = response.headers.getlist("set-cookie")
+        has_session_cookie = any(
+            value.startswith(f"{auth.SESSION_COOKIE}=") for value in set_cookies
+        )
         if (
+            not has_session_cookie
+            and request.url.path != "/api/events"
+            and not response.headers.get("content-type", "").startswith(EVENT_STREAM)
+            and sessions.needs_refresh(sess)
+        ):
+            auth.refresh_session(request, response, sess)
+        elif (
             safe
             and not request.cookies.get(auth.CSRF_COOKIE)
-            and request.app.state.sessions.verify(
-                request.cookies.get(auth.SESSION_COOKIE)
-            )
             and not any(
-                value.startswith(f"{auth.CSRF_COOKIE}=")
-                for value in response.headers.getlist("set-cookie")
+                value.startswith(f"{auth.CSRF_COOKIE}=") for value in set_cookies
             )
         ):
             auth.issue_csrf(request, response)

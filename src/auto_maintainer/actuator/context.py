@@ -182,13 +182,17 @@ class ExecContext:
             allowed.add(pr.author)
             allowed.update(await self.code_owners(profile, pr.paths))
         entities = await self.knowledge.internal_entities(profile.repo, profile)
+        explicit_lang = str(action.payload.get("post_language") or "").strip().lower()
+        enforce_lang = action.kind != ActionKind.PR_MERGE and (
+            not explicit_lang or explicit_lang.startswith("en")
+        )
         public, _warnings = make_public(
             text,
             profile,
             allowed,
             entities,
             tiers=action.kind not in TIER_BLIND,
-            language=action.kind != ActionKind.PR_MERGE,
+            language=enforce_lang,
         )
         return public
 

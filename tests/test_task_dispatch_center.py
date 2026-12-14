@@ -458,6 +458,8 @@ async def test_dispatch_store_web_api_plan_and_feishu_digest(tmp_path: Path) -> 
     h = await Harness.create(tmp_path)
     try:
         h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.service.settings.code_repo = REPO
+        h.service.settings.owner = "maria"
         h.forge.set_permission(REPO, "alice", Permission.WRITE)
         h.forge.set_permission(REPO, "bob", Permission.WRITE)
         h.feishu.webhook_configured = True
@@ -501,7 +503,13 @@ async def test_dispatch_store_web_api_plan_and_feishu_digest(tmp_path: Path) -> 
 
         app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
 
-        # Non-maintainer alice can update HER OWN profile, but gets 403 for bob's profile
+        # Pre-bind alice's verified Feishu open_id (only owner/admin or bot verification sets ou_...)
+        await h.store.save_member_dispatch(
+            MemberDispatchProfile(repo=REPO, login="alice", feishu_open_id="ou_alice")
+        )
+
+        # Non-maintainer alice can update HER OWN profile (keeping her bound ou_alice),
+        # but gets 403 for bob's profile
         async with _client(app, "alice") as ca:
             own = await ca.put(
                 f"/api/repos/{REPO}/dispatch/members/alice",

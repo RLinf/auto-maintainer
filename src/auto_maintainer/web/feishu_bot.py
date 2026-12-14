@@ -62,6 +62,7 @@ from ..playbooks.prompts import schema_hint, untrusted
 from ..service import Service
 from .api import access_of, service_of, shows_owner, visible_repos
 from .auth import SESSION_COOKIE, User, current_user
+from .capabilities import capabilities_prompt_block, execute_api_call
 from .chat import (
     MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENTS_PER_MESSAGE,
@@ -81,6 +82,7 @@ from .chat import (
     run_chat_with_escalation,
     turn_route,
 )
+from .feishu_access import can_see_feishu, invalidate_feishu_group_cache
 from .records import open_door, reading_line
 
 log = logging.getLogger(__name__)
@@ -772,6 +774,7 @@ async def record_feishu_chat(
     items = [x for x in items if x.get("chat_id") != cid]
     items.insert(0, {"chat_id": cid, "last_seen_at": now_iso})
     await store.set_state(_FEISHU_KNOWN_CHATS_STATE, items[:20])
+    invalidate_feishu_group_cache(store)
 
 
 async def list_known_feishu_chats(store: Any) -> list[str]:
@@ -1136,6 +1139,39 @@ async def _pending_requests_for_thread(
     return out
 
 
+async def _pending_proposals_and_changes_for_thread(
+    service: Service, thread_id: str
+) -> list[tuple[str, str, str]]:
+    """Return pending ``(kind, id, label)`` proposals and memory changes created in
+    ``thread_id`` (oldest first), where ``kind`` is ``"proposal"`` or ``"memory"``."""
+    prop_ids: list[str] = []
+    change_ids: list[str] = []
+    for m in await service.store.list_messages(thread_id):
+        for pid in m.proposals:
+            if pid not in prop_ids:
+                prop_ids.append(pid)
+        for cid in m.changes:
+            if cid not in change_ids:
+                change_ids.append(cid)
+    out: list[tuple[str, str, str]] = []
+    for pid in prop_ids:
+        prop = await service.store.get_proposal(pid)
+        if prop is not None and str(prop.state) == "pending":
+            rec = await service.store.get_action(prop.action_id)
+            desc = (
+                f"{rec.action.kind} {rec.action.repo}"
+                + (f"#{rec.action.number}" if rec.action.number else "")
+                if rec is not None
+                else prop.repo
+            )
+            out.append(("proposal", prop.id, desc))
+    for cid in change_ids:
+        ch = await service.store.get_memory_change(cid)
+        if ch is not None and str(ch.state) == "open":
+            out.append(("memory", ch.id, ch.title[:70]))
+    return out
+
+
 async def _handle_feishu_decision_command(
     service: Service,
     *,
@@ -1146,14 +1182,108 @@ async def _handle_feishu_decision_command(
     chat_id: str,
     base_url: str,
     zh: bool,
+    app: Any = None,
 ) -> dict[str, Any] | None:
-    """Intercept instant approve/decline commands in Feishu when pending requests exist."""
+    """Intercept instant approve/decline commands in Feishu for pending request cards,
+    proposals, or memory changes in this thread."""
     parsed = _parse_feishu_decision_cmd(cleaned)
     if parsed is None:
         return None
     pending = await _pending_requests_for_thread(service, thread.id)
     if not pending:
-        return None
+        pending_items = await _pending_proposals_and_changes_for_thread(
+            service, thread.id
+        )
+        if not pending_items or app is None:
+            return None
+        decision, targets, decide_all = parsed
+        chosen_items: list[tuple[str, str, str]] = []
+        if decide_all:
+            chosen_items = list(pending_items)
+        elif targets:
+            by_id = {iid.lower(): item for item in pending_items for iid in (item[1],)}
+            for tok in targets:
+                low = tok.lower()
+                if low in by_id:
+                    chosen_items.append(by_id[low])
+                    continue
+                hits = [it for it in pending_items if it[1].lower().startswith(low)]
+                if len(hits) == 1:
+                    chosen_items.append(hits[0])
+                    continue
+                if tok.isdigit():
+                    idx = int(tok) - 1
+                    if 0 <= idx < len(pending_items):
+                        chosen_items.append(pending_items[idx])
+            seen: set[str] = set()
+            chosen_items = [
+                it for it in chosen_items if not (it[1] in seen or seen.add(it[1]))
+            ]
+        else:
+            chosen_items = (
+                [pending_items[-1]] if len(pending_items) == 1 else list(pending_items)
+            )
+        if not chosen_items:
+            return None
+        ok_rows: list[str] = []
+        err_rows: list[str] = []
+        decided_ids: list[str] = []
+        for kind_tag, iid, desc in chosen_items:
+            if kind_tag == "proposal":
+                ep = (
+                    f"/api/proposals/{iid}/approve"
+                    if decision == "approve"
+                    else f"/api/proposals/{iid}/reject"
+                )
+                body = {} if decision == "approve" else {"reason": "rejected in Feishu"}
+            else:
+                ep = (
+                    f"/api/memory/changes/{iid}/approve"
+                    if decision == "approve"
+                    else f"/api/memory/changes/{iid}/reject"
+                )
+                body = {} if decision == "approve" else {"reason": "rejected in Feishu"}
+            res = await execute_api_call(
+                app, service, user, method="POST", path=ep, payload=body
+            )
+            if res.ok:
+                decided_ids.append(iid)
+                verb_zh = "已批准" if decision == "approve" else "已拒绝"
+                verb_en = "Approved" if decision == "approve" else "Rejected"
+                icon = "✅" if decision == "approve" else "❌"
+                ok_rows.append(
+                    f"- {icon} {verb_zh} `{iid}`（{desc}）"
+                    if zh
+                    else f"- {icon} {verb_en} `{iid}` ({desc})"
+                )
+            else:
+                err_rows.append(f"- ⚠️ `{iid}`：{res.note}")
+        parts: list[str] = []
+        if ok_rows:
+            parts.append("\n".join(ok_rows))
+        if err_rows:
+            parts.append("\n".join(err_rows))
+        msg = "\n\n".join(parts)
+        card = _reply_card(
+            "auto-maintainer · 审批完成"
+            if decision == "approve" and zh
+            else "auto-maintainer · 已拒绝"
+            if zh
+            else "auto-maintainer · Approved"
+            if decision == "approve"
+            else "auto-maintainer · Rejected",
+            msg,
+            template="green" if ok_rows and not err_rows else "orange",
+            dashboard_url=feishu_chat_url(base_url, thread.id) if base_url else "",
+            zh=zh,
+        )
+        await _send_reply(service, message_id, chat_id, card)
+        return {
+            "ok": bool(ok_rows),
+            "bound": True,
+            "decided": decided_ids,
+            "reply": msg,
+        }
 
     decision, targets, decide_all = parsed
     selected: list[Any] = []
@@ -1446,6 +1576,7 @@ async def sync_feishu_chat_members(
         )
 
     if matched:
+        invalidate_feishu_group_cache(service.store)
         await service.store.add_audit(
             AuditEntry(
                 kind="dispatch",
@@ -1823,7 +1954,7 @@ async def handle_feishu_message(
         zh=zh,
     )
 
-    # Instant in-Feishu approve/decline for pending improve / add_repo request cards
+    # Instant in-Feishu approve/decline for pending requests, proposals, or memory changes
     if message_type == "text" and not resources:
         decided = await _handle_feishu_decision_command(
             service,
@@ -1834,6 +1965,7 @@ async def handle_feishu_message(
             chat_id=chat_id,
             base_url=base_url,
             zh=zh,
+            app=getattr(door, "app", None),
         )
         if decided is not None:
             return decided
@@ -1938,6 +2070,7 @@ async def handle_feishu_message(
             else "Reply in the same language the user writes in."
         )
         guide_text = await _guide(service)
+        feishu_ok = await can_see_feishu(service, user)
         prompt = "\n\n".join(
             part
             for part in [
@@ -1946,10 +2079,10 @@ async def handle_feishu_message(
                 f"to @{user.login} (managed repositories visible to them: {', '.join(repos) or 'none'}; "
                 f"default repository for this chat: {target_repo or 'none'}). "
                 f"{reply_lang_line} "
-                "You have the EXACT same capabilities as the dashboard's 'Ask the agent' assistant, governed by the user's real permissions. "
+                "You have the EXACT same full dashboard capabilities as the web dashboard, governed by the user's real permissions. "
                 "Keep your reply concise and scannable in Feishu Markdown. "
                 + (
-                    f"Prefer Auto-Maintainer dashboard links ({base_url}) over GitHub URLs whenever referencing PRs, issues, or views: "
+                    f"When referencing PRs, issues, or views as helpful links, prefer Auto-Maintainer dashboard links ({base_url}): "
                     f"PR={base_url}/pr/<owner>/<repo>/<number> (NEVER /prs/...), "
                     f"Issue={base_url}/issues/<owner>/<repo>/<number>, "
                     f"Merge={base_url}/merge, Inbox={base_url}/inbox, "
@@ -1960,6 +2093,7 @@ async def handle_feishu_message(
                 )
                 + "Whenever addressing, assigning, or mentioning a teammate in Feishu, write `@github_login` (e.g. `@panhe1818`, without backticks) so Feishu automatically pings them with a native @mention. "
                 "Put any requested state change in `proposals`: "
+                "api_call (UNIVERSAL: execute ANY permitted dashboard write endpoint directly — pass `method` POST/PUT/PATCH/DELETE, `path` '/api/...', and `payload` JSON; discover exact paths & schemas via `am-read '/api/capabilities?q=<keyword>'`), "
                 "assign (add/remove/replace PR or issue assignees — runs at once if permitted), "
                 "schedule_merge (arm/unarm/reorder PRs on the Merge Schedule — runs at once if permitted), "
                 "exclude_reviewer (exclude/re-enable members in review recommendations — maintainer-gated), "
@@ -1973,8 +2107,9 @@ async def handle_feishu_message(
                 "code_merge (service owner/maintainer ONLY, checked via `code_maintainer`: merge an open self-improvement PR on auto-maintainer's own repo — pass `number`, check `am-read /api/service` first; refuses conflicts or unpassed CI; never deploys by itself), "
                 "service_deploy (service owner/maintainer ONLY, checked via `code_maintainer`: deploy auto-maintainer's default branch commit — optional `sha` or omit for latest tip; only emit code_merge/service_deploy when the user explicitly asks to merge or deploy; when asked to merge and then deploy, emit both and merge runs first), "
                 "or label / comment / rerun / request_reviewers / nudge / close. "
-                "Never invent data: use `am-read /api/...` to inspect PRs, dispatch, merge schedule, mainlines, CI, settings, or Feishu docs (`am-read '/api/feishu/docs?repo=<owner>/<repo>'` for configured Scrum/Plan docs, or `am-read '/api/feishu/doc?url=<url>'` for any Feishu doc/wiki/bitable/sheet link). "
+                "Never invent data: use `am-read /api/...` to inspect PRs, dispatch, merge schedule, mainlines, CI, settings, capabilities (`am-read '/api/capabilities?q=...'`), or Feishu docs (`am-read '/api/feishu/docs?repo=<owner>/<repo>'` for configured Scrum/Plan docs, or `am-read '/api/feishu/doc?url=<url>'` for any Feishu doc/wiki/bitable/sheet link). "
                 "Internal priority scores are private when posting to GitHub.",
+                capabilities_prompt_block(can_see_feishu_flag=feishu_ok),
                 "GROUP CHAT PERMISSION ISOLATION: This is a shared multi-user group room. "
                 f"The CURRENT speaker for this turn is @{user.login}. "
                 "Every read (`am-read`) and every proposed action is strictly governed by "
@@ -2007,7 +2142,9 @@ async def handle_feishu_message(
                 else "",
                 reading_line(user.login),
                 await prefetch_feishu_docs_block(
-                    service, recent_user_text, allowed=bool(repos)
+                    service,
+                    recent_user_text,
+                    allowed=bool(repos) and feishu_ok,
                 ),
                 notes_block(
                     await load_notes(service.store, user.login), "conversations"
@@ -2106,6 +2243,7 @@ async def handle_feishu_message(
                     "bind_feishu",
                     "code_merge",
                     "service_deploy",
+                    "api_call",
                 )
             ):
                 filled_proposals.append(p.model_copy(update={"repo": target_repo}))
@@ -2122,6 +2260,7 @@ async def handle_feishu_message(
             agent=thread.agent,
             removed=removed,
             feishu_chat_id=chat_id if chat_type != "p2p" else "",
+            app=getattr(door, "app", None),
         )
         created_proposals = applied["created"]
         changes = applied["changes"]
@@ -2165,22 +2304,22 @@ async def handle_feishu_message(
 
     thread_url = feishu_chat_url(base_url, thread.id)
     if created_proposals:
-        link = f"：[前往确认]({thread_url or f'{base_url}/inbox'})" if base_url else ""
+        id_list = ", ".join(f"`{pid}`" for pid in created_proposals[:5])
+        link = f"（[详情]({thread_url or f'{base_url}/inbox'})）" if base_url else ""
         reply_parts.append(
-            f"📋 已生成 **{len(created_proposals)}** 项待审批操作{link}"
+            f"📋 已生成 **{len(created_proposals)}** 项待审批操作（{id_list}）{link} — 直接回复 **`批准`** / **`拒绝`**（或说明「用我账号发」等要求）即可原地执行，无需跳转网页。"
             if zh
-            else f"📋 Created **{len(created_proposals)}** proposal(s) awaiting approval{link}"
+            else f"📋 Created **{len(created_proposals)}** proposal(s) ({id_list}){link} — reply **`approve`** / **`reject`** (or specify options like 'post as me') right here without opening the dashboard."
         )
     if changes:
+        id_list = ", ".join(f"`{cid}`" for cid in changes[:5])
         link = (
-            f"：[查看 Diff 并应用]({thread_url or f'{base_url}/memory'})"
-            if base_url
-            else ""
+            f"（[查看 Diff]({thread_url or f'{base_url}/memory'})）" if base_url else ""
         )
         reply_parts.append(
-            f"⚙️ 已起草 **{len(changes)}** 项配置/规则变更{link}"
+            f"⚙️ 已起草 **{len(changes)}** 项配置/规则变更（{id_list}）{link} — 直接回复 **`批准`** / **`拒绝`** 即可原地应用。"
             if zh
-            else f"⚙️ Drafted **{len(changes)}** settings/lesson change(s){link}"
+            else f"⚙️ Drafted **{len(changes)}** settings/lesson change(s) ({id_list}){link} — reply **`approve`** / **`reject`** right here to apply."
         )
     card_actions: list[dict[str, Any]] = []
     if requests_list:

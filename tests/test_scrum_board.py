@@ -137,6 +137,8 @@ async def test_scrum_board_crud_feishu_sync_conflict_and_mainline_progress(
     h = await Harness.create(tmp_path)
     try:
         h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.service.settings.code_repo = REPO
+        h.service.settings.owner = "maria"
         h.feishu.app_configured = True
         await h.service.store.save_member_dispatch(
             MemberDispatchProfile(repo=REPO, login="maria", feishu_open_id="ou_maria")
@@ -515,6 +517,8 @@ async def test_scrum_board_aligns_with_embedded_bitable_and_writes_back(
     h = await Harness.create(tmp_path)
     try:
         h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.service.settings.code_repo = REPO
+        h.service.settings.owner = "maria"
         h.feishu.app_configured = True
 
         scrum_url = "https://infinigence.feishu.cn/wiki/Z8U3wQrOeiRmB4kYEV2c1CqGnub"
@@ -652,6 +656,8 @@ async def test_scrum_table_enriches_planning_signals_and_unlisted_high_prio(
     h = await Harness.create(tmp_path)
     try:
         h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.service.settings.code_repo = REPO
+        h.service.settings.owner = "maria"
         h.feishu.app_configured = True
 
         roadmap = MainlineRoadmap(

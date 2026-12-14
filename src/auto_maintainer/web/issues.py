@@ -638,11 +638,16 @@ def build_router() -> APIRouter:
                 and act.action.number == number
                 and act.action.kind in ISSUE_ACTION_KINDS
             ):
+                from .translate import normalize_lang_code
+
+                prof = await service.profiles.active(repo)
+                pub_lang = normalize_lang_code(prof.languages.public if prof else "en")
                 proposals.append(
                     {
                         **prop.model_dump(mode="json"),
                         "action": act.model_dump(mode="json"),
                         "can_decide": True,
+                        "public_language": pub_lang,
                         "requester": prop.requested_by
                         or act.action.provenance.requested_by,
                     }

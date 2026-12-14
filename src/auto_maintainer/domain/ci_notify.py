@@ -68,6 +68,8 @@ class CiNotifyState(BaseModel):
 
     gated_notified: bool = False
     """Whether maintainers were already alerted that this PR awaits ``ci_gate``."""
+    schedulable_notified: bool = False
+    """Whether maintainers were already alerted that this PR entered the Merge Schedule's ready queue."""
     approval_key: str = ""
     """``<sha>:<sorted_run_ids>`` last alerted for held fork workflow approval."""
     failure_key: str = ""
@@ -310,8 +312,9 @@ def _pr_link_line(
 def build_feishu_ci_actionable_card(
     pr: PrSnapshot,
     *,
-    kind: Literal["gated", "approval"],
+    kind: Literal["gated", "approval", "schedulable"],
     gate_label: str | None = None,
+    ci_state: str = "",
     workflows: Sequence[str] = (),
     approve_url: str | None = None,
     note: str = "",
@@ -349,6 +352,52 @@ def build_feishu_ci_actionable_card(
                 lines.append(f"**Action:** [Approve runs on GitHub]({approve_url})")
             lines.append(f"\n💬 Reply directly here: `run ci #{pr.number}`")
         template = "orange"
+    elif kind == "schedulable":
+        if zh:
+            if ci_state == "passed":
+                header_title = f"可调度合并提醒 · PR #{pr.number}"
+                status_line = "**状态：** PR 已通过审批与就绪检查，当前 CI 已通过，可直接加入合并队列。"
+            elif ci_state == "approval":
+                header_title = f"可调度 CI 提醒 · PR #{pr.number}"
+                status_line = "**状态：** PR 已通过审批与就绪检查，Fork 工作流等待批准运行，可批准 CI 或加入合并队列。"
+            elif ci_state == "running":
+                header_title = f"可调度 CI 提醒 · PR #{pr.number}"
+                status_line = "**状态：** PR 已通过审批与就绪检查，CI 正在运行中，可提前加入合并队列。"
+            elif ci_state == "failed":
+                header_title = f"可调度 CI 提醒 · PR #{pr.number}"
+                status_line = "**状态：** PR 已通过审批与就绪检查，当前有失败的 CI 检查，可加入合并队列重跑或诊断。"
+            else:
+                header_title = f"可调度 CI 提醒 · PR #{pr.number}"
+                status_line = "**状态：** PR 已通过审批与就绪检查，已进入可调度队列，可运行 CI 或加入合并队列。"
+            lines.append(status_line)
+            if note:
+                lines.append(f"**说明：** {note}")
+            lines.append(
+                f"\n💬 可直接回复我：`把 #{pr.number} 加入合并队列` 或 `给 #{pr.number} 跑 CI`"
+            )
+        else:
+            if ci_state == "passed":
+                header_title = f"Ready to Schedule · PR #{pr.number}"
+                status_line = "**Status:** PR meets all scheduling checks and CI passed; ready to add to the merge queue."
+            elif ci_state == "approval":
+                header_title = f"Schedulable CI · PR #{pr.number}"
+                status_line = "**Status:** PR meets all scheduling checks with held fork workflow(s); ready to approve CI or schedule."
+            elif ci_state == "running":
+                header_title = f"Schedulable CI · PR #{pr.number}"
+                status_line = "**Status:** PR meets all scheduling checks while CI is running; ready to add to the merge queue."
+            elif ci_state == "failed":
+                header_title = f"Schedulable CI · PR #{pr.number}"
+                status_line = "**Status:** PR meets all scheduling checks with failing CI; ready to schedule for rerun/diagnosis."
+            else:
+                header_title = f"Schedulable CI · PR #{pr.number}"
+                status_line = "**Status:** PR meets all scheduling checks and is ready to run CI or enter the merge queue."
+            lines.append(status_line)
+            if note:
+                lines.append(f"**Note:** {note}")
+            lines.append(
+                f"\n💬 Reply directly here: `schedule merge #{pr.number}` or `run ci #{pr.number}`"
+            )
+        template = "turquoise"
     else:
         label_disp = f"`{gate_label}`" if gate_label else "`ci_gate`"
         if zh:

@@ -156,6 +156,13 @@ from .api import (
     visible_repos,
 )
 from .auth import User, current_user
+from .capabilities import capabilities_prompt_block, execute_api_call
+from .feishu_access import (
+    can_see_feishu,
+    invalidate_feishu_group_cache,
+    is_feishu_memory_path,
+    require_feishu_access,
+)
 from .live_turns import LiveTurns, Stopped
 from .merge_schedule import _item as _merge_item
 from .merge_schedule import gate_of, schedule_brief
@@ -370,6 +377,8 @@ async def can_access_thread(service: Any, user: User, thread: ChatThread) -> boo
     is_owner = (await shows_owner(service, user.login)).allowed
     if is_owner or service.access.is_admin(user.login):
         return True
+    if thread.feishu_chat_id and not await can_see_feishu(service, user, thread.repo):
+        return False
     if thread.members:
         allowed_set = {m.lower() for m in thread.members} | {thread.owner.lower()}
         if user.login.lower() not in allowed_set:
@@ -824,6 +833,7 @@ class ProposedAction(BaseModel):
         "bind_feishu",
         "code_merge",
         "service_deploy",
+        "api_call",
     ]
     repo: str = Field(
         default="",
@@ -953,6 +963,18 @@ class ProposedAction(BaseModel):
     sha: str = Field(
         default="",
         description="For kind=service_deploy: optional commit SHA (7-40 hex characters) on the service's code repository default branch; omit to deploy the latest fetched tip (or the commit just created by a preceding code_merge in the same turn).",
+    )
+    method: Literal["POST", "PUT", "PATCH", "DELETE"] = Field(
+        default="POST",
+        description="For kind=api_call: HTTP write method (POST, PUT, PATCH, or DELETE) of the dashboard API endpoint.",
+    )
+    path: str = Field(
+        default="",
+        description="For kind=api_call: relative dashboard API path (e.g. '/api/proposals/prop_123/approve', '/api/repos/owner/repo/pause', '/api/me/language-prefs'). Discover exact paths and body schemas via `am-read '/api/capabilities?q=<keyword>'`.",
+    )
+    payload: dict[str, Any] = Field(
+        default_factory=dict,
+        description="For kind=api_call: JSON request body object matching the endpoint's schema from `/api/capabilities`.",
     )
 
     @field_validator("number", "run_id", mode="after")
@@ -1229,6 +1251,7 @@ def build_router() -> APIRouter:
             check_agent(service, body.agent)
         fcid = (body.feishu_chat_id or "").strip() or None
         if body.kind == "group" and fcid:
+            await require_feishu_access(service, user, repo)
             # Reuse existing group room linked to this Feishu group if one already exists
             for existing in await service.store.list_group_threads():
                 if existing.feishu_chat_id == fcid and await can_access_thread(
@@ -1658,7 +1681,16 @@ async def _run_turn(
             settings_block = await _settings_block(service, user)
         else:
             left_out.append("the service settings (`am-read /api/settings`)")
+        feishu_ok = await can_see_feishu(service, user, thread.repo)
         memory_index = await service.knowledge.memory_index(thread.repo)
+        if not feishu_ok and memory_index:
+            memory_index = "\n".join(
+                line
+                for line in memory_index.splitlines()
+                if not is_feishu_memory_path(line.lstrip("-* ").split()[0])
+                and "/roadmap/" not in line.lower()
+                and "roadmap/" not in line.lower()
+            )
         workdir, where = await _workdir(service, thread)
         att_dir = _attachments_dir(service, thread_id)
         reference_dirs = [att_dir] if att_dir.is_dir() else []
@@ -1714,8 +1746,8 @@ async def _run_turn(
                 "(an improve request: the person who asked, when they are a member of a repository the service "
                 "manages, or else the owner of this service). Say "
                 "which of these happens; never ask the maintainer to approve a lesson they may save. Internal priorities "
-                "are private: never put them in public text. Before proposing improve, check the service guide below: "
-                "if the dashboard or a proposal already does what is asked, say how instead. When the maintainer asks for "
+                "are private: never put them in public text. Before proposing improve, check `/api/capabilities` and the service guide below: "
+                "if a dashboard API (`kind=api_call`) or another proposal kind ALREADY does what is asked, EXECUTE IT DIRECTLY for the user instead of proposing improve or telling them to click the web UI! When the maintainer asks for "
                 "something the service cannot do yet, or for a change in how it works that needs code rather than a "
                 "setting or a lesson, propose kind=improve with a request that says what they asked for, at the "
                 "size they asked for it, and leaves the design to the agent that implements it: once the card is "
@@ -1732,6 +1764,7 @@ async def _run_turn(
                 "(check `am-read /api/service` first for PR numbers, readiness, and commits); when they ask "
                 "to merge and then deploy, emit both and the service merges first and deploys the merged commit "
                 "only if the merge succeeds.",
+                capabilities_prompt_block(can_see_feishu_flag=feishu_ok),
                 await _guide(service),
                 f"Your working directory is {where}.",
                 "Files attached by the user are mounted read-only at the paths listed under "
@@ -1741,7 +1774,7 @@ async def _run_turn(
                 else "",
                 reading_line(user.login),
                 await prefetch_feishu_docs_block(
-                    service, latest_user_text, allowed=bool(repos)
+                    service, latest_user_text, allowed=bool(repos) and feishu_ok
                 ),
                 "GROUP CHAT PERMISSION ISOLATION: This is a shared multi-user group room. "
                 f"The CURRENT speaker for this turn is @{user.login}. "
@@ -1864,6 +1897,7 @@ async def _run_turn(
             agent=thread.agent,
             removed=removed,
             feishu_chat_id=thread.feishu_chat_id or "",
+            app=getattr(door, "app", None),
         )
         created = applied["created"]
         changes = applied["changes"]
@@ -2121,7 +2155,9 @@ async def _page_block(
             "The maintainer is on the Settings page: requests here are about the "
             "service settings below unless they name a repository."
         )
-    elif context.page == "roadmap":
+    elif context.page == "roadmap" and await can_see_feishu(
+        service, user, context.repo
+    ):
         lines.append(
             "The maintainer is on the Task mainlines / PR Assignment hub (/roadmap). "
             "Use `am-read /api/repos/<repo>/dispatch` for live PR assignments, unstaffed PRs, "
@@ -2814,7 +2850,11 @@ async def _chat_assign(
                     at=now,
                 )
             )
-            if p.notify_feishu and service.a.feishu is not None:
+            if (
+                p.notify_feishu
+                and service.a.feishu is not None
+                and await can_see_feishu(service, user, matched)
+            ):
                 prof = profiles_by_low.get(lg.lower())
                 by_prof = profiles_by_low.get(user.login.lower())
                 b_url = str(getattr(service.settings, "base_url", "") or "").rstrip("/")
@@ -2899,7 +2939,11 @@ async def _chat_assign(
                 at=now,
             )
         )
-        if p.notify_feishu and service.a.feishu is not None:
+        if (
+            p.notify_feishu
+            and service.a.feishu is not None
+            and await can_see_feishu(service, user, matched)
+        ):
             prof = profiles_by_low.get(lg.lower())
             by_prof = profiles_by_low.get(user.login.lower())
             b_url = str(getattr(service.settings, "base_url", "") or "").rstrip("/")
@@ -3114,7 +3158,11 @@ async def _chat_run_ci(
             proposal_ids.append(prop.id)
 
     feishu_note = ""
-    if p.notify_feishu and service.a.feishu is not None:
+    if (
+        p.notify_feishu
+        and service.a.feishu is not None
+        and await can_see_feishu(service, user, matched)
+    ):
         digest_cfg = await load_digest_config(service.store, matched)
         chat_id = str(digest_cfg.get("chat_id") or "").strip() or None
         lang = str(digest_cfg.get("language") or "zh")
@@ -3462,6 +3510,7 @@ async def _chat_bind_feishu(
             )
             await service.store.save_member_dispatch(prof)
             bound_repos.append(repo)
+        invalidate_feishu_group_cache(service.store)
 
     await service.store.add_audit(
         AuditEntry(
@@ -3626,6 +3675,7 @@ async def apply_chat_proposals(
     agent: str | None = None,
     removed: list[str] | tuple[str, ...] = (),
     feishu_chat_id: str = "",
+    app: Any = None,
 ) -> dict[str, list[Any]]:
     """Apply all proposals returned by a chat turn (shared by Web chat and Feishu bot)."""
     created: list[str] = []
@@ -3780,6 +3830,24 @@ async def apply_chat_proposals(
             )
             if note:
                 notes.append(note)
+            continue
+        if p.kind == "api_call":
+            res = await execute_api_call(
+                app,
+                service,
+                user,
+                method=p.method,
+                path=p.path,
+                payload=p.payload,
+            )
+            if res.created_proposals:
+                created += res.created_proposals
+            if res.created_changes:
+                changes += res.created_changes
+            if res.created_jobs:
+                jobs += res.created_jobs
+            if res.note:
+                notes.append(res.note)
             continue
         if p.repo not in repos:
             continue

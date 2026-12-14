@@ -51,6 +51,7 @@ from ..domain.secrets import redact_secrets
 from ..playbooks.mainline_sync import DOC_CACHE_STATE, load_cached_doc
 from .api import require_view, service_of, shows_owner, visible_repos
 from .auth import SESSION_COOKIE, User, current_user
+from .feishu_access import require_feishu_access
 
 log = logging.getLogger(__name__)
 
@@ -74,11 +75,13 @@ def reading_line(login: str) -> str:
     return (
         f"You see everything {login} may see on the dashboard, not only the page they "
         "have open: `am-read /api/<path>` prints what that path of the dashboard's API "
-        "answers them, read-only (`am-read --index` lists every path; the service "
-        "guide names the useful ones). Read what you need before you answer, as often "
-        "as you need. You can also read Feishu documents via "
-        "`am-read '/api/feishu/docs?repo=<owner>/<repo>'` (configured Plan/Scrum/Assignment docs) "
-        "or `am-read '/api/feishu/doc?url=<feishu_url>'` (any Feishu Docx/Wiki/Bitable/Sheet URL). "
+        "answers them, read-only (`am-read --index` lists read paths; "
+        "`am-read '/api/capabilities?q=<keyword>'` lists EVERY executable dashboard write "
+        "action with its exact HTTP method, path, and Pydantic JSON body fields). "
+        "Read what you need before you answer or act, as often as you need. You can also "
+        "read Feishu documents via `am-read '/api/feishu/docs?repo=<owner>/<repo>'` "
+        "(configured Plan/Scrum/Assignment docs) or `am-read '/api/feishu/doc?url=<feishu_url>'` "
+        "(any Feishu Docx/Wiki/Bitable/Sheet URL). "
         "The page they have open says where to look first; it is not a limit."
     )
 
@@ -262,6 +265,7 @@ def build_router() -> APIRouter:
         or freshly fetched when ``refresh=true``)."""
         service = service_of(request)
         await require_view(service, user, repo)
+        await require_feishu_access(service, user, repo)
         roadmap = await service.knowledge.mainlines(repo)
         sources = [s for s in (roadmap.sources if roadmap else []) if s.enabled]
         if not sources:
@@ -318,6 +322,7 @@ def build_router() -> APIRouter:
             raise HTTPException(
                 403, "no visible managed repositories; cannot read Feishu documents"
             )
+        await require_feishu_access(service, user)
         ref = parse_feishu_url(url)
         if ref is None:
             raise HTTPException(

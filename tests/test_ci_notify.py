@@ -1070,8 +1070,13 @@ async def test_ci_dm_alerts_toggle_standby_and_playbook_disable(tmp_path: Path) 
     )
     try:
         await _bind_members(h)
-        h.service.settings.code_repo = REPO
-        h.service.settings.owner = "maria"
+        await h.service.store.set_state(
+            "feishu_known_chats",
+            [{"chat_id": "oc_team_group", "last_seen_at": T0.isoformat()}],
+        )
+        h.feishu.chat_members["oc_team_group"] = [
+            {"open_id": "ou_maria", "name": "Maria"}
+        ]
         # Toggle ci_dm_alerts off via the dispatch config API.
         async with _client(h, tmp_path, "maria") as c:
             res = await c.put(
@@ -1430,6 +1435,274 @@ async def test_schedulable_and_scheduled_ci_alerts_also_post_to_feishu_group(
             Event(kind=EventKind.PR_OPENED, repo=REPO, number=403, sha=pr.head_sha)
         )
         await h_off.settle()
-        assert h_off.feishu.sent_user_cards == []
+        assert len(h_off.feishu.sent_user_cards) == 0
     finally:
         await h_off.close()
+
+
+async def test_schedulable_notify_covers_no_gate_already_labeled_and_thread_resolve(
+    tmp_path: Path,
+) -> None:
+    """PRs entering the Merge Schedule ready queue notify even when:
+    1) the repo has no ci_gate label configured (e.g. RLinf-Hub),
+    2) the PR already carries the ci_gate label (CI passed or awaiting fork approval),
+    3) the repo's schedule.ready allows conflicts (no_conflict omitted), or
+    4) the last blocking review thread is resolved via PR_UPDATED."""
+    from auto_maintainer.domain.snapshot import ReviewThread
+
+    # Case 1: repo with NO ci_gate label configured; approved PR with passing CI -> notifies once!
+    h_nogate = await Harness.create(tmp_path / "nogate", layer={})
+    try:
+        await _bind_members(h_nogate)
+        await h_nogate.service.store.set_state(
+            "feishu_known_chats",
+            [{"chat_id": "oc_hub_group", "last_seen_at": T0.isoformat()}],
+        )
+        pr_hub = make_pr(
+            number=601,
+            title="Add VLA-MOPD",
+            labels=["enhancement"],
+            reviews=[
+                Review(
+                    id=1,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=T0,
+                )
+            ],
+            checks=[
+                _check(
+                    1,
+                    "commit-check",
+                    CheckStatus.COMPLETED,
+                    CheckConclusion.SUCCESS,
+                    run_id=600,
+                )
+            ],
+        )
+        h_nogate.forge.put_pr(pr_hub)
+        await h_nogate.service.bus.publish(
+            Event(
+                kind=EventKind.PR_REVIEW_SUBMITTED,
+                repo=REPO,
+                number=601,
+                sha=pr_hub.head_sha,
+            )
+        )
+        await h_nogate.settle()
+        assert [dest for dest, _ in h_nogate.feishu.sent_user_cards] == ["ou_maria"]
+        assert [cid for cid, _ in h_nogate.feishu.sent_cards] == ["oc_hub_group"]
+        title = h_nogate.feishu.sent_cards[0][1]["header"]["title"]["content"]
+        assert "可调度" in title and "601" in title
+
+        # Subsequent check event does not duplicate the schedulable alert.
+        await h_nogate.service.bus.publish(
+            Event(
+                kind=EventKind.CHECKS_COMPLETED,
+                repo=REPO,
+                number=601,
+                sha=pr_hub.head_sha,
+            )
+        )
+        await h_nogate.settle()
+        assert len(h_nogate.feishu.sent_user_cards) == 1
+        assert len(h_nogate.feishu.sent_cards) == 1
+    finally:
+        await h_nogate.close()
+
+    # Case 2 & 3 & 4: repo with ci_gate="run-ci" and schedule.ready omitting no_conflict.
+    h_gate = await Harness.create(
+        tmp_path / "gate",
+        layer={
+            "labels": {"roles": {"ci_gate": "run-ci"}},
+            "merge": {
+                "schedule": {
+                    "ready": [
+                        "approvals",
+                        "threads_resolved",
+                        "not_draft",
+                        "no_blocking_labels",
+                        "hygiene",
+                    ]
+                }
+            },
+        },
+    )
+    try:
+        await _bind_members(h_gate)
+        # 2a. Already has run-ci and CI passed, plus 1 unresolved thread -> NOT ready yet.
+        pr_labeled = make_pr(
+            number=602,
+            title="Docs leaderboard update",
+            labels=["run-ci"],
+            mergeable=Mergeable.CONFLICTING,
+            threads=[
+                ReviewThread(id="th1", path="README.md", line=1, is_resolved=False)
+            ],
+            reviews=[
+                Review(
+                    id=2,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=T0,
+                )
+            ],
+            checks=[
+                _check(
+                    2,
+                    "unit-tests",
+                    CheckStatus.COMPLETED,
+                    CheckConclusion.SUCCESS,
+                    run_id=601,
+                )
+            ],
+        )
+        h_gate.forge.put_pr(pr_labeled)
+        await h_gate.service.bus.publish(
+            Event(
+                kind=EventKind.PR_REVIEW_SUBMITTED,
+                repo=REPO,
+                number=602,
+                sha=pr_labeled.head_sha,
+            )
+        )
+        await h_gate.settle()
+        assert h_gate.feishu.sent_user_cards == []
+
+        # 2b. Resolving the last thread emits PR_UPDATED -> enters schedulable queue -> notifies!
+        pr_resolved = pr_labeled.model_copy(
+            update={
+                "threads": [
+                    ReviewThread(id="th1", path="README.md", line=1, is_resolved=True)
+                ]
+            }
+        )
+        h_gate.forge.put_pr(pr_resolved)
+        await h_gate.service.bus.publish(
+            Event(
+                kind=EventKind.PR_UPDATED,
+                repo=REPO,
+                number=602,
+                sha=pr_resolved.head_sha,
+                payload={"draft_changed": False, "threads_changed": True},
+            )
+        )
+        await h_gate.settle()
+        assert [dest for dest, _ in h_gate.feishu.sent_user_cards] == ["ou_maria"]
+        assert (
+            "602" in h_gate.feishu.sent_user_cards[0][1]["header"]["title"]["content"]
+        )
+
+        # 2c. Approved fork PR with run-ci and held workflow approval (unscheduled) -> notifies!
+        pr_fork = make_pr(
+            number=603,
+            title="Fork fix",
+            labels=["run-ci"],
+            reviews=[
+                Review(
+                    id=3,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=T0,
+                )
+            ],
+            checks=[_held(3, 603, workflow="CI Test")],
+        )
+        h_gate.forge.put_pr(pr_fork)
+        await h_gate.service.bus.publish(
+            Event(
+                kind=EventKind.PR_REVIEW_SUBMITTED,
+                repo=REPO,
+                number=603,
+                sha=pr_fork.head_sha,
+            )
+        )
+        await h_gate.settle()
+        assert len(h_gate.feishu.sent_user_cards) == 2
+        assert (
+            "603" in h_gate.feishu.sent_user_cards[1][1]["header"]["title"]["content"]
+        )
+
+        # 2d. PR_RECONCILED catches an already-approved unnotified PR, then skips
+        # creating any job on subsequent reconciles (and skips unapproved PRs).
+        pr_recon = make_pr(
+            number=604,
+            title="Already approved before restart",
+            labels=["run-ci"],
+            review_decision="APPROVED",
+            reviews=[
+                Review(
+                    id=4,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=T0,
+                )
+            ],
+            checks=[
+                _check(
+                    4,
+                    "unit-tests",
+                    CheckStatus.COMPLETED,
+                    CheckConclusion.SUCCESS,
+                    run_id=604,
+                )
+            ],
+        )
+        pr_unapproved = make_pr(number=605, title="Unapproved PR", labels=[])
+        h_gate.forge.put_pr(pr_recon)
+        h_gate.forge.put_pr(pr_unapproved)
+        await h_gate.service.store.save_snapshot(pr_recon)
+        await h_gate.service.store.save_snapshot(pr_unapproved)
+
+        for pr_item in (pr_recon, pr_unapproved):
+            await h_gate.service.bus.publish(
+                Event(
+                    kind=EventKind.PR_RECONCILED,
+                    repo=REPO,
+                    number=pr_item.number,
+                    sha=pr_item.head_sha,
+                )
+            )
+        await h_gate.settle()
+        assert len(h_gate.feishu.sent_user_cards) == 3
+        assert (
+            "604" in h_gate.feishu.sent_user_cards[2][1]["header"]["title"]["content"]
+        )
+        # Unapproved #605 created zero ci_notify jobs.
+        jobs_605 = [
+            j
+            for j in await h_gate.service.store.list_jobs(
+                playbooks=["ci_notify"], repo=REPO
+            )
+            if j.number == 605
+        ]
+        assert jobs_605 == []
+
+        # Second reconcile for #604 creates NO new job and sends NO duplicate.
+        before_jobs_604 = [
+            j
+            for j in await h_gate.service.store.list_jobs(
+                playbooks=["ci_notify"], repo=REPO
+            )
+            if j.number == 604
+        ]
+        await h_gate.service.bus.publish(
+            Event(
+                kind=EventKind.PR_RECONCILED,
+                repo=REPO,
+                number=604,
+                sha=pr_recon.head_sha,
+            )
+        )
+        await h_gate.settle()
+        after_jobs_604 = [
+            j
+            for j in await h_gate.service.store.list_jobs(
+                playbooks=["ci_notify"], repo=REPO
+            )
+            if j.number == 604
+        ]
+        assert len(after_jobs_604) == len(before_jobs_604)
+        assert len(h_gate.feishu.sent_user_cards) == 3
+    finally:
+        await h_gate.close()

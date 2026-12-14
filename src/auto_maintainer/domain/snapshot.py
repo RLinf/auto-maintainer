@@ -344,6 +344,7 @@ class PrSnapshot(_Model):
             "threads": [(t.id, t.is_resolved, len(t.comments)) for t in self.threads],
             "checks": [(c.id, c.status, c.conclusion) for c in self.checks],
             "mergeable": self.mergeable,
+            "review_decision": self.review_decision,
         }
         return hashlib.sha256(json.dumps(data, default=str).encode()).hexdigest()[:20]
 
