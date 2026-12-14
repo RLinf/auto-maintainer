@@ -77,3 +77,70 @@ async def test_a_review_draft_is_translated_for_reading_only(demo) -> None:
         assert after == before, "what is posted stays as it is"
     async with _as(app, "eve") as eve:
         assert (await eve.post(url, json={"to": "zh"})).status_code == 403
+
+
+async def test_review_draft_is_pretranslated_when_internal_language_differs(
+    demo,
+) -> None:
+    """When a repository's internal language (e.g. zh) differs from its public
+    language (en), review generation warms the SQLite translation cache before
+    finishing so opening the review hits the cache immediately."""
+    h, app = demo
+    profile = await h.service.profiles.active(REPO)
+    assert profile is not None
+    profile.languages.internal = "zh"
+
+    async with _as(app, "maria") as maria:
+        await maria.post("/api/reviews", json={"prs": [{"repo": REPO, "number": 42}]})
+        await h.settle()
+
+        # Pre-translation ran during the review job before completion!
+        tr_tasks = [t for t in h.runner.tasks if t.kind == "translate"]
+        assert len(tr_tasks) == 1
+        assert "into Simplified Chinese" in tr_tasks[0].prompt
+
+        [draft] = [
+            p
+            for p in (await maria.get("/api/proposals")).json()
+            if p["action"]["action"]["kind"] == "review.post"
+        ]
+        action_id = draft["action_id"]
+        before = (await h.store.get_action(action_id)).action.payload  # type: ignore[union-attr]
+
+        # First browser request hits SQLite cache immediately (0 extra agent calls!)
+        out = (
+            await maria.post(f"/api/actions/{action_id}/translate", json={"to": "zh"})
+        ).json()
+        assert out["cached"] is True
+        assert out["body"].startswith("*(中文)*")
+        assert len(out["comments"]) == len(before.get("comments") or [])
+        assert len([t for t in h.runner.tasks if t.kind == "translate"]) == 1
+        # Draft payload itself stays untouched in English (public language)
+        after = (await h.store.get_action(action_id)).action.payload  # type: ignore[union-attr]
+        assert after == before
+
+
+async def test_pretranslation_failure_never_blocks_review_draft(demo) -> None:
+    """If the translation agent fails during pre-translation, the review draft is
+    still produced and stored cleanly."""
+    from auto_maintainer.domain.agents import AgentResult, TaskKind
+
+    h, app = demo
+    profile = await h.service.profiles.active(REPO)
+    assert profile is not None
+    profile.languages.internal = "zh"
+
+    h.runner.on(
+        TaskKind.TRANSLATE,
+        lambda _task: AgentResult(runtime="fake", ok=False, error="transient failure"),
+    )
+
+    async with _as(app, "maria") as maria:
+        await maria.post("/api/reviews", json={"prs": [{"repo": REPO, "number": 42}]})
+        await h.settle()
+        drafts = [
+            p
+            for p in (await maria.get("/api/proposals")).json()
+            if p["action"]["action"]["kind"] == "review.post"
+        ]
+        assert len(drafts) == 1

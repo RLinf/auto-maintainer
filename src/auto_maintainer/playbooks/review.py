@@ -107,6 +107,7 @@ from .review_session import (
     stop_processes,
     testing_block,
 )
+from .translate import pretranslate_action
 
 
 class Verdict(BaseModel):
@@ -339,26 +340,28 @@ class ReviewPlaybook(Playbook):
         hints = ActionHints(
             author_is_team=team, recommendation=meaning, changed_paths=pr.paths
         )
-        actions = [
-            make_action(
-                ActionKind.REVIEW_POST,
-                pr.repo,
-                ReviewPostPayload(
-                    body=rendered.body,
-                    comments=rendered.comments,
-                    recommendation=result.recommendation,
-                    runtime=runtime,
-                    kind="review",
-                    result=result.model_dump(mode="json"),
-                ),
-                number=pr.number,
-                head_sha=pr.head_sha,
-                discriminator=f"req:{event.id}" if manual else "",
-                rationale=f"first review at {short_sha(pr.head_sha)}: {len(result.findings)} findings, {result.recommendation}",
-                hints=hints,
-                draft_for=request.by if request else None,
-            )
-        ]
+        review_action = make_action(
+            ActionKind.REVIEW_POST,
+            pr.repo,
+            ReviewPostPayload(
+                body=rendered.body,
+                comments=rendered.comments,
+                recommendation=result.recommendation,
+                runtime=runtime,
+                kind="review",
+                result=result.model_dump(mode="json"),
+            ),
+            number=pr.number,
+            head_sha=pr.head_sha,
+            discriminator=f"req:{event.id}" if manual else "",
+            rationale=f"first review at {short_sha(pr.head_sha)}: {len(result.findings)} findings, {result.recommendation}",
+            hints=hints,
+            draft_for=request.by if request else None,
+        )
+        await pretranslate_action(
+            ctx, review_action, profile, requested_by=request.by if request else None
+        )
+        actions = [review_action]
         if meaning == "changes":
             actions.append(
                 make_action(

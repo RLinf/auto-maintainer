@@ -91,6 +91,7 @@ from .review_session import (
     stop_processes,
     testing_block,
 )
+from .translate import pretranslate_action
 
 
 class Followup(Playbook):
@@ -280,30 +281,32 @@ class Followup(Playbook):
         # requested review does: under the commit's key alone it was taken for the
         # follow-up a scan recorded at that commit, and dropped with its draft.
         asked = f"req:{event.id}" if request is not None and request.manual else ""
-        actions = [
-            make_action(
-                ActionKind.REVIEW_POST,
-                pr.repo,
-                ReviewPostPayload(
-                    body=rendered.body,
-                    comments=rendered.comments,
-                    recommendation=result.recommendation,
-                    runtime=answer.runtime,
-                    kind="followup",
-                    # The last reviewed commit, so a revised follow-up renders the same.
-                    result={
-                        **result.model_dump(mode="json"),
-                        "previous_sha": previous_sha,
-                    },
-                ),
-                number=pr.number,
-                head_sha=pr.head_sha,
-                discriminator=asked,
-                rationale=f"follow-up since {short_sha(previous_sha)}",
-                hints=hints,
-                draft_for=request.by if request else None,
-            )
-        ]
+        followup_action = make_action(
+            ActionKind.REVIEW_POST,
+            pr.repo,
+            ReviewPostPayload(
+                body=rendered.body,
+                comments=rendered.comments,
+                recommendation=result.recommendation,
+                runtime=answer.runtime,
+                kind="followup",
+                # The last reviewed commit, so a revised follow-up renders the same.
+                result={
+                    **result.model_dump(mode="json"),
+                    "previous_sha": previous_sha,
+                },
+            ),
+            number=pr.number,
+            head_sha=pr.head_sha,
+            discriminator=asked,
+            rationale=f"follow-up since {short_sha(previous_sha)}",
+            hints=hints,
+            draft_for=request.by if request else None,
+        )
+        await pretranslate_action(
+            ctx, followup_action, profile, requested_by=request.by if request else None
+        )
+        actions = [followup_action]
         for status in result.statuses:
             if status.status != "resolved":
                 continue

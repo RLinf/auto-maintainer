@@ -4016,6 +4016,8 @@ const zh: Record<string, string> = {
   "Feishu group membership is required to view Feishu, Roadmap, and Mainline content.": "仅飞书群成员可查看飞书、Roadmap 与主线相关内容。",
   "My review settings": "我的审阅配置",
   "Translating to": "正在翻译为",
+  "Waiting for translation to": "正在翻译为",
+  "View original while waiting": "先看原文",
   "Shown in": "已按界面语言显示：",
   "Show original": "查看原文",
   "Show translation": "查看译文",

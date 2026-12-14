@@ -47,7 +47,7 @@ import { ACTIVE, PrWork, usePrWork } from "../jobs";
 import { openJob } from "../openJob";
 import { activePrActionPanel, describeRunCi, docsCheckLink, prMenuItems, type PrActionPanel } from "../prActions";
 import { MenuItem, Popover, Skeleton, Tabs, useTab, useToast } from "../ui";
-import { TranslationBar, useAutoTranslateAction } from "../translate";
+import { TranslationBar, TranslationPlaceholder, useAutoTranslateAction } from "../translate";
 import { forgeOf } from "../forges";
 import { prBreadcrumbs } from "../viewState";
 
@@ -531,25 +531,31 @@ function PostedReviewItem({
       </summary>
       <div className="stack" style={{ marginTop: 10, gap: 12 }}>
         {hasBody && <TranslationBar tr={tr} />}
-        {hasBody ? (
-          <Markdown text={shownBody} className="posted" />
+        {hasBody && tr.awaitingTranslation ? (
+          <TranslationPlaceholder tr={tr} />
         ) : (
-          <Pre text={JSON.stringify(r.result, null, 2)} />
+          <>
+            {hasBody ? (
+              <Markdown text={shownBody} className="posted" />
+            ) : (
+              <Pre text={JSON.stringify(r.result, null, 2)} />
+            )}
+            {shownComments.map((c, j) => (
+              <CommentOnDiff
+                key={`${c.path}:${c.line}:${j}`}
+                files={files}
+                loading={diffLoading}
+                path={c.path}
+                line={c.line}
+                start={c.start_line}
+                side={c.side}
+                outdated={t("This line is no longer in the PR's diff.")}
+              >
+                <Markdown text={c.body} className="posted" />
+              </CommentOnDiff>
+            ))}
+          </>
         )}
-        {shownComments.map((c, j) => (
-          <CommentOnDiff
-            key={`${c.path}:${c.line}:${j}`}
-            files={files}
-            loading={diffLoading}
-            path={c.path}
-            line={c.line}
-            start={c.start_line}
-            side={c.side}
-            outdated={t("This line is no longer in the PR's diff.")}
-          >
-            <Markdown text={c.body} className="posted" />
-          </CommentOnDiff>
-        ))}
       </div>
     </details>
   );

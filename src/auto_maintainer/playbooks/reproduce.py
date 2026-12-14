@@ -94,6 +94,7 @@ from .review_revise import (
     task_kind_of,
 )
 from .review_session import earlier_work, held_gpus, machine_facts
+from .translate import pretranslate_action, pretranslate_payload
 
 WAIT_SECONDS = 7 * 24 * 3600
 
@@ -519,16 +520,16 @@ class ReproducePlaybook(Playbook):
             # Its review was turned down while it ran, or never written: the record
             # stays with the job.
             return PlaybookResult(result={**summary, "comment": kept.get("comment")})
+        comment_action = self._comment(
+            request,
+            kept.get("head_sha"),
+            str(kept.get("comment") or ""),
+            by,
+            kept.get("runtime"),
+        )
+        await pretranslate_action(ctx, comment_action, requested_by=by)
         return PlaybookResult(
-            actions=[
-                self._comment(
-                    request,
-                    kept.get("head_sha"),
-                    str(kept.get("comment") or ""),
-                    by,
-                    kept.get("runtime"),
-                )
-            ],
+            actions=[comment_action],
             result=summary,
         )
 
@@ -772,6 +773,7 @@ class ReproducePlaybook(Playbook):
             draft_for=by or record.approver,
         )
         action.provenance.requested_by = by
+        await pretranslate_action(ctx, action, requested_by=by)
         return action
 
     async def _revise(
@@ -803,6 +805,19 @@ class ReproducePlaybook(Playbook):
             )
         except ValueError:
             return None  # decided while the agent worked
+        await pretranslate_payload(
+            ctx.store,
+            ctx.agents,
+            ctx.service.routing,
+            ctx.service.scratch_dir,
+            profile=ctx.profile,
+            action_id=record.action.id,
+            repo=pr.repo,
+            number=pr.number,
+            payload=new_payload,
+            requested_by=ctx.requested_by or ctx.job.asked_by,
+            report_step=ctx.report_step,
+        )
         return record.action.id
 
     async def _revised_payload(

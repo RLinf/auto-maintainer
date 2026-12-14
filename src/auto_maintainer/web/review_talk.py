@@ -109,6 +109,7 @@ from .fix_talk import fix_draft, fix_turn, pending
 from .jobs import ACTIVE, _job, _payload
 from .live_turns import LiveTurns, Stopped
 from .records import open_door, reading_line
+from .translate import pretranslate_stored_action
 
 log = logging.getLogger(__name__)
 
@@ -1048,6 +1049,10 @@ async def _turn(
                 "The draft was already decided and not posted, so this revision is "
                 "not saved."
             )
+    for rev_action_id in revised:
+        await pretranslate_stored_action(
+            service, rev_action_id, requested_by=user.login
+        )
     changes = [
         await save_lesson(
             service, user, ProposedAction(kind="lesson", repo=job.repo, lesson=lesson)

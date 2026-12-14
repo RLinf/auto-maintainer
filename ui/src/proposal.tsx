@@ -24,6 +24,7 @@ import {
   LANGUAGE_CODE_LABEL,
   LANGUAGE_NAME,
   TranslationBar,
+  TranslationPlaceholder,
   useAutoTranslateAction,
 } from "./translate";
 import { ConnectGitHub } from "./connectGitHub";
@@ -541,7 +542,11 @@ export function ProposalCard({
                   }
                 />
               )}
-              {details}
+              {isTranslatable && !editing && !raw && tr.awaitingTranslation ? (
+                <TranslationPlaceholder tr={tr} />
+              ) : (
+                details
+              )}
               {POSTED_BODY.has(kind) && typeof payload.body === "string" && !editing && (
                 <button className="ghost sm" style={{ alignSelf: "flex-start" }} onClick={() => setRaw(!raw)}>
                   {raw ? t("Show as it will look") : t("Show the Markdown")}

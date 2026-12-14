@@ -12,7 +12,7 @@ import { ErrorBox, Section, useAct } from "./components";
 import { useMe } from "./data";
 import { useLang, useT } from "./i18n";
 import { Icon } from "./icons";
-import { useToast } from "./ui";
+import { Skeleton, useToast } from "./ui";
 
 export interface Translation {
   body: string;
@@ -76,6 +76,8 @@ export interface AutoTranslationState {
   targetLang: "en" | "zh";
   showingTranslation: boolean;
   isTranslating: boolean;
+  /** True while waiting for auto-translation before showing untranslated prose. */
+  awaitingTranslation: boolean;
   translatedBody: string | null;
   translatedComments: string[] | null;
   showOriginal: boolean;
@@ -132,13 +134,16 @@ export function useAutoTranslateAction({
 
   const data = q.data && q.data.to === targetLang && !q.data.unchanged ? q.data : null;
   const showingTranslation = Boolean(data && !showOriginal && (autoDisplay || manualRequested));
+  const isTranslating = Boolean(shouldFetch && (q.isLoading || q.isFetching) && !data);
+  const awaitingTranslation = Boolean(isTranslating && !showOriginal && !q.error);
 
   return {
     needsTranslation,
     sourceLang,
     targetLang,
     showingTranslation,
-    isTranslating: shouldFetch && q.isFetching && !data,
+    isTranslating,
+    awaitingTranslation,
     translatedBody: data ? data.body : null,
     translatedComments: data ? data.comments : null,
     showOriginal,
@@ -168,10 +173,21 @@ export function TranslationBar({
     <div className="stack" style={{ gap: 4 }}>
       <div className="row small" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
         {tr.isTranslating && (
-          <span className="pill status-info">
-            <Icon name="globe" size={12} />
-            {`${t("Translating to")} ${tgtName}…`}
-          </span>
+          <>
+            <span className="pill status-info">
+              <Icon name="globe" size={12} />
+              {`${t("Translating to")} ${tgtName}…`}
+            </span>
+            {!tr.showOriginal && (
+              <button
+                type="button"
+                className="ghost sm"
+                onClick={() => tr.setShowOriginal(true)}
+              >
+                {`${t("View original while waiting")} (${srcName})`}
+              </button>
+            )}
+          </>
         )}
         {tr.showingTranslation && (
           <>
@@ -203,6 +219,19 @@ export function TranslationBar({
         {postLangNote && <span className="muted">{postLangNote}</span>}
       </div>
       {tr.error && <ErrorBox error={tr.error} />}
+    </div>
+  );
+}
+
+/** Calm placeholder shown while an uncached review is still being translated so
+ *  untranslated prose does not flash and jump mid-read. */
+export function TranslationPlaceholder({ tr }: { tr: AutoTranslationState }) {
+  const t = useT();
+  const tgtName = LANGUAGE_NAME[tr.targetLang] ?? tr.targetLang;
+  return (
+    <div className="stack" style={{ gap: 8, padding: "4px 0" }}>
+      <span className="small muted">{`${t("Waiting for translation to")} ${tgtName}…`}</span>
+      <Skeleton rows={4} />
     </div>
   );
 }
