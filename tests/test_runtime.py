@@ -140,6 +140,83 @@ def test_poller_diff_events() -> None:
     assert diff_snapshots(new, closed, "bot", "/am")[0].payload == {"merged": True}
 
 
+def test_poller_diff_emits_owner_approval_and_thread_resolution() -> None:
+    from auto_maintainer.domain.markers import build_marker
+    from auto_maintainer.domain.snapshot import (
+        Mergeable,
+        Review,
+        ReviewEventState,
+        ReviewThread,
+    )
+
+    old = make_pr(
+        threads=[ReviewThread(id="t1", path="a.py", line=10, is_resolved=False)],
+        mergeable=Mergeable.CONFLICTING,
+        review_decision="REVIEW_REQUIRED",
+    )
+    # 1. Human owner (same login as service_login) approves -> MUST emit PR_REVIEW_SUBMITTED!
+    #    Service-posted review carrying a marker -> still skipped.
+    marker_body = build_marker("review", 42, "a" * 40, "act_1") + "\nAutomated review."
+    with_reviews = old.model_copy(
+        update={
+            "reviews": [
+                Review(
+                    id=101,
+                    author="andylin-hao",
+                    state=ReviewEventState.COMMENTED,
+                    body=marker_body,
+                ),
+                Review(
+                    id=102,
+                    author="andylin-hao",
+                    state=ReviewEventState.APPROVED,
+                    body="LGTM",
+                ),
+            ],
+            "review_decision": "APPROVED",
+        }
+    )
+    ev_list = diff_snapshots(old, with_reviews, "andylin-hao", "/am")
+    rev_events = [e for e in ev_list if e.kind == EventKind.PR_REVIEW_SUBMITTED]
+    assert [e.payload["review_id"] for e in rev_events] == [102]
+    assert rev_events[0].payload["state"] == ReviewEventState.APPROVED
+    upd_events = [e for e in ev_list if e.kind == EventKind.PR_UPDATED]
+    assert len(upd_events) == 1
+    assert upd_events[0].payload.get("decision_changed") is True
+
+    # 2. Bot service login's non-approval review is skipped.
+    bot_review = old.model_copy(
+        update={
+            "reviews": [
+                Review(
+                    id=201,
+                    author="am-helper[bot]",
+                    state=ReviewEventState.COMMENTED,
+                    body="plain comment",
+                )
+            ]
+        }
+    )
+    assert not [
+        e
+        for e in diff_snapshots(old, bot_review, "am-helper[bot]", "/am")
+        if e.kind == EventKind.PR_REVIEW_SUBMITTED
+    ]
+
+    # 3. Resolving a review thread or clearing merge conflict emits PR_UPDATED.
+    resolved = with_reviews.model_copy(
+        update={
+            "threads": [ReviewThread(id="t1", path="a.py", line=10, is_resolved=True)],
+            "mergeable": Mergeable.MERGEABLE,
+        }
+    )
+    assert with_reviews.fingerprint() != resolved.fingerprint()
+    res_events = diff_snapshots(with_reviews, resolved, "andylin-hao", "/am")
+    assert [e.kind for e in res_events] == [EventKind.PR_UPDATED]
+    assert res_events[0].payload["threads_changed"] is True
+    assert res_events[0].payload["mergeable_changed"] is True
+
+
 # -- engine waits ---------------------------------------------------------------------
 
 

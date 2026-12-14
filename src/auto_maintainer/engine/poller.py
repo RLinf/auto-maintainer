@@ -41,7 +41,13 @@ from ..domain.issues import is_tracking_issue
 from ..domain.markers import parse_markers
 from ..domain.ports import EventSink, ForgeReader, Store
 from ..domain.records import PrAssignee
-from ..domain.snapshot import CheckStatus, IssueSnapshot, PrSnapshot, PrState
+from ..domain.snapshot import (
+    CheckStatus,
+    IssueSnapshot,
+    PrSnapshot,
+    PrState,
+    ReviewEventState,
+)
 from ..profiles.loader import IN_REPO_PATH
 from ..profiles.service import ProfileService
 
@@ -85,11 +91,28 @@ def diff_snapshots(
                 kind=EventKind.PR_SYNCHRONIZED, payload={"before": old.head_sha}, **base
             )
         )
-    if (new.title, new.body, new.is_draft) != (old.title, old.body, old.is_draft):
+    old_unresolved = sum(1 for t in old.threads if not t.is_resolved)
+    new_unresolved = sum(1 for t in new.threads if not t.is_resolved)
+    threads_changed = new_unresolved != old_unresolved
+    mergeable_changed = new.mergeable != old.mergeable
+    decision_changed = new.review_decision != old.review_decision
+    if (
+        (new.title, new.body, new.is_draft) != (old.title, old.body, old.is_draft)
+        or threads_changed
+        or mergeable_changed
+        or decision_changed
+    ):
+        payload: dict[str, object] = {"draft_changed": new.is_draft != old.is_draft}
+        if threads_changed:
+            payload["threads_changed"] = True
+        if mergeable_changed:
+            payload["mergeable_changed"] = True
+        if decision_changed:
+            payload["decision_changed"] = True
         events.append(
             Event(
                 kind=EventKind.PR_UPDATED,
-                payload={"draft_changed": new.is_draft != old.is_draft},
+                payload=payload,
                 **base,
             )
         )
@@ -105,21 +128,31 @@ def diff_snapshots(
         )
     seen_reviews = {r.id for r in old.reviews}
     for review in new.reviews:
+        if review.id in seen_reviews:
+            continue
+        # The service never approves PRs (hard limit); when it runs under a human
+        # owner's account, only skip automated reviews (markers or bot accounts) so
+        # the owner's own approvals and manual reviews still emit events.
         if (
-            review.id not in seen_reviews
-            and review.author.lower() != service_login.lower()
-        ):
-            events.append(
-                Event(
-                    kind=EventKind.PR_REVIEW_SUBMITTED,
-                    payload={
-                        "review_id": review.id,
-                        "author": review.author,
-                        "state": review.state,
-                    },
-                    **base,
-                )
+            review.author.lower() == service_login.lower()
+            and review.state != ReviewEventState.APPROVED
+            and (
+                is_bot_login(service_login)
+                or any(m.kind for m in parse_markers(review.body))
             )
+        ):
+            continue
+        events.append(
+            Event(
+                kind=EventKind.PR_REVIEW_SUBMITTED,
+                payload={
+                    "review_id": review.id,
+                    "author": review.author,
+                    "state": review.state,
+                },
+                **base,
+            )
+        )
     seen_comments = {c.id for c in old.comments}
     for comment in new.comments:
         if (

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Literal
 
 from ..domain.access import Grant, Role
 from ..domain.ci_notify import (
@@ -43,7 +44,6 @@ from ..domain.ci_notify import (
     failing_checks_for_alert,
     failure_dedupe_key,
     is_flaky_or_infra_observation,
-    is_ready_for_ci_gate,
     summarize_failed_check,
 )
 from ..domain.events import Event, EventKind
@@ -83,7 +83,10 @@ async def load_ci_notify_state(store: Store, repo: str, number: int) -> CiNotify
     if not isinstance(raw, dict):
         return CiNotifyState()
     try:
-        return CiNotifyState.model_validate(raw)
+        state = CiNotifyState.model_validate(raw)
+        if "schedulable_notified" not in raw and state.gated_notified:
+            state.schedulable_notified = True
+        return state
     except Exception:
         return CiNotifyState()
 
@@ -351,6 +354,9 @@ class CiNotify(Playbook):
             if view.state == "passed" or arm is None:
                 state.approval_key = ""
                 state.failure_key = ""
+            if arm is not None:
+                state.gated_notified = False
+                state.schedulable_notified = False
 
             sent_kinds: list[str] = []
             dms_sent = 0
@@ -401,91 +407,100 @@ class CiNotify(Playbook):
             # 2a. Held fork workflow approval alert (only for scheduled PRs in
             # the Merge Schedule with auto CI, deduplicated once per head SHA so
             # staggered workflow runs never spam duplicate DMs).
-            if view.state == "approval" and view.held:
-                if arm is not None and arm.auto:
-                    approved = await _approved_runs_at_head(ctx.store, pr)
-                    held = [
-                        c for c in view.held if c.run_id and c.run_id not in approved
-                    ]
-                    run_ids = sorted({c.run_id for c in held if c.run_id})
-                    workflows = sorted({c.workflow or c.name for c in held})
-                    if run_ids:
-                        auto_handled = False
-                        skip_note = ""
-                        if profile.ci.start.auto_approve.enabled:
-                            action, decision = await auto_approve_action(
-                                ctx,
-                                profile,
+            if view.state == "approval" and view.held and arm is not None and arm.auto:
+                approved = await _approved_runs_at_head(ctx.store, pr)
+                held = [c for c in view.held if c.run_id and c.run_id not in approved]
+                run_ids = sorted({c.run_id for c in held if c.run_id})
+                workflows = sorted({c.workflow or c.name for c in held})
+                if run_ids:
+                    auto_handled = False
+                    skip_note = ""
+                    if profile.ci.start.auto_approve.enabled:
+                        action, decision = await auto_approve_action(
+                            ctx,
+                            profile,
+                            pr,
+                            run_ids,
+                            workflows,
+                            arm=arm,
+                            require_auto_level=True,
+                        )
+                        if action is not None:
+                            auto_handled = True
+                        elif decision.reason:
+                            skip_note = decision.reason
+                    if not auto_handled:
+                        akey = approval_dedupe_key(pr.head_sha, run_ids)
+                        prev_sha = state.approval_key.split(":", 1)[0]
+                        if akey and prev_sha != pr.head_sha:
+                            approve_url = next(
+                                (c.details_url for c in held if c.details_url),
+                                None,
+                            ) or (f"{pr.url}/checks" if pr.url else None)
+                            card = build_feishu_ci_actionable_card(
                                 pr,
-                                run_ids,
-                                workflows,
-                                arm=arm,
-                                require_auto_level=True,
+                                kind="approval",
+                                workflows=workflows,
+                                approve_url=approve_url,
+                                note=skip_note,
+                                dashboard_url=dash_url,
+                                author_open_id=author_open_id,
+                                language=lang,
                             )
-                            if action is not None:
-                                auto_handled = True
-                            elif decision.reason:
-                                skip_note = decision.reason
-                        if not auto_handled:
-                            akey = approval_dedupe_key(pr.head_sha, run_ids)
-                            prev_sha = state.approval_key.split(":", 1)[0]
-                            if akey and prev_sha != pr.head_sha:
-                                approve_url = next(
-                                    (c.details_url for c in held if c.details_url),
-                                    None,
-                                ) or (f"{pr.url}/checks" if pr.url else None)
-                                card = build_feishu_ci_actionable_card(
-                                    pr,
-                                    kind="approval",
-                                    workflows=workflows,
-                                    approve_url=approve_url,
-                                    note=skip_note,
-                                    dashboard_url=dash_url,
-                                    author_open_id=author_open_id,
-                                    language=lang,
-                                )
-                                sent_to = await _send_dms(ctx, targets, card)
-                                sent_grp = await _send_group_card(ctx, group_dest, card)
-                                if sent_to or sent_grp:
-                                    state.approval_key = akey
-                                    dms_sent += len(sent_to)
-                                    group_sent += int(sent_grp)
-                                    sent_kinds.append("approval")
-                                    await ctx.store.add_audit(
-                                        AuditEntry(
-                                            kind="ci_notify",
-                                            repo=pr.repo,
-                                            number=pr.number,
-                                            actor="service",
-                                            summary=(
-                                                f"sent Feishu held-CI approval alert for #{pr.number} "
-                                                f"({', '.join(workflows)}) to {len(sent_to)} maintainer(s)"
-                                                + (" + group" if sent_grp else "")
-                                            ),
-                                            data={
-                                                "kind": "approval",
-                                                "run_ids": run_ids,
-                                                "workflows": workflows,
-                                                "recipients": sent_to,
-                                                "group_sent": sent_grp,
-                                            },
-                                        )
+                            sent_to = await _send_dms(ctx, targets, card)
+                            sent_grp = await _send_group_card(ctx, group_dest, card)
+                            if sent_to or sent_grp:
+                                state.approval_key = akey
+                                dms_sent += len(sent_to)
+                                group_sent += int(sent_grp)
+                                sent_kinds.append("approval")
+                                await ctx.store.add_audit(
+                                    AuditEntry(
+                                        kind="ci_notify",
+                                        repo=pr.repo,
+                                        number=pr.number,
+                                        actor="service",
+                                        summary=(
+                                            f"sent Feishu held-CI approval alert for #{pr.number} "
+                                            f"({', '.join(workflows)}) to {len(sent_to)} maintainer(s)"
+                                            + (" + group" if sent_grp else "")
+                                        ),
+                                        data={
+                                            "kind": "approval",
+                                            "run_ids": run_ids,
+                                            "workflows": workflows,
+                                            "recipients": sent_to,
+                                            "group_sent": sent_grp,
+                                        },
                                     )
+                                )
 
-            # 2b. Ready for ci_gate label alert — strictly aligned with the
-            # Merge Schedule's "Ready to schedule" queue (holding_back == []).
-            elif is_ready_for_ci_gate(pr, profile, view):
-                if arm is None:
-                    info = await ctx.forge.get_repo(pr.repo)
-                    gate = await gate_for(ctx, profile, info, pr, None)
-                    schedulable = not holding_back(gate, ready_conditions(profile))
-                    if not schedulable:
-                        state.gated_notified = False
-                    elif not state.gated_notified:
+            # 2b. Ready-to-schedule alert — strictly aligned with the Merge Schedule's
+            # "Ready to schedule" queue (``holding_back == []``), whether the PR lacks
+            # a ``ci_gate`` label, has no ``ci_gate`` configured, or already ran CI.
+            if arm is None and profile.merge.enabled:
+                info = await ctx.forge.get_repo(pr.repo)
+                gate = await gate_for(ctx, profile, info, pr, None)
+                schedulable = not holding_back(gate, ready_conditions(profile))
+                if not schedulable:
+                    state.gated_notified = False
+                    state.schedulable_notified = False
+                else:
+                    is_gated = view.state == "gated" and bool(gate_label)
+                    should_send = (
+                        not state.gated_notified
+                        if is_gated
+                        else not state.schedulable_notified
+                    )
+                    if should_send:
+                        card_kind: Literal["gated", "schedulable"] = (
+                            "gated" if is_gated else "schedulable"
+                        )
                         card = build_feishu_ci_actionable_card(
                             pr,
-                            kind="gated",
-                            gate_label=gate_label,
+                            kind=card_kind,
+                            gate_label=gate_label if is_gated else None,
+                            ci_state=view.state,
                             dashboard_url=dash_url,
                             author_open_id=author_open_id,
                             language=lang,
@@ -493,10 +508,17 @@ class CiNotify(Playbook):
                         sent_to = await _send_dms(ctx, targets, card)
                         sent_grp = await _send_group_card(ctx, group_dest, card)
                         if sent_to or sent_grp:
-                            state.gated_notified = True
+                            state.schedulable_notified = True
+                            if is_gated:
+                                state.gated_notified = True
                             dms_sent += len(sent_to)
                             group_sent += int(sent_grp)
-                            sent_kinds.append("gated")
+                            sent_kinds.append(card_kind)
+                            detail = (
+                                f"ready for {gate_label}"
+                                if is_gated
+                                else f"ready to schedule (ci={view.state})"
+                            )
                             await ctx.store.add_audit(
                                 AuditEntry(
                                     kind="ci_notify",
@@ -505,19 +527,18 @@ class CiNotify(Playbook):
                                     actor="service",
                                     summary=(
                                         f"sent Feishu actionable-CI alert for #{pr.number} "
-                                        f"(ready for {gate_label}) to {len(sent_to)} maintainer(s)"
+                                        f"({detail}) to {len(sent_to)} maintainer(s)"
                                         + (" + group" if sent_grp else "")
                                     ),
                                     data={
-                                        "kind": "gated",
-                                        "gate_label": gate_label,
+                                        "kind": card_kind,
+                                        "gate_label": gate_label if is_gated else None,
+                                        "ci_state": view.state,
                                         "recipients": sent_to,
                                         "group_sent": sent_grp,
                                     },
                                 )
                             )
-            else:
-                state.gated_notified = False
 
             if state != before:
                 await save_ci_notify_state(ctx.store, pr.repo, pr.number, state)
