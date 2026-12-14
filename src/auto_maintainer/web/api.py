@@ -1531,6 +1531,9 @@ class ReviewGuidesBody(BaseModel):
     quick_quality: bool = True
     suggest_ci_gate: bool | None = None
     """Whether a ready first review suggests the ``ci_gate`` label; None leaves it as it is."""
+    reproduce_min_score: int | None = Field(default=None, ge=0, le=100)
+    """Minimum review quality score (0-100) required before automatic review
+    reproductions run; omitted leaves it as it is, explicit null clears it."""
     skill: str | None = Field(default=None, max_length=300)
     """The review skill (``review.skill``); None leaves it as it is."""
     instructions: str | None = Field(default=None, max_length=8000)
@@ -2125,6 +2128,7 @@ def build_router() -> APIRouter:
             "quality_guide": profile.review.quality_guide,
             "quick_quality": profile.review.quick_quality,
             "suggest_ci_gate": profile.review.suggest_ci_gate,
+            "reproduce_min_score": profile.review.reproduce_min_score,
             "ci_gate_label": profile.label_for("ci_gate"),
             "quick_lessons": await quick_lessons(service.store, repo),
             "quick_misses": [
@@ -2190,6 +2194,11 @@ def build_router() -> APIRouter:
                 review["suggest_ci_gate"] = True
             else:
                 review.pop("suggest_ci_gate", None)
+        if "reproduce_min_score" in body.model_fields_set:
+            if body.reproduce_min_score is not None:
+                review["reproduce_min_score"] = body.reproduce_min_score
+            else:
+                review.pop("reproduce_min_score", None)
         if review:
             layer["review"] = review
         else:

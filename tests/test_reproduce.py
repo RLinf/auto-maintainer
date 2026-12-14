@@ -1864,3 +1864,262 @@ async def test_review_started_reproduction_keeps_default_routing_when_review_cho
     repro_task, repro_route = repro_pairs[0]
     assert repro_task.agent_chosen is False
     assert repro_route.fallback, "default routing keeps fallbacks"
+
+
+async def _set_reproduce_min_score(h: Any, threshold: int | None) -> None:
+    """Set ``review.reproduce_min_score`` in the repository's approved profile."""
+    from auto_maintainer.domain.memory import profile_path
+    from auto_maintainer.profiles.layers import dump_yaml, parse_yaml
+
+    path = profile_path(REPO)
+    layer = parse_yaml(h.memory.files[path], path)
+    review = dict(layer.get("review") or {})
+    if threshold is None:
+        review.pop("reproduce_min_score", None)
+    else:
+        review["reproduce_min_score"] = threshold
+    if review:
+        layer["review"] = review
+    else:
+        layer.pop("review", None)
+    h.memory.files[path] = dump_yaml(layer)
+    await h.approve_directly(REPO, "maria")
+
+
+async def test_reproduce_min_score_skips_automatic_reproduction_below_threshold(
+    demo,
+) -> None:
+    """When ``review.reproduce_min_score`` is set and a review scores below it,
+    ``lab --reproduce`` defers during the review and skips launching the
+    automatic ``lab.review`` reproduction afterward, without affecting manual
+    reproductions."""
+    h, app = demo
+    await _set_reproduce_min_score(h, 80)
+    base_answer = h.runner.handlers["review"]
+    told: list[dict[str, Any]] = []
+
+    async def low_score_review(task: Any) -> Any:
+        if task.lab_session and "lab --reproduce" in task.prompt and not told:
+            told.append(
+                await h.service.start_review_reproduction(
+                    {
+                        "job": task.job_id,
+                        "repo": task.repo,
+                        "number": task.pr,
+                        "lab": "gpu-01",
+                    },
+                    BRIEF,
+                )
+            )
+            # A second call while deferred stays deduplicated.
+            again = await h.service.start_review_reproduction(
+                {
+                    "job": task.job_id,
+                    "repo": task.repo,
+                    "number": task.pr,
+                    "lab": "gpu-01",
+                },
+                BRIEF,
+            )
+            assert again["deferred"] is True and again["started"] is False
+        out = dict(base_answer(task))
+        if "That reproduction has ended" not in task.prompt:
+            out["quality"] = {"score": 68, "reason": "Needs design rework."}
+        return out
+
+    h.runner.on("review", low_score_review)
+    async with _as(app, "maria") as maria:
+        draft = await _review(h, maria, 42)
+    assert told and told[0]["started"] is False and told[0]["deferred"] is True
+    assert not [j for j in await h.store.list_jobs() if j.playbook == "reproduce"]
+    assert not [t for t in h.runner.tasks if t.kind == "reproduce"]
+    sessions = await h.store.list_actions(repo=REPO, number=42, kinds=["lab.review"])
+    assert len(sessions) == 1, "only the review's own session ran"
+    [review_job] = [j for j in await h.store.list_jobs() if j.playbook == "review"]
+    assert review_job.result is not None
+    assert "below minimum 80" in review_job.result["reproduction_skipped"]
+    assert review_job.result["quality_score"] == 68
+    body = draft["action"]["action"]["payload"]["body"]
+    assert "68" not in body and "reproduce_min_score" not in body
+
+    # A manual Reproduce request still runs even when the review scored below the threshold.
+    async with _as(app, "maria") as maria:
+        res = await maria.post(f"/api/prs/{REPO}/42/reproduce", json={"lab": "gpu-01"})
+        assert res.status_code == 200, res.text
+        await h.settle()
+    assert [t for t in h.runner.tasks if t.kind == "reproduce"]
+
+
+async def test_reproduce_min_score_runs_reproduction_when_review_meets_threshold(
+    demo,
+) -> None:
+    """When ``review.reproduce_min_score`` is set and the review's quality score
+    meets the threshold, the queued reproduction starts after the review finishes
+    and revises the review draft."""
+    h, app = demo
+    await _set_reproduce_min_score(h, 80)
+    base_answer = h.runner.handlers["review"]
+    told: list[dict[str, Any]] = []
+
+    async def high_score_review(task: Any) -> Any:
+        if task.lab_session and "lab --reproduce" in task.prompt and not told:
+            told.append(
+                await h.service.start_review_reproduction(
+                    {
+                        "job": task.job_id,
+                        "repo": task.repo,
+                        "number": task.pr,
+                        "lab": "gpu-01",
+                    },
+                    BRIEF,
+                )
+            )
+        out = dict(base_answer(task))
+        if "That reproduction has ended" not in task.prompt:
+            out["quality"] = {"score": 80, "reason": "Clean and focused."}
+        return out
+
+    h.runner.on("review", high_score_review)
+    async with _as(app, "maria") as maria:
+        await _review(h, maria, 42)
+    assert told and told[0]["started"] is False and told[0]["deferred"] is True
+    [review] = _reviews(h)
+    assert "no full reproduction has run yet" in review.prompt
+    [repro_job] = [j for j in await h.store.list_jobs() if j.playbook == "reproduce"]
+    assert repro_job.status == JobStatus.DONE
+    assert repro_job.result and repro_job.result.get("revised")
+    sessions = await h.store.list_actions(repo=REPO, number=42, kinds=["lab.review"])
+    assert len(sessions) == 2, "review session plus automatic reproduction session"
+    assert [t for t in h.runner.tasks if t.kind == "reproduce"]
+    assert _revisions(h)
+
+
+async def test_reproduce_min_score_skips_when_quality_score_missing(demo) -> None:
+    """When ``review.reproduce_min_score`` is set and a review returns no quality
+    score, automatic reproduction does not run."""
+    h, app = demo
+    await _set_reproduce_min_score(h, 75)
+    base_answer = h.runner.handlers["review"]
+
+    async def unscored_review(task: Any) -> Any:
+        if task.lab_session and "lab --reproduce" in task.prompt:
+            await h.service.start_review_reproduction(
+                {
+                    "job": task.job_id,
+                    "repo": task.repo,
+                    "number": task.pr,
+                    "lab": "gpu-01",
+                },
+                BRIEF,
+            )
+        out = dict(base_answer(task))
+        if "That reproduction has ended" not in task.prompt:
+            out["quality"] = None
+        return out
+
+    h.runner.on("review", unscored_review)
+    async with _as(app, "maria") as maria:
+        await _review(h, maria, 42)
+    assert not [j for j in await h.store.list_jobs() if j.playbook == "reproduce"]
+    [review_job] = [j for j in await h.store.list_jobs() if j.playbook == "review"]
+    assert review_job.result is not None
+    assert "no quality score" in review_job.result["reproduction_skipped"]
+
+
+async def test_reproduce_min_score_skips_followup_reproduction_below_threshold(
+    demo,
+) -> None:
+    """Follow-up reviews enforce ``review.reproduce_min_score`` the same way as
+    first reviews."""
+    h, app = demo
+    async with _as(app, "maria") as maria:
+        draft = await _review(h, maria, 42)
+        res = await maria.post(
+            f"/api/proposals/{draft['id']}/approve",
+            json={"as_me": False},
+        )
+        assert res.status_code == 200, res.text
+        await h.settle()
+
+    # Advance PR #42 to a new commit so the next request runs a follow-up.
+    pr = h.forge.prs[(REPO, 42)]
+    h.forge.put_pr(pr.model_copy(update={"head_sha": "f" * 40}))
+    await h.poll()
+    await _set_reproduce_min_score(h, 75)
+
+    base_followup = h.runner.handlers["followup"]
+    told: list[dict[str, Any]] = []
+
+    async def low_score_followup(task: Any) -> Any:
+        if task.lab_session and "lab --reproduce" in task.prompt and not told:
+            told.append(
+                await h.service.start_review_reproduction(
+                    {
+                        "job": task.job_id,
+                        "repo": task.repo,
+                        "number": task.pr,
+                        "lab": "gpu-01",
+                    },
+                    BRIEF,
+                )
+            )
+        out = dict(base_followup(task))
+        out["quality"] = {"score": 70, "reason": "Major issue still open."}
+        return out
+
+    h.runner.on("followup", low_score_followup)
+    async with _as(app, "maria") as maria:
+        await maria.post("/api/reviews", json={"prs": [{"repo": REPO, "number": 42}]})
+        await h.settle()
+    assert told and told[0]["deferred"] is True and told[0]["started"] is False
+    assert not [j for j in await h.store.list_jobs() if j.playbook == "reproduce"]
+    [followup_job] = [
+        j
+        for j in await h.store.list_jobs()
+        if j.playbook == "followup" and not (j.result or {}).get("handed_to")
+    ]
+    assert followup_job.result is not None
+    assert "below minimum 75" in followup_job.result["reproduction_skipped"]
+
+
+async def test_reproduce_playbook_skips_alongside_event_below_min_score(demo) -> None:
+    """Defense in depth: even if an ``alongside`` reproduction event arrives for
+    a finished review whose score is below ``review.reproduce_min_score``,
+    ``ReproducePlaybook`` skips without opening a lab session."""
+    from auto_maintainer.domain.events import Event, EventKind
+
+    h, app = demo
+    base_answer = h.runner.handlers["review"]
+
+    def low_score(task: Any) -> Any:
+        out = dict(base_answer(task))
+        out["quality"] = {"score": 60, "reason": "Incomplete."}
+        return out
+
+    h.runner.on("review", low_score)
+    async with _as(app, "maria") as maria:
+        await _review(h, maria, 42)
+    [review_job] = [j for j in await h.store.list_jobs() if j.playbook == "review"]
+    await _set_reproduce_min_score(h, 80)
+
+    await h.emit(
+        Event(
+            kind=EventKind.DASHBOARD_COMMAND,
+            repo=REPO,
+            number=42,
+            payload={
+                "command": "reproduce",
+                "by": "maria",
+                "lab": "gpu-01",
+                "brief": BRIEF,
+                "alongside": review_job.id,
+            },
+            source="review",
+        )
+    )
+    [repro_job] = [j for j in await h.store.list_jobs() if j.playbook == "reproduce"]
+    assert repro_job.status == JobStatus.DONE
+    assert repro_job.result is not None
+    assert "below minimum 80" in repro_job.result["skipped"]
+    assert not [t for t in h.runner.tasks if t.kind == "reproduce"]
+    assert not _revisions(h)

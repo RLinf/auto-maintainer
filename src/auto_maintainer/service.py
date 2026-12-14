@@ -145,7 +145,11 @@ from .playbooks.base import (
 )
 from .playbooks.dispatch_plan import load_digest_config
 from .playbooks.prompts import told_block
-from .playbooks.review_session import REVIEW_REPRODUCTION
+from .playbooks.review_session import (
+    REPRODUCTION_BRIEF_CHARS,
+    REVIEW_REPRODUCTION,
+    review_reproduction_event,
+)
 from .profiles.gate import OWNER_APPROVAL, ConfigGate, GateDecision
 from .profiles.governance import GovernanceRecords
 from .profiles.knowledge import Knowledge
@@ -276,10 +280,6 @@ class Adapters:
     CLIs' old sessions, checkouts nothing uses), keeping the checkouts it is given."""
     feishu: FeishuPort | None = None
     """Feishu/Lark document reader and card sender (``notify/feishu.py``)."""
-
-
-REPRODUCTION_BRIEF_CHARS = 8_000
-"""How much of a review agent's brief its reproduction agent gets."""
 
 
 @dataclass
@@ -1262,7 +1262,15 @@ class Service:
             }
         key = REVIEW_REPRODUCTION.format(job=job.id)
         kept = await self.a.store.get_state(key)
-        if isinstance(kept, dict) and kept.get("event"):
+        if isinstance(kept, dict) and (kept.get("event") or kept.get("pending")):
+            if kept.get("pending"):
+                return {
+                    "started": False,
+                    "deferred": True,
+                    "note": "A reproduction brief is already queued for this review; "
+                    "the service will decide after the review finishes whether to "
+                    "start it automatically.",
+                }
             return {
                 "note": "A reproduction already runs for this review; once it finishes, "
                 "it will automatically update your review."
@@ -1270,20 +1278,35 @@ class Service:
         if not brief.strip():
             return {"error": "the brief is empty"}
         lab = str(owner.get("lab") or "")
-        agent = job.chosen_agent
-        event = Event(
-            kind=EventKind.DASHBOARD_COMMAND,
+        profile = await self.profiles.active(job.repo) if job.repo else None
+        if profile is not None and profile.review.reproduce_min_score is not None:
+            await self.a.store.set_state(
+                key,
+                {
+                    "pending": True,
+                    "lab": lab,
+                    "brief": brief.strip()[:REPRODUCTION_BRIEF_CHARS],
+                    "at": self.clock.now().isoformat(),
+                },
+            )
+            return {
+                "started": False,
+                "deferred": True,
+                "note": f"The reproduction brief for {lab} is queued; after your review "
+                "finishes, the service will start the reproduction automatically "
+                "if the repository's quality policy allows it. Finish your review "
+                "now without claiming the reproduction is already underway, and "
+                "never mention internal quality scores or thresholds; if it runs, "
+                "an agent will revise your review as a whole with its results.",
+            }
+        event = review_reproduction_event(
             repo=job.repo,
             number=job.number,
-            payload={
-                "command": "reproduce",
-                "by": job.asked_by,
-                "lab": lab,
-                "brief": brief.strip()[:REPRODUCTION_BRIEF_CHARS],
-                "alongside": job.id,
-                **({"agent": agent} if agent else {}),
-            },
-            source="review",
+            job_id=job.id,
+            by=job.asked_by,
+            lab=lab,
+            brief=brief,
+            agent=job.chosen_agent,
         )
         await self.a.store.set_state(
             key, {"event": event.id, "lab": lab, "at": self.clock.now().isoformat()}

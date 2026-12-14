@@ -86,6 +86,7 @@ from .review_session import (
     ReviewMachine,
     close,
     earlier_work,
+    resolve_review_reproduction,
     review_machine,
     session_task_fields,
     stop_processes,
@@ -356,13 +357,18 @@ class Followup(Playbook):
         await supersede_older_reviews(
             ctx, pr.repo, pr.number, pr.head_sha, check_current=True
         )
+        repro_events, repro_summary = await resolve_review_reproduction(
+            ctx, pr, profile, result.quality
+        )
         return PlaybookResult(
             actions=actions,
+            events=repro_events,
             result={
                 "statuses": len(result.statuses),
                 "new": len(result.new_findings),
                 "labels": result.labels,
                 **machine.summary(pr.head_sha),
+                **repro_summary,
             },
         )
 

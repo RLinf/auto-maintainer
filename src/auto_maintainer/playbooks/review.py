@@ -102,6 +102,7 @@ from .review_form import fill_form, forget_report, keep_report, saved_report
 from .review_session import (
     ReviewMachine,
     close,
+    resolve_review_reproduction,
     review_machine,
     session_task_fields,
     stop_processes,
@@ -430,14 +431,19 @@ class ReviewPlaybook(Playbook):
         await supersede_older_reviews(
             ctx, pr.repo, pr.number, pr.head_sha, check_current=True
         )
+        repro_events, repro_summary = await resolve_review_reproduction(
+            ctx, pr, profile, result.quality
+        )
         return PlaybookResult(
             actions=actions,
+            events=repro_events,
             result={
                 "findings": len(result.findings),
                 "dismissed": len(result.dismissed),
                 "recommendation": result.recommendation,
                 "labels": result.labels,
                 **machine.summary(pr.head_sha),
+                **repro_summary,
             },
         )
 
