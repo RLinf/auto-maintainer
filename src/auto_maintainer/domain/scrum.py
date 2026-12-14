@@ -34,6 +34,13 @@ from .records import PersonAlias
 
 ScrumEntryKind = Literal["progress", "todo", "blocker", "milestone"]
 
+MAX_RELEASE_MILESTONES = 50
+MAX_SCRUM_DAY_ENTRIES = 2000
+MAX_SCRUM_TRACKED_PRS = 500
+MAX_ENTRY_TEXT = 4000
+MAX_ENTRY_OWNERS = 30
+MAX_ENTRY_PRS = 50
+
 _DATE_HEADING_RE = re.compile(
     r"^#{1,3}\s*(?:\*\*)?\s*(\d{4})[./-](\d{1,2})[./-](\d{1,2})\s*(?:\*\*)?\s*$"
 )
@@ -96,7 +103,9 @@ class ReleaseInfo(BaseModel):
     release_manager: str = Field(default="", max_length=80)
     code_freeze_date: str | None = None
     release_date: str | None = None
-    milestones: list[str] = Field(default_factory=list, max_length=12)
+    milestones: list[str] = Field(
+        default_factory=list, max_length=MAX_RELEASE_MILESTONES
+    )
 
 
 class EmbeddedBitableRef(BaseModel):
@@ -130,11 +139,11 @@ class ScrumEntry(BaseModel):
     deliverable_id: str | None = None
     subtopic: str = Field(default="", max_length=160)
     indent: int = Field(default=0, ge=0, le=5)
-    text: str = Field(min_length=1, max_length=2000)
+    text: str = Field(min_length=1, max_length=MAX_ENTRY_TEXT)
     kind: ScrumEntryKind = "progress"
     done: bool = False
-    owners: list[str] = Field(default_factory=list, max_length=12)
-    pr_numbers: list[int] = Field(default_factory=list, max_length=20)
+    owners: list[str] = Field(default_factory=list, max_length=MAX_ENTRY_OWNERS)
+    pr_numbers: list[int] = Field(default_factory=list, max_length=MAX_ENTRY_PRS)
     updated_by: str = Field(default="", max_length=80)
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -166,7 +175,9 @@ class ScrumDay(BaseModel):
 
     date: str = Field(min_length=8, max_length=16)
     summary: str = Field(default="", max_length=600)
-    entries: list[ScrumEntry] = Field(default_factory=list, max_length=250)
+    entries: list[ScrumEntry] = Field(
+        default_factory=list, max_length=MAX_SCRUM_DAY_ENTRIES
+    )
     updated_at: datetime = Field(default_factory=utc_now)
     updated_by: str = Field(default="", max_length=80)
     feishu_synced_at: datetime | None = None
@@ -180,7 +191,9 @@ class ScrumBoardState(BaseModel):
 
     repo: str
     release: ReleaseInfo = Field(default_factory=ReleaseInfo)
-    tracked_prs: list[ScrumTrackedPr] = Field(default_factory=list, max_length=200)
+    tracked_prs: list[ScrumTrackedPr] = Field(
+        default_factory=list, max_length=MAX_SCRUM_TRACKED_PRS
+    )
     embedded_bitable: EmbeddedBitableRef | None = None
     days: dict[str, ScrumDay] = Field(default_factory=dict)
     auto_sync_feishu: bool = False
@@ -373,7 +386,7 @@ def parse_feishu_scrum_markdown(
                         release.release_date = dt
             elif not line.startswith("#"):
                 item = _LIST_PREFIX_RE.sub("", cleaned).strip("* ").strip()
-                if item and len(release.milestones) < 12:
+                if item and len(release.milestones) < MAX_RELEASE_MILESTONES:
                     release.milestones.append(item[:160])
             continue
 
@@ -469,6 +482,9 @@ def parse_feishu_scrum_markdown(
                     seen_prs.add(n)
                     pr_nums.append(n)
 
+            if len(days[current_date].entries) >= MAX_SCRUM_DAY_ENTRIES:
+                continue
+
             entry_idx += 1
             days[current_date].entries.append(
                 ScrumEntry(
@@ -477,11 +493,11 @@ def parse_feishu_scrum_markdown(
                     mainline_title=current_ml_title,
                     subtopic=current_subtopic,
                     indent=max(0, raw_indent - 1) if raw_indent > 0 else 0,
-                    text=cleaned[:2000],
+                    text=cleaned[:MAX_ENTRY_TEXT],
                     kind=kind,
                     done=done,
-                    owners=owners[:12],
-                    pr_numbers=item_prs[:20],
+                    owners=owners[:MAX_ENTRY_OWNERS],
+                    pr_numbers=item_prs[:MAX_ENTRY_PRS],
                 )
             )
 
@@ -665,6 +681,8 @@ def parse_embedded_bitable_for_repo(
     rows: list[ScrumTrackedPr] = []
     seen: set[int] = set()
     for rec in best_tbl.get("records") or []:
+        if len(rows) >= MAX_SCRUM_TRACKED_PRS:
+            break
         fields = rec.get("fields") or {}
         rec_id = str(rec.get("record_id") or rec.get("id") or "").strip() or None
         num = _extract_pr_num_from_cell(fields.get(pr_field), repo=repo)

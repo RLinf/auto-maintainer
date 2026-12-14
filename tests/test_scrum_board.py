@@ -842,3 +842,229 @@ async def test_scrum_table_enriches_planning_signals_and_unlisted_high_prio(
             assert [r["number"] for r in rm_res.json()["tracked_prs"]] == [102]
     finally:
         await h.close()
+
+
+async def test_scrum_align_status_survives_large_daily_scrum_and_pr_only_bitable_push(
+    tmp_path: Path,
+) -> None:
+    """Regression test: Scrum days with >250 bullet entries must persist and validate
+    cleanly so align-status never silently loads an empty board, and PR-only Feishu
+    push writes Bitable records directly without hitting Docx revision conflicts."""
+    h = await Harness.create(tmp_path)
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.service.settings.code_repo = REPO
+        h.service.settings.owner = "maria"
+        h.feishu.app_configured = True
+
+        scrum_url = "https://infinigence.feishu.cn/wiki/Z8U3wQrOeiRmB4kYEV2c1CqGnub"
+        roadmap = MainlineRoadmap(
+            sources=[
+                FeishuSourceConfig(
+                    id="rlinf_scrum",
+                    title="RLinf研发Scrum",
+                    url=scrum_url,
+                    kind="wiki",
+                    role="scrum",
+                    signals=["scrum"],
+                    write_back=True,
+                )
+            ]
+        )
+        h.memory.files[mainlines_path(REPO)] = dump_mainlines_yaml(roadmap)
+
+        # Build a realistic large Scrum day with 265 entries (> old 250 cap)
+        many_lines = "\n".join(f"- 完成第 {i} 项训练实验验证" for i in range(1, 266))
+        large_md = f"# Release\n主题：**v0.5**\n\n# 2026.12.14\n##### **Scrum**\n{many_lines}\n"
+        doc = FeishuFetchedDoc(
+            source_id="rlinf_scrum",
+            title="RLinf研发Scrum",
+            kind="wiki",
+            revision="10",
+            markdown=large_md,
+        )
+        h.feishu.docs["Z8U3wQrOeiRmB4kYEV2c1CqGnub"] = doc
+        await h.service.store.set_state(
+            DOC_CACHE_STATE.format(repo=REPO, source_id="rlinf_scrum"),
+            doc.model_dump(mode="json"),
+        )
+        h.feishu.embedded_tables["Z8U3wQrOeiRmB4kYEV2c1CqGnub"] = [
+            {
+                "app_token": "app_widget",
+                "table_id": "tbl_widget",
+                "view_id": "vew_1",
+                "title": "widget Open PR Review",
+                "section_heading": "widget",
+                "fields": [
+                    {"field_name": "PR Index", "type": 15},
+                    {"field_name": "PR负责人", "type": 1},
+                    {"field_name": "PR Summary", "type": 1},
+                    {"field_name": "Reviewer", "type": 1},
+                    {
+                        "field_name": "Status",
+                        "type": 3,
+                        "property": {
+                            "options": [
+                                {"name": "Pending Review"},
+                                {"name": "Under Review"},
+                                {"name": "Merge Today"},
+                            ]
+                        },
+                    },
+                    {"field_name": "Comments", "type": 1},
+                ],
+                "records": [
+                    {
+                        "record_id": "rec_101",
+                        "fields": {
+                            "PR Index": {
+                                "link": "https://github.com/acme/widget/pull/101"
+                            },
+                            "PR负责人": "bob",
+                            "PR Summary": "Reviewed PR still marked Pending",
+                            "Reviewer": "maria",
+                            "Status": "Pending Review",
+                            "Comments": "",
+                        },
+                    },
+                    {
+                        "record_id": "rec_102",
+                        "fields": {
+                            "PR Index": {
+                                "link": "https://github.com/acme/widget/pull/102"
+                            },
+                            "PR负责人": "alice",
+                            "PR Summary": "Unreviewed PR marked Under Review",
+                            "Reviewer": "",
+                            "Status": "Under Review",
+                            "Comments": "",
+                        },
+                    },
+                ],
+            }
+        ]
+
+        now = h.clock.now()
+        await h.service.store.save_snapshot(
+            make_pr(
+                number=101,
+                title="Reviewed PR",
+                author="bob",
+                reviews=[
+                    Review(
+                        id=1,
+                        author="maria",
+                        state=ReviewEventState.COMMENTED,
+                        commit_id="a" * 40,
+                        submitted_at=now,
+                    )
+                ],
+            )
+        )
+        await h.service.store.save_snapshot(
+            make_pr(number=102, title="Unreviewed PR", author="alice")
+        )
+
+        async with _client(h, tmp_path, "maria") as c:
+            res = await c.get(f"/api/repos/{REPO}/scrum?date=2026-12-14")
+            assert res.status_code == 200, res.text
+            view = res.json()
+            assert len(view["day"]["entries"]) == 265
+            assert len(view["tracked_prs"]) == 2
+
+            # One-click align updates BOTH rows and persists them despite 265 day entries
+            al = await c.post(
+                f"/api/repos/{REPO}/scrum/tracked-prs/align-status",
+                json={"remove_closed": False},
+            )
+            assert al.status_code == 200, al.text
+            adata = al.json()
+            assert adata["updated"] == 2
+            by_num = {r["number"]: r for r in adata["tracked_prs"]}
+            assert by_num[101]["doc_status"] == "Under Review"
+            assert by_num[101]["dirty"] is True
+            assert by_num[102]["doc_status"] == "Pending Review"
+            assert by_num[102]["dirty"] is True
+
+            # Subsequent GET preserves aligned statuses and dirty flags
+            res2 = await c.get(f"/api/repos/{REPO}/scrum?date=2026-12-14")
+            assert res2.status_code == 200
+            f2 = {r["number"]: r for r in res2.json()["focus_prs"]}
+            assert f2[101]["doc_status"] == "Under Review"
+            assert f2[101]["dirty"] is True
+            assert f2[101]["suggested_action"] == ""
+            assert f2[102]["doc_status"] == "Pending Review"
+            assert f2[102]["dirty"] is True
+            assert f2[102]["suggested_action"] == ""
+
+            # Simulate external Docx edit (revision bump 10 -> 99); PR-only push should
+            # still write Bitable records cleanly without hitting a Docx conflict!
+            h.feishu.docs["Z8U3wQrOeiRmB4kYEV2c1CqGnub"] = doc.model_copy(
+                update={"revision": "99"}
+            )
+            push = await c.post(
+                f"/api/repos/{REPO}/scrum/feishu/push",
+                json={
+                    "date": "2026-12-14",
+                    "include_release": False,
+                    "include_pr": True,
+                    "include_day": False,
+                },
+            )
+            assert push.status_code == 200, push.text
+            pdata = push.json()
+            assert pdata["ok"] is True
+            assert pdata["conflict"] is False
+            assert pdata["bitable_updated"] == 2
+            assert len(h.feishu.bitable_upserts) == 2
+            assert "scrum:Z8U3wQrOeiRmB4kYEV2c1CqGnub" not in h.feishu.doc_writebacks
+
+            # Corrupt a persisted day in SQLite and verify recovery preserves tracked_prs
+            raw_board = await h.service.store.get_state(f"scrum_board:{REPO}")
+            assert isinstance(raw_board, dict)
+            raw_board["days"]["2026-12-14"]["entries"] = [
+                {"id": "", "text": ""},  # invalid empty entry
+                *raw_board["days"]["2026-12-14"]["entries"][:3],
+            ]
+            await h.service.store.set_state(f"scrum_board:{REPO}", raw_board)
+            res3 = await c.get(f"/api/repos/{REPO}/scrum?date=2026-12-14")
+            assert res3.status_code == 200
+            v3 = res3.json()
+            assert len(v3["tracked_prs"]) == 2
+            assert len(v3["day"]["entries"]) == 3
+    finally:
+        await h.close()
+
+
+def test_suggest_doc_status_prioritizes_pending_review_over_not_ready() -> None:
+    from auto_maintainer.domain.review import ReviewState
+    from auto_maintainer.web.scrum import _suggest_doc_status
+
+    opts = ["未 ready / 学生 review", "排队 review", "正在 review", "今日 merge"]
+    ready_pr = make_pr(number=301, title="feat: ready PR", author="bob", is_draft=False)
+    sug, action, _ = _suggest_doc_status(
+        ready_pr,
+        doc_status="正在 review",
+        status_options=opts,
+        rstate=ReviewState.NEW_REVIEW,
+        ci_state="",
+        merge_phase="",
+        armed=False,
+        has_conflict=False,
+    )
+    assert action == "update_status"
+    assert sug == "排队 review"
+
+    draft_pr = make_pr(number=302, title="wip: draft PR", author="bob", is_draft=True)
+    sug2, action2, _ = _suggest_doc_status(
+        draft_pr,
+        doc_status="排队 review",
+        status_options=opts,
+        rstate=ReviewState.NEW_REVIEW,
+        ci_state="",
+        merge_phase="",
+        armed=False,
+        has_conflict=False,
+    )
+    assert action2 == "update_status"
+    assert sug2 == "未 ready / 学生 review"

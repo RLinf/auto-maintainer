@@ -18,8 +18,9 @@ and bidirectional Feishu Scrum Docx/Wiki section sync endpoints."""
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -42,6 +43,8 @@ from ..domain.records import AuditEntry
 from ..domain.review import ReviewState, classify_review_state
 from ..domain.run_ci import ci_view
 from ..domain.scrum import (
+    MAX_SCRUM_DAY_ENTRIES,
+    MAX_SCRUM_TRACKED_PRS,
     EmbeddedBitableRef,
     ReleaseInfo,
     ScrumBoardState,
@@ -72,10 +75,14 @@ from .auth import User, current_user
 from .feishu_access import require_feishu_access
 from .mainlines import _commit_roadmap, pr_mainline_row
 
+log = logging.getLogger(__name__)
+
 
 class ScrumDaySaveBody(BaseModel):
     summary: str = Field(default="", max_length=600)
-    entries: list[ScrumEntry] = Field(default_factory=list, max_length=250)
+    entries: list[ScrumEntry] = Field(
+        default_factory=list, max_length=MAX_SCRUM_DAY_ENTRIES
+    )
 
 
 class ScrumReleaseSaveBody(BaseModel):
@@ -83,7 +90,9 @@ class ScrumReleaseSaveBody(BaseModel):
 
 
 class ScrumTrackedPrsSaveBody(BaseModel):
-    tracked_prs: list[ScrumTrackedPr] = Field(default_factory=list, max_length=100)
+    tracked_prs: list[ScrumTrackedPr] = Field(
+        default_factory=list, max_length=MAX_SCRUM_TRACKED_PRS
+    )
 
 
 class ScrumAlignStatusBody(BaseModel):
@@ -150,13 +159,90 @@ class MainlineProgressUpdateBody(BaseModel):
     pr_numbers: list[int] = Field(default_factory=list)
 
 
+def _recover_scrum_board(raw: dict[str, Any], repo: str) -> ScrumBoardState:
+    """Salvage valid fields from a persisted board dict when strict validation fails
+    so a single malformed/oversized field never silently wipes tracked PRs or days."""
+    board = ScrumBoardState(repo=repo)
+    rel_raw = raw.get("release")
+    if isinstance(rel_raw, dict):
+        try:
+            board.release = ReleaseInfo.model_validate(rel_raw)
+        except Exception:
+            pass
+    bt_raw = raw.get("embedded_bitable")
+    if isinstance(bt_raw, dict):
+        try:
+            board.embedded_bitable = EmbeddedBitableRef.model_validate(bt_raw)
+        except Exception:
+            pass
+    prs_raw = raw.get("tracked_prs")
+    if isinstance(prs_raw, list):
+        recovered_prs: list[ScrumTrackedPr] = []
+        for item in prs_raw[:MAX_SCRUM_TRACKED_PRS]:
+            if not isinstance(item, dict):
+                continue
+            try:
+                recovered_prs.append(ScrumTrackedPr.model_validate(item))
+            except Exception:
+                continue
+        board.tracked_prs = recovered_prs
+    days_raw = raw.get("days")
+    if isinstance(days_raw, dict):
+        recovered_days: dict[str, ScrumDay] = {}
+        for d_key, d_val in days_raw.items():
+            if not isinstance(d_key, str) or not isinstance(d_val, dict):
+                continue
+            try:
+                recovered_days[d_key] = ScrumDay.model_validate(d_val)
+            except Exception:
+                entries_raw = d_val.get("entries")
+                entries_ok: list[ScrumEntry] = []
+                if isinstance(entries_raw, list):
+                    for e in entries_raw[:MAX_SCRUM_DAY_ENTRIES]:
+                        if not isinstance(e, dict):
+                            continue
+                        try:
+                            entries_ok.append(ScrumEntry.model_validate(e))
+                        except Exception:
+                            continue
+                try:
+                    recovered_days[d_key] = ScrumDay.model_validate(
+                        {
+                            **d_val,
+                            "date": d_val.get("date") or d_key,
+                            "entries": entries_ok,
+                        }
+                    )
+                except Exception:
+                    continue
+        board.days = recovered_days
+    if isinstance(raw.get("auto_sync_feishu"), bool):
+        board.auto_sync_feishu = raw["auto_sync_feishu"]
+    for attr in ("scrum_source_id", "last_imported_revision", "last_synced_revision"):
+        val = raw.get(attr)
+        if isinstance(val, str) and val:
+            setattr(board, attr, val)
+    synced_raw = raw.get("last_synced_at")
+    if isinstance(synced_raw, str) and synced_raw:
+        try:
+            board.last_synced_at = datetime.fromisoformat(synced_raw)
+        except Exception:
+            pass
+    return board
+
+
 async def load_scrum_board(service: Service, repo: str) -> ScrumBoardState:
     raw = await service.store.get_state(scrum_board_key(repo))
     if isinstance(raw, dict):
         try:
             return ScrumBoardState.model_validate({**raw, "repo": repo})
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning(
+                "scrum board validation failed for %s (%s); recovering valid fields",
+                repo,
+                exc,
+            )
+            return _recover_scrum_board(raw, repo)
     return ScrumBoardState(repo=repo)
 
 
@@ -329,6 +415,7 @@ async def _bootstrap_from_cache(
 _INTERNAL_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 _MERGE_TODAY_TOKENS = ("merge today", "今日 merge", "今日合入", "ready to merge")
 _PENDING_DOC_TOKENS = ("pending", "排队", "未 ready", "待 review", "待评审")
+_PENDING_SELECT_TOKENS = ("pending", "排队", "待 review", "待评审")
 _UNDER_REVIEW_TOKENS = (
     "under review",
     "正在 review",
@@ -341,10 +428,10 @@ _MANUAL_HOLD_TOKENS = ("reject", "拒绝", "内部", "hold", "暂缓")
 
 
 def _match_status_option(options: list[str], tokens: tuple[str, ...]) -> str:
-    for opt in options:
-        low = opt.strip().lower()
-        if any(tok in low for tok in tokens):
-            return opt
+    for tok in tokens:
+        for opt in options:
+            if tok in opt.strip().lower():
+                return opt
     return ""
 
 
@@ -382,7 +469,7 @@ def _suggest_doc_status(
         return "", "", ""
 
     opt_not_ready = _match_status_option(opts, _NOT_READY_TOKENS)
-    opt_pending = _match_status_option(opts, _PENDING_DOC_TOKENS)
+    opt_pending = _match_status_option(opts, _PENDING_SELECT_TOKENS) or opt_not_ready
     opt_under = _match_status_option(opts, _UNDER_REVIEW_TOKENS)
     opt_merge = _match_status_option(opts, _MERGE_TODAY_TOKENS)
 
@@ -944,6 +1031,7 @@ async def _push_scrum_to_feishu(
         else None
     )
     bitable_updated = 0
+    bitable_error: str | None = None
     pr_lines: list[dict[str, Any]] | None = None
     if include_pr:
         if board.embedded_bitable is not None:
@@ -967,12 +1055,17 @@ async def _push_scrum_to_feishu(
                 if tp.reviewer_text or tp.record_id is not None:
                     fields[bt.reviewer_field] = tp.reviewer_text
                 fields[bt.comments_field] = tp.note
-                up = await service.a.feishu.upsert_bitable_record(
-                    bt.app_token,
-                    bt.table_id,
-                    fields,
-                    record_id=tp.record_id,
-                )
+                try:
+                    up = await service.a.feishu.upsert_bitable_record(
+                        bt.app_token,
+                        bt.table_id,
+                        fields,
+                        record_id=tp.record_id,
+                    )
+                except Exception as exc:
+                    msg, _ = redact_secrets(str(exc))
+                    bitable_error = f"PR #{tp.number}: {msg[:200]}"
+                    break
                 if up.get("ok"):
                     bitable_updated += 1
                     board.tracked_prs[idx] = tp.model_copy(
@@ -982,6 +1075,15 @@ async def _push_scrum_to_feishu(
                             "dirty": False,
                         }
                     )
+            if bitable_error is not None:
+                if bitable_updated:
+                    await save_scrum_board(service, board)
+                return {
+                    "ok": False,
+                    "conflict": False,
+                    "bitable_updated": bitable_updated,
+                    "reason": bitable_error,
+                }
         else:
             focus_prs, _, _ = await _build_focus_prs(service, repo, board, roadmap)
             chosen = [r for r in focus_prs if r["tracked"] or r["state"] == "open"][:25]
@@ -1015,23 +1117,32 @@ async def _push_scrum_to_feishu(
             language=lang,
         )
 
-    expected_rev = board.last_synced_revision or board.last_imported_revision
-    try:
-        res = await service.a.feishu.write_scrum_sections(
-            ref,
-            expected_revision=expected_rev,
-            force=force,
-            release_lines=release_lines,
-            pr_lines=pr_lines,
-            day_heading=day_heading,
-            day_lines=day_lines,
-        )
-    except Exception as exc:
-        msg, _ = redact_secrets(str(exc))
-        return {"ok": False, "conflict": False, "reason": msg[:260]}
+    doc_write_needed = (
+        release_lines is not None or pr_lines is not None or day_lines is not None
+    )
+    res: dict[str, Any] = {"ok": True, "revision": "", "updated_sections": []}
+    if doc_write_needed:
+        expected_rev = board.last_synced_revision or board.last_imported_revision
+        try:
+            res = await service.a.feishu.write_scrum_sections(
+                ref,
+                expected_revision=expected_rev,
+                force=force,
+                release_lines=release_lines,
+                pr_lines=pr_lines,
+                day_heading=day_heading,
+                day_lines=day_lines,
+            )
+        except Exception as exc:
+            if bitable_updated:
+                await save_scrum_board(service, board)
+            msg, _ = redact_secrets(str(exc))
+            return {"ok": False, "conflict": False, "reason": msg[:260]}
 
-    if not res.get("ok"):
-        return res
+        if not res.get("ok"):
+            if bitable_updated:
+                await save_scrum_board(service, board)
+            return res
 
     now = service.a.clock.now()
     new_rev = str(res.get("revision") or "")
@@ -1040,7 +1151,7 @@ async def _push_scrum_to_feishu(
         board.last_synced_revision = new_rev
         board.last_imported_revision = new_rev
     board.last_synced_at = now
-    if target_date and target_date in board.days:
+    if include_day and target_date and target_date in board.days:
         board.days[target_date].feishu_synced_at = now
         if new_rev:
             board.days[target_date].feishu_revision = new_rev
@@ -1055,26 +1166,26 @@ async def _push_scrum_to_feishu(
             cached.model_copy(update={"revision": new_rev}).model_dump(mode="json"),
         )
 
+    updated_sections = list(res.get("updated_sections") or [])
+    if bitable_updated:
+        updated_sections.append(f"pr_table:{bitable_updated}")
     await service.store.add_audit(
         AuditEntry(
             kind="scrum_sync",
             repo=repo,
             actor=actor,
             summary=(
-                f"synced Scrum sections ({', '.join(res.get('updated_sections') or [])}) "
+                f"synced Scrum sections ({', '.join(updated_sections)}) "
                 f"to Feishu doc '{src.title}'"
             ),
             data={
                 "source_id": src.id,
                 "revision": new_rev,
-                "sections": res.get("updated_sections") or [],
+                "sections": updated_sections,
                 "force": force,
             },
         )
     )
-    updated_sections = list(res.get("updated_sections") or [])
-    if bitable_updated:
-        updated_sections.append(f"pr_table:{bitable_updated}")
     return {
         "ok": True,
         "conflict": False,
@@ -1589,6 +1700,7 @@ def build_router() -> APIRouter:
         await require_feishu_access(service, user, repo)
         roadmap = await service.knowledge.mainlines(repo)
         board = await load_scrum_board(service, repo)
+        board = await _bootstrap_from_cache(service, repo, board, roadmap)
         focus_prs, _, _ = await _build_focus_prs(service, repo, board, roadmap)
         by_num = {r["number"]: r for r in focus_prs}
         target_set = set(body.numbers) if body.numbers is not None else None
@@ -1596,7 +1708,9 @@ def build_router() -> APIRouter:
         updated = 0
         removed = 0
         next_rows: list[ScrumTrackedPr] = []
+        seen_tracked: set[int] = set()
         for tp in board.tracked_prs:
+            seen_tracked.add(tp.number)
             info = by_num.get(tp.number)
             in_scope = target_set is None or tp.number in target_set
             if info is not None and in_scope:
@@ -1616,8 +1730,38 @@ def build_router() -> APIRouter:
                         continue
             next_rows.append(tp)
 
+        # Also materialize any fallback (unpinned) focus PRs shown in the table so
+        # aligning them persists their status just like manual single-row edits.
+        for info in focus_prs:
+            num = info["number"]
+            if num in seen_tracked:
+                continue
+            if target_set is not None and num not in target_set:
+                continue
+            if info.get("suggested_action") != "update_status":
+                continue
+            next_status = str(info.get("suggested_doc_status") or "").strip()
+            if not next_status:
+                continue
+            next_rows.append(
+                ScrumTrackedPr(
+                    number=num,
+                    summary=str(info.get("summary") or info.get("title") or "")[:600],
+                    doc_status=next_status,
+                    owner_text=str(info.get("owner_text") or info.get("author") or "")[
+                        :160
+                    ],
+                    reviewer_text=str(info.get("reviewer_text") or "")[:200],
+                    note=str(info.get("note") or "")[:2000],
+                    pinned=True,
+                    dirty=True,
+                )
+            )
+            seen_tracked.add(num)
+            updated += 1
+
         if updated or removed:
-            board.tracked_prs = next_rows
+            board.tracked_prs = next_rows[:MAX_SCRUM_TRACKED_PRS]
             await save_scrum_board(service, board)
         return {
             "ok": True,

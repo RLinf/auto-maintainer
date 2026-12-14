@@ -115,7 +115,14 @@ function liveStatusDotTone(pr: ScrumFocusPr): "ok" | "warn" | "bad" | "accent" |
 
 // ---- Shared Feishu Sync Hook -------------------------------------------------------------------
 
-function useScrumFeishuSync(repo: string, data: ScrumBoardView | undefined) {
+function useScrumFeishuSync(
+  repo: string,
+  data: ScrumBoardView | undefined,
+  pushScope: { include_release?: boolean; include_pr?: boolean; include_day?: boolean } = {},
+) {
+  const includeRelease = pushScope.include_release ?? true;
+  const includePr = pushScope.include_pr ?? true;
+  const includeDay = pushScope.include_day ?? true;
   const t = useT();
   const toast = useToast();
   const qc = useQueryClient();
@@ -163,9 +170,9 @@ function useScrumFeishuSync(repo: string, data: ScrumBoardView | undefined) {
         {
           source_id: data.scrum_source?.id ?? null,
           date: dateStr,
-          include_release: true,
-          include_pr: true,
-          include_day: true,
+          include_release: includeRelease,
+          include_pr: includePr,
+          include_day: includeDay,
           force: false,
         },
         {
@@ -202,9 +209,9 @@ function useScrumFeishuSync(repo: string, data: ScrumBoardView | undefined) {
       {
         source_id: data?.scrum_source?.id ?? null,
         date: dateStr,
-        include_release: true,
-        include_pr: true,
-        include_day: true,
+        include_release: includeRelease,
+        include_pr: includePr,
+        include_day: includeDay,
         force,
       },
       {
@@ -329,7 +336,11 @@ export function ScrumPrTableTab({
   const toast = useToast();
   const data = scrumQuery.data;
   const mainlines = mainlinesData.roadmap?.mainlines ?? [];
-  const sync = useScrumFeishuSync(repo, data);
+  const sync = useScrumFeishuSync(repo, data, {
+    include_release: false,
+    include_pr: true,
+    include_day: false,
+  });
 
   const [viewLayout, setViewLayout] = useState<"grouped" | "flat">("grouped");
   const [quickLens, setQuickLens] = useState<"all" | "drift" | "high_impact" | "attention">("all");
@@ -845,11 +856,23 @@ export function ScrumPrTableTab({
                   {
                     onSuccess: (res) => {
                       if (res.updated > 0) {
+                        const syncHint =
+                          data.scrum_source && data.feishu_app_configured
+                            ? data.auto_sync_feishu
+                              ? t("Auto write-back to Feishu in 5s")
+                              : t("Click 'Write back to Feishu' to sync to the Feishu table")
+                            : undefined;
                         toast({
                           title: `${t("Table statuses aligned with system state")} (${res.updated})`,
+                          body: syncHint,
                           icon: "check",
                         });
                         sync.scheduleAutoPush(activeDate);
+                      } else {
+                        toast({
+                          title: t("All table statuses are already aligned"),
+                          icon: "check",
+                        });
                       }
                     },
                   },
@@ -872,11 +895,23 @@ export function ScrumPrTableTab({
                   {
                     onSuccess: (res) => {
                       if (res.removed > 0) {
+                        const syncHint =
+                          data.scrum_source && data.feishu_app_configured
+                            ? data.auto_sync_feishu
+                              ? t("Auto write-back to Feishu in 5s")
+                              : t("Click 'Write back to Feishu' to sync to the Feishu table")
+                            : undefined;
                         toast({
                           title: `${t("Merged/closed rows removed")} (${res.removed})`,
+                          body: syncHint,
                           icon: "check",
                         });
                         sync.scheduleAutoPush(activeDate);
+                      } else {
+                        toast({
+                          title: t("No merged or closed rows to remove"),
+                          icon: "check",
+                        });
                       }
                     },
                   },
