@@ -50,9 +50,10 @@ from ..domain.actions import (
     Provenance,
     make_action,
 )
-from ..domain.events import EventKind
+from ..domain.events import Event, EventKind
 from ..domain.labs import setup_lines, time_limit
 from ..domain.profile import RepoProfile
+from ..domain.review import QualityVerdict
 from ..domain.snapshot import PrSnapshot
 from ..policy.engine import PolicyFacts, level_for
 from .base import PlaybookContext, PlaybookResult, Wait
@@ -69,8 +70,11 @@ SESSION_GRACE_SECONDS = 600
 """How much longer than its session the agent's run may take, to write the review."""
 
 REVIEW_REPRODUCTION = "review_reproduction:{job}"
-"""The reproduction a review's agent started: the request's event id, the machine,
-and when."""
+"""The reproduction a review's agent started or queued: the request's event id (or
+pending brief while waiting for the review's quality score), the machine, and when."""
+
+REPRODUCTION_BRIEF_CHARS = 8_000
+"""How much of a review's reproduction brief ``start_review_reproduction`` keeps."""
 
 MACHINE = """Test machine {lab} is yours while you work: run on it whatever your skill has you run.
 - `lab -- 'COMMAND'` (one quoted string) runs COMMAND in a fresh shell in a real git worktree of the PR's head on the machine, after the machine's own setup; `lab --side base -- 'COMMAND'` runs it in the code before the PR. Chain what needs one shell with `&&`.
@@ -83,6 +87,11 @@ MACHINE = """Test machine {lab} is yours while you work: run on it whatever your
 EXPERIMENTS = """Use the machine to test what you read, not only to run the skill's checks: when you suspect a bug, a regression, or a claim that may not hold, write a small script or targeted unit test—using idle GPUs on demand via `CUDA_VISIBLE_DEVICES` or `lab --gpus N` for GPU/distributed code paths instead of relying only on CPU-only probes—run it on the head (and with `--side base` to compare), and give what it showed as the finding's evidence. Report only what you ran and saw."""
 
 REPRODUCTION = """Whether this PR needs a reproduction is yours to decide, as the skill says. When it needs one (end-to-end training, GPU smoke/curve run, or following the documented workflow), start the skill's reproduction agent with `lab --reproduce` in the background, giving it on standard input the brief the skill describes (`lab --reproduce <<'EOF'` ... `EOF`), as soon as you know — do not block or wait for the full reproduction inside this review turn. Finish your full code audit and fast targeted checks with `lab --`, note in the Reproduction section that the reproduction is underway, and deliver your complete review right away; once the reproduction finishes, an agent will automatically revise your review as a whole with its results and any newly uncovered problems. Do not quit a reproduction over temporary or solvable blockers:
+- Busy GPUs: do CPU setup (venv, downloads) first and wait with `lab --gpus N --wait MINUTES` (repeating as needed; waiting keeps the session alive automatically) rather than giving up because GPUs are currently occupied.
+- Missing venvs or packages: create or install the required environment in `$AM_LAB_KEEP` (or the machine's venv directory using the mirrors described below) instead of stopping.
+- Slow or large checkpoint/dataset downloads: store them in `$AM_LAB_KEEP` so downloads resume across retries, use the configured mirror (`HF_ENDPOINT`), retry transient network errors, and avoid short timeouts (active downloads extend the session automatically)."""
+
+REPRODUCTION_DEFERRED = """Whether this PR needs a reproduction is yours to decide, as the skill says. When it needs one (end-to-end training, GPU smoke/curve run, or following the documented workflow), submit its brief with `lab --reproduce` (`lab --reproduce <<'EOF'` ... `EOF`) as soon as you know — do not block or wait for a reproduction inside this review turn. Finish your full code audit and fast targeted checks with `lab --`, note in the Reproduction section that no full reproduction has run yet, and deliver your complete review right away; after your review finishes, the service decides whether to run the reproduction automatically (and if it runs, an agent will revise your review as a whole with its results). Never mention internal quality scores or thresholds in your review. Do not quit a reproduction over temporary or solvable blockers:
 - Busy GPUs: do CPU setup (venv, downloads) first and wait with `lab --gpus N --wait MINUTES` (repeating as needed; waiting keeps the session alive automatically) rather than giving up because GPUs are currently occupied.
 - Missing venvs or packages: create or install the required environment in `$AM_LAB_KEEP` (or the machine's venv directory using the mirrors described below) instead of stopping.
 - Slow or large checkpoint/dataset downloads: store them in `$AM_LAB_KEEP` so downloads resume across retries, use the configured mirror (`HF_ENDPOINT`), retry transient network errors, and avoid short timeouts (active downloads extend the session automatically)."""
@@ -259,11 +268,17 @@ class ReviewMachine:
             time_limit(machine, binding) // 60 if machine else None,
             machine.suited_for if machine else "",
         )
+        repro_note = (
+            REPRODUCTION_DEFERRED
+            if ctx.profile is not None
+            and ctx.profile.review.reproduce_min_score is not None
+            else REPRODUCTION
+        )
         return (
             facts
             + "\n"
             + EXPERIMENTS
-            + ("\n" + REPRODUCTION.format(lab=self.lab) if reproduce else "")
+            + ("\n" + repro_note.format(lab=self.lab) if reproduce else "")
         )
 
 
@@ -441,3 +456,93 @@ async def close(ctx: PlaybookContext, machine: ReviewMachine) -> None:
         if closed is not None:
             machine.commands = list(closed.get("commands") or [])
     machine.session_id = machine.token = None
+
+
+def review_reproduction_event(
+    *,
+    repo: str | None,
+    number: int | None,
+    job_id: str,
+    by: str | None,
+    lab: str,
+    brief: str,
+    agent: str | None = None,
+) -> Event:
+    """The ``reproduce`` event a review's agent triggers via ``lab --reproduce``."""
+    return Event(
+        kind=EventKind.DASHBOARD_COMMAND,
+        repo=repo,
+        number=number,
+        payload={
+            "command": "reproduce",
+            "by": by,
+            "lab": lab,
+            "brief": brief.strip()[:REPRODUCTION_BRIEF_CHARS],
+            "alongside": job_id,
+            **({"agent": agent} if agent else {}),
+        },
+        source="review",
+    )
+
+
+async def resolve_review_reproduction(
+    ctx: PlaybookContext,
+    pr: PrSnapshot,
+    profile: RepoProfile,
+    quality: QualityVerdict | None,
+) -> tuple[list[Event], dict[str, Any]]:
+    """Start or skip a review reproduction that waited for the review's quality
+    score (``review.reproduce_min_score``). Returns any ``reproduce`` event to
+    publish in ``PlaybookResult.events`` and internal summary fields for the job
+    result."""
+    key = REVIEW_REPRODUCTION.format(job=ctx.job.id)
+    kept = await ctx.store.get_state(key)
+    if not isinstance(kept, dict) or not kept.get("pending"):
+        return [], {}
+    lab = str(kept.get("lab") or "")
+    brief = str(kept.get("brief") or "").strip()
+    min_score = profile.review.reproduce_min_score
+    score = quality.score if quality is not None else None
+    if min_score is not None and (score is None or score < min_score):
+        why = (
+            f"review quality score {score} is below minimum {min_score}"
+            if score is not None
+            else f"review produced no quality score (minimum {min_score})"
+        )
+        await ctx.store.set_state(
+            key,
+            {
+                "skipped": True,
+                "reason": why,
+                "score": score,
+                "min_score": min_score,
+                "lab": lab,
+                "at": ctx.clock.now().isoformat(),
+            },
+        )
+        return [], {
+            "reproduction_skipped": why,
+            "reproduction_min_score": min_score,
+            "quality_score": score,
+        }
+    if not brief:
+        await ctx.store.set_state(key, None)
+        return [], {}
+    event = review_reproduction_event(
+        repo=pr.repo,
+        number=pr.number,
+        job_id=ctx.job.id,
+        by=ctx.job.asked_by,
+        lab=lab,
+        brief=brief,
+        agent=ctx.job.chosen_agent,
+    )
+    await ctx.store.set_state(
+        key,
+        {
+            "event": event.id,
+            "lab": lab,
+            "at": ctx.clock.now().isoformat(),
+        },
+    )
+    return [event], {"reproduction_started": event.id}

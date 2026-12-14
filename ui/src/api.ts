@@ -1077,6 +1077,8 @@ export interface ReviewGuides {
   quick_quality: boolean;
   /** Whether a ready first review proposes the repository's ci_gate label. */
   suggest_ci_gate: boolean;
+  /** Minimum review quality score (0-100) for automatic review reproductions, or null. */
+  reproduce_min_score: number | null;
   /** Configured labels.roles.ci_gate name, if any. */
   ci_gate_label: string | null;
   /** Rules quick scores follow, drawn automatically from the quick scores reviews corrected. */

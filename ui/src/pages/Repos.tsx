@@ -553,6 +553,7 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
   const [quality, setQuality] = useState("");
   const [quick, setQuick] = useState(true);
   const [suggestCiGate, setSuggestCiGate] = useState(false);
+  const [reproduceMinScore, setReproduceMinScore] = useState("");
   useEffect(() => {
     if (!d) return;
     setSkill(d.skill);
@@ -561,7 +562,15 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
     setQuality(d.quality_guide ?? d.default_quality_guide);
     setQuick(d.quick_quality);
     setSuggestCiGate(d.suggest_ci_gate);
+    setReproduceMinScore(d.reproduce_min_score == null ? "" : String(d.reproduce_min_score));
   }, [d]);
+  const parsedMinScore = (() => {
+    const raw = reproduceMinScore.trim();
+    if (!raw) return { valid: true, value: null as number | null };
+    if (!/^\d+$/.test(raw)) return { valid: false, value: null as number | null };
+    const n = Number(raw);
+    return n >= 0 && n <= 100 ? { valid: true, value: n } : { valid: false, value: null as number | null };
+  })();
   const save = useAct(
     () =>
       api.put<{ applied: boolean; reason: string }>(url, {
@@ -571,17 +580,20 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
         quality_guide: quality,
         quick_quality: quick,
         suggest_ci_gate: suggestCiGate,
+        reproduce_min_score: parsedMinScore.value,
       }),
     [["profile"], ["memory"]],
   );
   const changed =
     !!d &&
+    parsedMinScore.valid &&
     (skill !== d.skill ||
       instructions.trim() !== (d.instructions ?? "").trim() ||
       writing.trim() !== (d.writing_guide ?? d.default_writing_guide).trim() ||
       quality.trim() !== (d.quality_guide ?? d.default_quality_guide).trim() ||
       quick !== d.quick_quality ||
-      suggestCiGate !== d.suggest_ci_gate);
+      suggestCiGate !== d.suggest_ci_gate ||
+      parsedMinScore.value !== d.reproduce_min_score);
   return (
     <Section title={t("How PRs are reviewed")} hint={t("every review, follow-up, and revision")}>
       {!d ? (
@@ -651,6 +663,34 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
                 {t("Before its review, an agent gives each open PR a quick score from its diff by this guide, in the background, highest priority first, so reviewers can choose what to take first. The review then gives the accurate score.")}
               </span>
             </span>
+          </label>
+          <label className="stack" style={{ gap: 6 }}>
+            <span className="row" style={{ gap: 8 }}>
+              <strong>{t("Minimum quality score for automatic reproduction")}</strong>
+              <span className={`pill ${reproduceMinScore.trim() ? "status-warn" : "status-ok"}`}>
+                {reproduceMinScore.trim() ? `>= ${reproduceMinScore.trim()}` : t("no limit")}
+              </span>
+            </span>
+            <span className="small muted">
+              {t("When set (0-100), automatic reproductions requested during a review only run after the review finishes if its quality score reaches this threshold. Leave blank to run them without a score threshold; manual Reproduce requests are unaffected.")}
+            </span>
+            <div className="row" style={{ gap: 8, alignItems: "center" }}>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                step={1}
+                value={reproduceMinScore}
+                onChange={(e) => setReproduceMinScore(e.target.value)}
+                placeholder={t("e.g. 75 or 80 (blank for none)")}
+                style={{ maxWidth: 220 }}
+              />
+              {!parsedMinScore.valid && (
+                <span className="small" style={{ color: "var(--danger)" }}>
+                  {t("Enter a whole number from 0 to 100, or leave blank.")}
+                </span>
+              )}
+            </div>
           </label>
           {(d.ci_gate_label || suggestCiGate) && (
             <label className="row" style={{ gap: 8, alignItems: "flex-start" }}>

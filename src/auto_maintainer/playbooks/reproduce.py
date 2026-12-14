@@ -67,6 +67,7 @@ from ..domain.diffs import commentable
 from ..domain.events import Event, EventKind
 from ..domain.labs import setup_lines, time_limit, unusable
 from ..domain.records import ActionRecord, JobStatus
+from ..domain.review import review_quality
 from ..domain.snapshot import PrSnapshot, PrState
 from .base import (
     Playbook,
@@ -84,6 +85,7 @@ from .prompts import (
     untrusted,
     work_lessons_block,
 )
+from .quality import assessed_quality
 from .review_revise import (
     answer_model,
     apply_revision,
@@ -247,6 +249,29 @@ class ReproducePlaybook(Playbook):
         pr = await ctx.forge.get_pr(request.repo, request.number)
         if pr is None or pr.state != PrState.OPEN:
             return PlaybookResult(result={"skipped": "the PR is not open"})
+        alongside = str(request.payload.get("alongside") or "")
+        min_score = profile.review.reproduce_min_score
+        if alongside and min_score is not None:
+            target = await self._review_of_job(ctx, pr, alongside)
+            if target is not None:
+                quality = review_quality(
+                    [target[0]],
+                    await assessed_quality(ctx.store, pr.repo, pr.number),
+                )
+                score = quality.score if quality is not None else None
+                if score is None or score < min_score:
+                    why = (
+                        f"review quality score {score} is below minimum {min_score}"
+                        if score is not None
+                        else f"review produced no quality score (minimum {min_score})"
+                    )
+                    return PlaybookResult(
+                        result={
+                            "skipped": why,
+                            "reproduction_min_score": min_score,
+                            "quality_score": score,
+                        }
+                    )
         if not lab:
             need = str(
                 request.payload.get("brief") or request.payload.get("note") or ""

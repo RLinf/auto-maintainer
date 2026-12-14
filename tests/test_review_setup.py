@@ -172,6 +172,23 @@ async def test_maintainers_choose_the_skill_and_say_how_to_review(demo) -> None:
         assert "suggest_ci_gate" not in layer["review"]
         assert (await maria.get(url)).json()["suggest_ci_gate"] is False
 
+        assert (await maria.get(url)).json()["reproduce_min_score"] is None
+        bad = await maria.put(url, json={"reproduce_min_score": 101})
+        assert bad.status_code == 422
+        saved = (await maria.put(url, json={"reproduce_min_score": 80})).json()
+        assert saved["applied"]
+        layer = parse_yaml(h.memory.files[profile_path(REPO)], "settings")
+        assert layer["review"]["reproduce_min_score"] == 80
+        assert (await maria.get(url)).json()["reproduce_min_score"] == 80
+        # Omitting reproduce_min_score keeps the configured value.
+        await maria.put(url, json={"suggest_ci_gate": True})
+        assert (await maria.get(url)).json()["reproduce_min_score"] == 80
+        # Explicit null clears it back to no limit.
+        await maria.put(url, json={"reproduce_min_score": None})
+        layer = parse_yaml(h.memory.files[profile_path(REPO)], "settings")
+        assert "reproduce_min_score" not in layer["review"]
+        assert (await maria.get(url)).json()["reproduce_min_score"] is None
+
 
 async def test_doctor_flags_suggest_ci_gate_without_ci_gate_role() -> None:
     from auto_maintainer.profiles.doctor import run_doctor

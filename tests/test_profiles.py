@@ -508,3 +508,53 @@ def test_load_defaults_caches_disk_parse_and_returns_isolated_copies(
     assert second_profile["policy"]["label.apply"]["level"] == "shadow"
     assert second_routing["review"].primary != "mutated"
     assert "extra" not in second_schedules
+
+
+def test_review_reproduce_min_score_defaults_validation_and_layers() -> None:
+    default = build_profile(REPO, _layers()).profile
+    assert default.review.reproduce_min_score is None
+
+    set_in_repo = build_profile(
+        REPO,
+        _layers(
+            Layer(LayerKind.IN_REPO, "in_repo", {"review": {"reproduce_min_score": 75}})
+        ),
+    ).profile
+    assert set_in_repo.review.reproduce_min_score == 75
+
+    overridden = build_profile(
+        REPO,
+        _layers(
+            Layer(
+                LayerKind.IN_REPO, "in_repo", {"review": {"reproduce_min_score": 75}}
+            ),
+            Layer(LayerKind.MEMORY, "memory", {"review": {"reproduce_min_score": 80}}),
+        ),
+    ).profile
+    assert overridden.review.reproduce_min_score == 80
+
+    cleared = build_profile(
+        REPO,
+        _layers(
+            Layer(
+                LayerKind.IN_REPO, "in_repo", {"review": {"reproduce_min_score": 75}}
+            ),
+            Layer(
+                LayerKind.MEMORY, "memory", {"review": {"reproduce_min_score": None}}
+            ),
+        ),
+    ).profile
+    assert cleared.review.reproduce_min_score is None
+
+    for bad in (-1, 101):
+        with pytest.raises(ProfileError, match="reproduce_min_score"):
+            build_profile(
+                REPO,
+                _layers(
+                    Layer(
+                        LayerKind.MEMORY,
+                        "memory",
+                        {"review": {"reproduce_min_score": bad}},
+                    )
+                ),
+            )

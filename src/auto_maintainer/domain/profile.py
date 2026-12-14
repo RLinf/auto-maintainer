@@ -241,6 +241,12 @@ class Review(_Section):
     """How the reviewing agent judges the PR's quality from 0 to 100, once its review
     is written; ``None`` uses the service's default
     (``playbooks.prompts.DEFAULT_QUALITY_GUIDE``)."""
+    reproduce_min_score: int | None = Field(default=None, ge=0, le=100)
+    """Minimum review quality score (0 to 100) required before a review's automatic
+    reproduction (``lab.review``) runs. When set, ``lab --reproduce`` during a review
+    or follow-up waits for the review's quality score and skips the reproduction if
+    the score is missing or below this threshold. ``None`` imposes no threshold;
+    manual reproductions (``lab.reproduce``) are unaffected."""
 
     def meaning_of(self, recommendation: str | None) -> str | None:
         """Map a recommendation label back to ``ready``, ``changes``, or ``blocked``."""
