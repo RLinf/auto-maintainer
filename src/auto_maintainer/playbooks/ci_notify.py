@@ -273,6 +273,7 @@ class CiNotify(Playbook):
         EventKind.PR_REVIEW_SUBMITTED,
         EventKind.CHECKS_UPDATED,
         EventKind.CHECKS_COMPLETED,
+        EventKind.PR_RECONCILED,
     )
 
     def __init__(self) -> None:

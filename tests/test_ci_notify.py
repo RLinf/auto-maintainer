@@ -1622,5 +1622,87 @@ async def test_schedulable_notify_covers_no_gate_already_labeled_and_thread_reso
         assert (
             "603" in h_gate.feishu.sent_user_cards[1][1]["header"]["title"]["content"]
         )
+
+        # 2d. PR_RECONCILED catches an already-approved unnotified PR, then skips
+        # creating any job on subsequent reconciles (and skips unapproved PRs).
+        pr_recon = make_pr(
+            number=604,
+            title="Already approved before restart",
+            labels=["run-ci"],
+            review_decision="APPROVED",
+            reviews=[
+                Review(
+                    id=4,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=T0,
+                )
+            ],
+            checks=[
+                _check(
+                    4,
+                    "unit-tests",
+                    CheckStatus.COMPLETED,
+                    CheckConclusion.SUCCESS,
+                    run_id=604,
+                )
+            ],
+        )
+        pr_unapproved = make_pr(number=605, title="Unapproved PR", labels=[])
+        h_gate.forge.put_pr(pr_recon)
+        h_gate.forge.put_pr(pr_unapproved)
+        await h_gate.service.store.save_snapshot(pr_recon)
+        await h_gate.service.store.save_snapshot(pr_unapproved)
+
+        for pr_item in (pr_recon, pr_unapproved):
+            await h_gate.service.bus.publish(
+                Event(
+                    kind=EventKind.PR_RECONCILED,
+                    repo=REPO,
+                    number=pr_item.number,
+                    sha=pr_item.head_sha,
+                )
+            )
+        await h_gate.settle()
+        assert len(h_gate.feishu.sent_user_cards) == 3
+        assert (
+            "604" in h_gate.feishu.sent_user_cards[2][1]["header"]["title"]["content"]
+        )
+        # Unapproved #605 created zero ci_notify jobs.
+        jobs_605 = [
+            j
+            for j in await h_gate.service.store.list_jobs(
+                playbooks=["ci_notify"], repo=REPO
+            )
+            if j.number == 605
+        ]
+        assert jobs_605 == []
+
+        # Second reconcile for #604 creates NO new job and sends NO duplicate.
+        before_jobs_604 = [
+            j
+            for j in await h_gate.service.store.list_jobs(
+                playbooks=["ci_notify"], repo=REPO
+            )
+            if j.number == 604
+        ]
+        await h_gate.service.bus.publish(
+            Event(
+                kind=EventKind.PR_RECONCILED,
+                repo=REPO,
+                number=604,
+                sha=pr_recon.head_sha,
+            )
+        )
+        await h_gate.settle()
+        after_jobs_604 = [
+            j
+            for j in await h_gate.service.store.list_jobs(
+                playbooks=["ci_notify"], repo=REPO
+            )
+            if j.number == 604
+        ]
+        assert len(after_jobs_604) == len(before_jobs_604)
+        assert len(h_gate.feishu.sent_user_cards) == 3
     finally:
         await h_gate.close()

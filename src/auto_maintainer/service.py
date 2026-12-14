@@ -57,6 +57,7 @@ from .domain.actions import (
     make_action,
 )
 from .domain.agents import AgentInstall, AgentLogin, AgentQuota
+from .domain.ci_notify import ci_notify_key
 from .domain.clock import Clock
 from .domain.events import Event, EventKind
 from .domain.feishu_prefs import FEISHU_SELF_IMPROVE_GROUPS_KEY
@@ -118,7 +119,7 @@ from .domain.settings import (
     parse_legacy_runtimes,
     parse_settings,
 )
-from .domain.snapshot import PrSnapshot, RepoInfo
+from .domain.snapshot import PrSnapshot, PrState, RepoInfo, ReviewEventState
 from .engine.bus import EventBus
 from .engine.engine import Engine
 from .engine.ledger import TokenLedger
@@ -600,6 +601,35 @@ class Service:
         if event.repo:
             cfg = await load_digest_config(self.store, event.repo)
             if not cfg.get("ci_dm_alerts", True):
+                return False
+        if (
+            event.kind == EventKind.PR_RECONCILED
+            and event.repo
+            and event.number is not None
+        ):
+            # Reconcile catches PRs already sitting unnotified in the schedulable
+            # queue (e.g., after a restart or rule change) without creating jobs
+            # for the hundreds of non-candidate or already-notified open PRs.
+            if await self.store.get_arm(event.repo, event.number) is not None:
+                return False
+            raw_state = await self.store.get_state(
+                ci_notify_key(event.repo, event.number)
+            )
+            if isinstance(raw_state, dict) and (
+                raw_state.get("schedulable_notified") or raw_state.get("gated_notified")
+            ):
+                return False
+            pr = await self.store.get_snapshot(event.repo, event.number)
+            if pr is None or pr.state != PrState.OPEN or pr.is_draft:
+                return False
+            if pr.review_decision == "REVIEW_REQUIRED":
+                return False
+            profile = await self.profiles.active(event.repo)
+            if profile is None or not profile.merge.enabled:
+                return False
+            if profile.merge.approvals > 0 and not any(
+                r.state == ReviewEventState.APPROVED for r in pr.reviews
+            ):
                 return False
         return True
 
