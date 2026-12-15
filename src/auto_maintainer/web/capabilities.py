@@ -142,7 +142,11 @@ _QUERY_ALIASES: dict[str, tuple[str, ...]] = {
     "优先级": ("override", "evaluate", "priority"),
     "刷新": ("refresh", "sync"),
     "同步": ("sync", "pull", "push", "refresh"),
-    "重跑": ("retry", "rerun", "flaky", "ci"),
+    "重跑": ("retry", "rerun", "flaky", "ci", "branch-ci"),
+    "主分支": ("branch-ci", "ci", "main"),
+    "默认分支": ("branch-ci", "ci"),
+    "main": ("branch-ci", "ci"),
+    "诊断": ("ci-diagnose", "diagnose", "branch-ci"),
     "别名": ("alias",),
     "昵称": ("alias",),
 }

@@ -60,7 +60,13 @@ from .domain.agents import AgentInstall, AgentLogin, AgentQuota
 from .domain.ci_notify import ci_notify_key
 from .domain.clock import Clock
 from .domain.events import Event, EventKind
-from .domain.feishu_prefs import FEISHU_SELF_IMPROVE_GROUPS_KEY
+from .domain.feishu_prefs import (
+    FEISHU_SELF_IMPROVE_GROUPS_KEY,
+    allows_notification,
+    feishu_user_prefs_key,
+    parse_feishu_user_prefs,
+    pref_is_zh,
+)
 from .domain.labs import owns
 from .domain.memory import (
     MemoryChange,
@@ -107,7 +113,15 @@ from .domain.records import (
     JobStatus,
     RepoRecord,
 )
+from .domain.run_ci import service_pr_ci, service_pr_merge_blocker
 from .domain.secrets import find_secrets, redact_secrets
+from .domain.service_watch import (
+    SERVICE_WATCH_STATE_KEY,
+    build_feishu_service_deploy_card,
+    build_feishu_service_pr_card,
+    parse_service_watch_state,
+    record_notified_pr,
+)
 from .domain.settings import (
     KEEPS_OWN_PRIMARY,
     LEGACY_RUNTIMES_PATH,
@@ -144,6 +158,7 @@ from .playbooks.base import (
     author_is_team,
 )
 from .playbooks.dispatch_plan import load_digest_config
+from .playbooks.feishu_notify import resolve_user_feishu_target
 from .playbooks.prompts import told_block
 from .playbooks.review_session import (
     REPRODUCTION_BRIEF_CHARS,
@@ -349,6 +364,7 @@ class Service:
         self._signed_in_reads: dict[
             tuple[str, str | None], asyncio.Future[bool | None]
         ] = {}
+        self._code_watch_lock = asyncio.Lock()
         self._views: dict[tuple[str, ...], tuple[datetime, Any]] = {}
         self._views_dropped = 0
         """How many times ``forget_views`` dropped kept views: a read that started
@@ -566,9 +582,251 @@ class Service:
                 "disk_cleanup": self.clean_disk,
             },
             every_minute=[self.engine.tick],
-            poll=lambda: self.poller.poll_all(),
+            poll=self.poll_tick,
             poll_seconds=settings.poll_seconds,
         )
+
+    async def poll_tick(self) -> int:
+        """Periodic poll: refresh managed repositories, then check ``code_repo`` for
+        new PRs and deployable commits."""
+        count = await self.poller.poll_all()
+        try:
+            await self.watch_code_repo()
+        except Exception:
+            log.exception("watching code_repo failed")
+        return count
+
+    async def _code_repo_feishu_recipients(self, code_repo: str) -> list[str]:
+        """Logins to notify on Feishu about ``code_repo`` PRs and deployable commits."""
+        if self.settings.owner:
+            return [self.settings.owner]
+        recipients: list[str] = []
+        seen: set[str] = set()
+        try:
+            collabs = await self.a.forge.list_collaborators(code_repo)
+        except Exception:
+            collabs = []
+        for login, perm in collabs:
+            if perm.at_least(Permission.ADMIN) and login.lower() not in seen:
+                seen.add(login.lower())
+                recipients.append(login)
+        for login in sorted(self.settings.operators):
+            if login.lower() not in seen:
+                seen.add(login.lower())
+                recipients.append(login)
+        return recipients
+
+    async def _send_code_watch_dms(
+        self,
+        recipients: list[str],
+        build_card: Callable[[bool], dict[str, Any]],
+    ) -> list[str]:
+        """Send a localized Feishu DM for a ``code_repo`` update to eligible owners."""
+        if self.a.feishu is None:
+            return []
+        today_iso = self.clock.now().date().isoformat()
+        sent_to: list[str] = []
+        seen_targets: set[str] = set()
+        for login in recipients:
+            target, is_ooo = await resolve_user_feishu_target(
+                self.store, login, today_iso=today_iso
+            )
+            if not target or target in seen_targets:
+                continue
+            prefs = parse_feishu_user_prefs(
+                await self.store.get_state(feishu_user_prefs_key(login))
+            )
+            if not allows_notification(prefs, "self_improve", is_ooo=is_ooo):
+                continue
+            card = build_card(pref_is_zh(prefs))
+            try:
+                if await self.a.feishu.send_user_card(target, card):
+                    seen_targets.add(target)
+                    sent_to.append(login)
+            except Exception:
+                log.warning(
+                    "code_repo Feishu watch DM to %s failed", login, exc_info=True
+                )
+        return sent_to
+
+    async def watch_code_repo(self) -> dict[str, Any]:
+        """Check ``code_repo`` for newly opened PRs and newly available commits on its
+        default branch, sending deduplicated Feishu DMs to the service owner."""
+        code_repo = self.settings.code_repo
+        if not code_repo or self.a.feishu is None or self.settings.standby:
+            return {"skipped": "disabled"}
+        if self.settings.dev_mode and self.settings.sandbox_repo != code_repo:
+            return {"skipped": "dev mode"}
+        feishu_status = await self.a.feishu.status()
+        if not feishu_status.get("app_configured"):
+            return {"skipped": "feishu app not configured"}
+        recipients = await self._code_repo_feishu_recipients(code_repo)
+        if not recipients:
+            return {"skipped": "no recipients"}
+
+        async with self._code_watch_lock:
+            state = parse_service_watch_state(
+                await self.store.get_state(SERVICE_WATCH_STATE_KEY)
+            )
+            before = state.model_copy(deep=True)
+            base_url = str(self.settings.base_url or "").rstrip("/")
+            notified_prs: list[int] = []
+            deploy_notified_sha: str | None = None
+
+            # 1. Newly opened PRs on code_repo (catches non-self-improve PRs and any
+            # self-improve PR not already alerted via code.pr).
+            try:
+                open_prs = await self.a.forge.list_open_prs(code_repo)
+            except Exception:
+                log.warning(
+                    "could not list open PRs on %s for Feishu watch",
+                    code_repo,
+                    exc_info=True,
+                )
+                open_prs = []
+            if open_prs:
+                recent_code_pr_cutoff = self.clock.now() - timedelta(minutes=10)
+                recent_code_prs: set[int] = set()
+                for act in await self.store.list_actions(
+                    repo=code_repo,
+                    kinds=[ActionKind.CODE_PR],
+                    statuses=[ActionStatus.EXECUTED],
+                    since=recent_code_pr_cutoff,
+                    limit=50,
+                ):
+                    ext_pr = (
+                        act.external_ref.get("pr")
+                        if isinstance(act.external_ref, dict)
+                        else None
+                    )
+                    if isinstance(ext_pr, int):
+                        recent_code_prs.add(ext_pr)
+
+                sent_burst = 0
+                for pr in sorted(open_prs, key=lambda p: p.number):
+                    if pr.number in state.notified_prs or pr.number in recent_code_prs:
+                        continue
+                    if sent_burst >= 5:
+                        state = record_notified_pr(state, pr.number)
+                        continue
+                    ci = service_pr_ci(pr)
+                    blocker = service_pr_merge_blocker(pr)
+                    sent = await self._send_code_watch_dms(
+                        recipients,
+                        lambda zh, p=pr, c=ci, b=blocker: build_feishu_service_pr_card(
+                            code_repo,
+                            p,
+                            ci_status=c.status,
+                            ci_failed=c.failed,
+                            ready_to_merge=b is None,
+                            merge_blocker=b,
+                            base_url=base_url,
+                            zh=zh,
+                        ),
+                    )
+                    if sent:
+                        sent_burst += 1
+                        notified_prs.append(pr.number)
+                        state = record_notified_pr(state, pr.number)
+                        await self.store.add_audit(
+                            AuditEntry(
+                                kind="service_watch",
+                                repo=code_repo,
+                                number=pr.number,
+                                actor="service",
+                                summary=(
+                                    f"sent Feishu alert for new {code_repo}#{pr.number} "
+                                    f"to {', '.join(sent)}"
+                                ),
+                                data={"kind": "pr", "recipients": sent},
+                            )
+                        )
+
+            # 2. Newly available commits on code_repo's default branch waiting to deploy.
+            if self.a.updater is not None:
+                try:
+                    upd = await self.a.updater.status(refresh=True)
+                except Exception:
+                    log.warning(
+                        "could not read updater status for Feishu watch", exc_info=True
+                    )
+                    upd = None
+                if upd is not None and not upd.error:
+                    upstream = (upd.upstream_sha or "").strip()
+                    running = (upd.running_sha or "").strip()
+                    if (
+                        upd.pending
+                        and upstream
+                        and upstream != running
+                        and upstream != state.notified_deploy_sha
+                    ):
+                        already_deploying = any(
+                            str(a.action.payload.get("sha") or "").strip() == upstream
+                            for a in await self.store.list_actions(
+                                repo=code_repo,
+                                kinds=[ActionKind.SERVICE_DEPLOY],
+                                statuses=[
+                                    ActionStatus.QUEUED,
+                                    ActionStatus.INTENT,
+                                    ActionStatus.EXECUTED,
+                                ],
+                                limit=20,
+                            )
+                        )
+                        if already_deploying:
+                            state = state.model_copy(
+                                update={"notified_deploy_sha": upstream}
+                            )
+                        else:
+                            sent = await self._send_code_watch_dms(
+                                recipients,
+                                lambda zh, u=upd: build_feishu_service_deploy_card(
+                                    code_repo,
+                                    self.settings.code_branch,
+                                    u,
+                                    base_url=base_url,
+                                    zh=zh,
+                                ),
+                            )
+                            if sent:
+                                deploy_notified_sha = upstream
+                                state = state.model_copy(
+                                    update={"notified_deploy_sha": upstream}
+                                )
+                                await self.store.add_audit(
+                                    AuditEntry(
+                                        kind="service_watch",
+                                        repo=code_repo,
+                                        actor="service",
+                                        summary=(
+                                            f"sent Feishu alert for {len(upd.pending)} deployable commit(s) "
+                                            f"on {code_repo} ({upstream[:8]}) to {', '.join(sent)}"
+                                        ),
+                                        data={
+                                            "kind": "deploy",
+                                            "sha": upstream,
+                                            "count": len(upd.pending),
+                                            "recipients": sent,
+                                        },
+                                    )
+                                )
+                    elif (
+                        not upd.pending
+                        and running
+                        and state.notified_deploy_sha != running
+                    ):
+                        state = state.model_copy(
+                            update={"notified_deploy_sha": running}
+                        )
+
+            if state != before:
+                await self.store.set_state(
+                    SERVICE_WATCH_STATE_KEY, state.model_dump(mode="json")
+                )
+            return {
+                "notified_prs": notified_prs,
+                "deploy_notified_sha": deploy_notified_sha,
+            }
 
     async def _on_job_ended(self, job_id: str) -> None:
         """Close any lab sessions and release any kept checkout worktree and resume
@@ -1319,7 +1577,9 @@ class Service:
             "an agent will revise your review as a whole with its results.",
         }
 
-    async def lab_refusal(self, action: Action, pr: PrSnapshot, lab: str) -> str | None:
+    async def lab_refusal(
+        self, action: Action, pr: PrSnapshot | None, lab: str
+    ) -> str | None:
         """Why a session for ``action`` may not open on test machine ``lab`` (design
         2.7), or ``None``: a person's own machine runs only their work; the
         service's runs the work of who may use it (``Grant.USE_MACHINES``, within
@@ -1333,10 +1593,13 @@ class Service:
         if machine.owner:
             return None if owns(machine, whose) else f"{lab} is {machine.owner}'s own"
         profile = await self.profiles.active(action.repo)
-        team = profile is not None and await author_is_team(self.a.forge, profile, pr)
+        team = pr is None or (
+            profile is not None and await author_is_team(self.a.forge, profile, pr)
+        )
         if not whose:
             if team:
                 return None
+            assert pr is not None
             return (
                 f"#{pr.number} comes from outside the team, and nobody whose role "
                 "lets them run outside contributors' code on the service's test "
@@ -1353,6 +1616,7 @@ class Service:
         ):
             return f"{lab} is not among the test machines {whose} may use"
         if not team and not effective.can(Grant.MACHINES_OUTSIDE_PRS):
+            assert pr is not None
             return (
                 f"#{pr.number} comes from outside the team, and {whose}'s role does "
                 "not let them run outside contributors' code on the service's test "

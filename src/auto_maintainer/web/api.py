@@ -72,6 +72,13 @@ from ..domain.approvals import (
     approved_at_head,
     completeness,
 )
+from ..domain.branch_ci import (
+    BranchCiSnapshot,
+    branch_ci_state_key,
+    branch_failing_checks,
+    branch_rerun_targets,
+    commit_web_url,
+)
 from ..domain.codeowners import (
     CodeOwnerReport,
     OwnerRule,
@@ -1632,6 +1639,11 @@ class FixCiBody(BaseModel):
     note: str = Field(default="", max_length=2000)
 
 
+class BranchFixCiBody(FixCiBody):
+    draft: bool = False
+    """Whether to open the resulting fix PR as a draft PR."""
+
+
 class FixBody(BaseModel):
     review: str | None = None
     """The review action whose findings to fix; the PR's latest review by default."""
@@ -2622,9 +2634,12 @@ def build_router() -> APIRouter:
         related = await related_prs_for(
             service, repo, number, cls=pr_cls, topics=topics_by_id
         )
+        assignees = await service.store.list_assignees(repo, number)
         return {
             "pr": pr.model_dump(mode="json"),
             "assignees": await _assignees(service, repo, number),
+            "can_resolve": holds(assignees, user.login, "owner")
+            or (await access_of(service, user, repo)).can(Grant.PR_ASSIGN),
             "review_state": cls.model_dump(mode="json"),
             # Review starts a review of the person's own beside others' reviews.
             "own_review": await may_review_own(
@@ -4897,6 +4912,306 @@ def build_router() -> APIRouter:
         return {
             "observations": [o.model_dump(mode="json") for o in observations[-200:]],
             "by_job": by_job,
+        }
+
+    @r.get("/branch-ci")
+    async def branch_ci(
+        request: Request,
+        repo: str | None = None,
+        refresh: bool = False,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Default-branch CI status (checks, failures, diagnoses, active jobs, and
+        pending fix PR proposals) for each visible repository."""
+        service = service_of(request)
+        if repo:
+            repo = _repo(repo)
+            await require_view(service, user, repo)
+            repos_ = [repo]
+        else:
+            repos_ = await visible_repos(service, user)
+        can_push = await service.can_post_as(user.login)
+        active_statuses = {JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING}
+        all_jobs = await service.store.list_jobs()
+        branches: list[dict[str, Any]] = []
+        for name in repos_:
+            profile = await service.profiles.active(name)
+            snap: BranchCiSnapshot | None = None
+            raw = (
+                None
+                if refresh
+                else await service.store.get_state(branch_ci_state_key(name))
+            )
+            if isinstance(raw, dict):
+                try:
+                    snap = BranchCiSnapshot.model_validate(raw)
+                except Exception:
+                    snap = None
+            if snap is None:
+                try:
+                    snap = await service.poller.poll_branch_ci(name, profile=profile)
+                except Exception as exc:
+                    log.warning("branch CI read failed for %s: %s", name, exc)
+                    snap = None
+            if snap is None:
+                continue
+            obs = [
+                o
+                for o in await service.store.list_ci_observations(name, sha=snap.sha)
+                if o.number is None
+            ]
+            reruns = branch_rerun_targets(snap.checks, profile)
+            effective = await access_of(service, user, name)
+            repo_jobs = [
+                {
+                    "id": j.id,
+                    "playbook": j.playbook,
+                    "status": j.status,
+                    "created_at": j.created_at.isoformat(),
+                }
+                for j in all_jobs
+                if j.repo == name
+                and j.number is None
+                and j.playbook in ("ci_doctor", "fix_ci")
+                and j.status in active_statuses
+            ]
+            pending_props: list[dict[str, Any]] = []
+            for prop in await service.store.list_proposals(ProposalState.PENDING, name):
+                rec = await service.store.get_action(prop.action_id)
+                if (
+                    rec is not None
+                    and rec.action.kind == ActionKind.PR_FIX
+                    and rec.action.number is None
+                ):
+                    pending_props.append(
+                        {
+                            "id": prop.id,
+                            "title": str(rec.action.payload.get("title") or ""),
+                            "base_sha": str(rec.action.payload.get("base_sha") or ""),
+                            "created_at": prop.created_at.isoformat(),
+                        }
+                    )
+            branches.append(
+                {
+                    **snap.model_dump(mode="json"),
+                    "commit_url": commit_web_url(name, snap.sha),
+                    "rerunnable_runs": [r.model_dump(mode="json") for r in reruns],
+                    "observations": [o.model_dump(mode="json") for o in obs],
+                    "can_fix": effective.can(Grant.FIX),
+                    "can_push": can_push,
+                    "active_jobs": repo_jobs,
+                    "pending_proposals": pending_props[:5],
+                }
+            )
+        return {"branches": branches}
+
+    @r.post("/repos/{repo:path}/branch-ci/rerun")
+    async def rerun_branch_ci(
+        request: Request,
+        repo: str,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Rerun failed GitHub Actions workflow runs on the repository's default branch."""
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_view(service, user, repo)
+        await require_grant(service, user, repo, Grant.FIX, "rerun default branch CI")
+        profile = await service.profiles.active(repo)
+        if profile is None:
+            raise HTTPException(409, f"{repo} has no approved profile yet")
+        snap = await service.poller.poll_branch_ci(repo, profile=profile)
+        if snap is None:
+            raise HTTPException(409, f"could not read default branch commit for {repo}")
+        targets = branch_rerun_targets(snap.checks, profile)
+        if not targets:
+            failed = branch_failing_checks(snap.checks, profile)
+            if not failed:
+                raise HTTPException(
+                    409, f"no failed CI checks on {repo} ({snap.branch})"
+                )
+            raise HTTPException(
+                409,
+                f"failed checks on {snap.branch} have no rerunnable workflow run id",
+            )
+        actions_out: list[dict[str, Any]] = []
+        for target in targets:
+            record = await _run_now(
+                service,
+                user,
+                make_action(
+                    ActionKind.CI_RERUN_FAILED,
+                    repo,
+                    RerunPayload(
+                        run_id=target.run_id,
+                        workflow=target.workflow,
+                        attempt=target.attempt,
+                        requested=True,
+                    ),
+                    number=None,
+                    head_sha=snap.sha,
+                    discriminator=f"branch-rerun:{target.run_id}:{target.attempt or 0}:{new_id('req')[-6:]}",
+                    rationale=f"{user.login} reran failed CI on {snap.branch}",
+                    draft_for=user.login,
+                    provenance=Provenance(requested_by=user.login),
+                ),
+            )
+            actions_out.append(
+                {
+                    "id": record.action.id,
+                    "kind": record.action.kind,
+                    "run_id": target.run_id,
+                    "status": record.status,
+                    "error": record.error,
+                }
+            )
+        return {
+            "repo": repo,
+            "branch": snap.branch,
+            "sha": snap.sha,
+            "actions": actions_out,
+        }
+
+    @r.post("/repos/{repo:path}/branch-ci/diagnose")
+    async def diagnose_branch_ci(
+        request: Request,
+        repo: str,
+        body: CiJobsBody | None = None,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Have the CI doctor classify and find the root cause of failing CI checks on
+        the repository's default branch."""
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_view(service, user, repo)
+        await require_grant(
+            service, user, repo, Grant.FIX, "have agents diagnose default branch CI"
+        )
+        profile = await service.profiles.active(repo)
+        if profile is None:
+            raise HTTPException(409, f"{repo} has no approved profile yet")
+        snap = await service.poller.poll_branch_ci(repo, profile=profile)
+        if snap is None:
+            raise HTTPException(409, f"could not read default branch commit for {repo}")
+        failing = {c.name for c in branch_failing_checks(snap.checks, profile)}
+        if not failing:
+            raise HTTPException(
+                409, f"no CI job failed on {repo} ({snap.branch}) at {snap.sha[:8]}"
+            )
+        jobs = _chosen_jobs(body.jobs if body else [], failing)
+        event = Event(
+            kind=EventKind.DASHBOARD_COMMAND,
+            repo=repo,
+            number=None,
+            sha=snap.sha,
+            payload={
+                "command": "branch_ci_diagnose",
+                "by": user.login,
+                **({"jobs": jobs} if jobs else {}),
+            },
+            source="dashboard",
+        )
+        await service.bus.publish(event)
+        return {"repo": repo, "branch": snap.branch, "sha": snap.sha, "event": event.id}
+
+    @r.post("/repos/{repo:path}/branch-ci/fix")
+    async def fix_branch_ci(
+        request: Request,
+        repo: str,
+        body: BranchFixCiBody | None = None,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Have an agent fix failing CI on the repository's default branch (optionally
+        testing on a lab machine) and draft a PR proposal pushed from the approving
+        maintainer's personal fork."""
+        service = service_of(request)
+        repo = _repo(repo)
+        await require_view(service, user, repo)
+        await require_grant(
+            service, user, repo, Grant.FIX, "have agents fix default branch CI"
+        )
+        profile = await service.profiles.active(repo)
+        if profile is None:
+            raise HTTPException(409, f"{repo} has no approved profile yet")
+        snap = await service.poller.poll_branch_ci(repo, profile=profile)
+        if snap is None:
+            raise HTTPException(409, f"could not read default branch commit for {repo}")
+        failed = branch_failing_checks(snap.checks, profile)
+        if not failed:
+            raise HTTPException(
+                409, f"no CI job failed on {repo} ({snap.branch}) at {snap.sha[:8]}"
+            )
+        b = body or BranchFixCiBody()
+        chosen = _chosen_jobs(b.jobs, {c.name for c in failed})
+        if chosen:
+            failed = [c for c in failed if c.name in chosen]
+        session: dict[str, Any] | None = None
+        if b.lab:
+            machine = service.machines.get(b.lab)
+            binding = profile.labs.get(b.lab) if profile else None
+            why = unusable(repo, b.lab, machine, binding, user.login)
+            if not why:
+                refused = await machine_refusal(service, user, repo, b.lab, None)
+                if refused:
+                    raise HTTPException(403, refused)
+            if why or machine is None:
+                raise HTTPException(409, why or f"there is no test machine {b.lab!r}")
+            names = ", ".join(sorted({c.name for c in failed}))
+            record = await _run_now(
+                service,
+                user,
+                make_action(
+                    ActionKind.LAB_REPRODUCE,
+                    repo,
+                    LabReproducePayload(
+                        lab=b.lab,
+                        summary=f"Fix failing CI on {snap.branch} ({snap.sha[:8]}) and test the fix",
+                        steps=[
+                            f"Read why these jobs fail on {snap.branch}: {names}",
+                            "Fix the root cause on the checkout",
+                            "Copy the fix to the machine and run the failing steps until they pass",
+                        ],
+                        needs_gpu=b.gpu,
+                        timeout_seconds=time_limit(machine, binding),
+                        sides=["head"],
+                        requested_by=user.login,
+                    ),
+                    number=None,
+                    head_sha=snap.sha,
+                    discriminator=f"{FIX_CI_SESSION}branch:{new_id('req')}",
+                    rationale=f"{user.login} asked for a fix of failing CI on {snap.branch}, tested on {b.lab}",
+                    draft_for=user.login,
+                    provenance=Provenance(requested_by=user.login),
+                ),
+            )
+            session = {
+                "action": record.action.id,
+                "status": record.status,
+                "reason": record.error
+                or (record.decision.reason if record.decision else None),
+            }
+        event = Event(
+            kind=EventKind.DASHBOARD_COMMAND,
+            repo=repo,
+            number=None,
+            sha=snap.sha,
+            payload={
+                "command": "fix_branch_ci",
+                "by": user.login,
+                **({"jobs": chosen} if chosen else {}),
+                **({"agent": b.agent} if b.agent else {}),
+                **({"note": b.note} if b.note else {}),
+                **({"draft": True} if b.draft else {}),
+                **({"lab": b.lab, "lab_action": session["action"]} if session else {}),
+            },
+            source="dashboard",
+        )
+        await service.bus.publish(event)
+        return {
+            "repo": repo,
+            "branch": snap.branch,
+            "sha": snap.sha,
+            "event": event.id,
+            "session": session,
         }
 
     @r.get("/agents")

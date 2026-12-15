@@ -49,6 +49,7 @@ import asyncio
 import base64
 import hashlib
 import math
+import re
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -290,6 +291,19 @@ _STATUS_CONCLUSION = {
 }
 """A commit status's state as a check's conclusion; ``PENDING`` and ``EXPECTED`` have
 none yet."""
+
+
+_ACTIONS_RUN_URL_RE = re.compile(r"/actions/runs/(\d+)(?:/attempts/(\d+))?")
+
+
+def _actions_run_from_url(url: str | None) -> tuple[int | None, int | None]:
+    """Extract GitHub Actions ``(run_id, run_attempt)`` from a check-run URL."""
+    if not url:
+        return None, None
+    match = _ACTIONS_RUN_URL_RE.search(url)
+    if not match:
+        return None, None
+    return int(match.group(1)), int(match.group(2)) if match.group(2) else None
 
 
 def status_id(context: str) -> int:
@@ -1373,18 +1387,32 @@ class GitHubReader:
             item_key="check_runs",
             allow_404=True,
         )
-        checks = [
-            CheckRun(
-                id=int(cr["id"]),
-                name=cr.get("name") or "",
-                status=map_check_status(cr.get("status")),
-                conclusion=map_check_conclusion(cr.get("conclusion")),
-                details_url=cr.get("details_url") or cr.get("html_url"),
-                started_at=_dt(cr.get("started_at")),
-                completed_at=_dt(cr.get("completed_at")),
+        checks: list[CheckRun] = []
+        for cr in runs or []:
+            details_url = cr.get("details_url") or cr.get("html_url")
+            run_id, run_attempt = _actions_run_from_url(
+                cr.get("html_url") or details_url
             )
-            for cr in runs or []
-        ]
+            output = cr.get("output") or {}
+            summary = (
+                output.get("summary") or output.get("title") or None
+                if isinstance(output, dict)
+                else None
+            )
+            checks.append(
+                CheckRun(
+                    id=int(cr["id"]),
+                    name=cr.get("name") or "",
+                    status=map_check_status(cr.get("status")),
+                    conclusion=map_check_conclusion(cr.get("conclusion")),
+                    run_id=run_id,
+                    run_attempt=run_attempt,
+                    details_url=details_url,
+                    started_at=_dt(cr.get("started_at")),
+                    completed_at=_dt(cr.get("completed_at")),
+                    summary=summary,
+                )
+            )
         combined = await self._client.get(
             f"/repos/{repo}/commits/{ref}/status", repo=repo, allow=(404,)
         )

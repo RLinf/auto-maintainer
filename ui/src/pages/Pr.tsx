@@ -348,7 +348,7 @@ export default function PrPage({ me }: { me: Me }) {
           {tab === "progress" && <ReviewProgressPanel repo={full} number={pr.number} me={me.login} />}
           {tab === "files" && <Files d={d} />}
           {tab === "timeline" && <Timeline d={d} />}
-          {tab === "reviews" && <ReviewsTab d={d} repo={full} number={pr.number} />}
+          {tab === "reviews" && <ReviewsTab d={d} repo={full} number={pr.number} me={me.login} signedIn={canPush} />}
           {tab === "ci" && (
             <CiTab
               d={d}
@@ -493,10 +493,92 @@ function reviewBody(body: string): string {
   return body.replace(/^(#{1,6})\s+#{1,6}\s+/gm, "$1 ");
 }
 
+type PrThread = NonNullable<PrDetail["pr"]["threads"]>[number];
+
+function _normCommentText(s: string): string {
+  return s.replace(/<!--[\s\S]*?-->/g, "").replace(/\s+/g, " ").trim().slice(0, 120);
+}
+
+/** Match each inline comment of a posted review to its live forge thread so the
+ *  Reviews tab can show resolved state and offer an inline Resolve button. */
+function matchReviewThreads(comments: InlineComment[], threads: PrThread[]): (PrThread | null)[] {
+  const used = new Set<string>();
+  return comments.map((c) => {
+    const needle = _normCommentText(c.body);
+    const samePath = threads.filter((t) => !used.has(t.id) && (t.path ?? "") === c.path);
+    const byBody = needle
+      ? samePath.find((t) => {
+          const first = _normCommentText(t.comments?.[0]?.body ?? "");
+          return first && (first.includes(needle.slice(0, 48)) || needle.includes(first.slice(0, 48)));
+        })
+      : undefined;
+    const hit = byBody ?? samePath.find((t) => t.line === c.line) ?? null;
+    if (hit) used.add(hit.id);
+    return hit;
+  });
+}
+
+function InlineThreadResolve({
+  repo,
+  number,
+  thread,
+  signedIn,
+}: {
+  repo: string;
+  number: number;
+  thread: PrThread;
+  signedIn: boolean;
+}) {
+  const t = useT();
+  const toast = useToast();
+  const [resolvedHere, setResolvedHere] = useState(false);
+  const resolve = useAct(
+    () => api.post<{ status: string; error: string | null; reason: string | null }>(`/api/prs/${repo}/${number}/threads/${encodeURIComponent(thread.id)}/resolve`),
+    [["pr"], ["pr", repo, String(number), "progress"]],
+  );
+  if (thread.is_resolved || resolvedHere) {
+    return (
+      <span className="small check-ok" style={{ fontFamily: "var(--font-sans, sans-serif)" }}>
+        ✓ {t("resolved on GitHub")}
+      </span>
+    );
+  }
+  return (
+    <button
+      className="sm"
+      style={{ fontFamily: "var(--font-sans, sans-serif)" }}
+      disabled={!signedIn || resolve.isPending}
+      title={signedIn ? t("Resolve this comment on GitHub, as you") : t("Sign in with GitHub to resolve comments as yourself")}
+      onClick={(e) => {
+        e.stopPropagation();
+        resolve.mutate(undefined, {
+          onSuccess: (r) => {
+            if (["queued", "intent", "executed"].includes(r.status)) {
+              setResolvedHere(true);
+              toast({ title: t("Comment resolved"), icon: "check" });
+            } else {
+              toast({ title: t("Not resolved"), body: r.error || r.reason || r.status, icon: "x" });
+            }
+          },
+          onError: (err) => toast({ title: t("Not resolved"), body: String((err as Error).message), icon: "x" }),
+        });
+      }}
+    >
+      {resolve.isPending ? t("Resolving…") : t("Resolve")}
+    </button>
+  );
+}
+
 /** One posted review item, auto-displayed in the user's dashboard language when opened. */
 function PostedReviewItem({
   review: r,
   comments,
+  matchedThreads,
+  repo,
+  number,
+  me,
+  canResolveAny,
+  signedIn,
   files,
   diffLoading,
   isOpen,
@@ -504,6 +586,12 @@ function PostedReviewItem({
 }: {
   review: PrDetail["reviews"][number];
   comments: InlineComment[];
+  matchedThreads: (PrThread | null)[];
+  repo: string;
+  number: number;
+  me: string;
+  canResolveAny: boolean;
+  signedIn: boolean;
   files: ReturnType<typeof parseDiff> | null;
   diffLoading: boolean;
   isOpen: boolean;
@@ -540,20 +628,30 @@ function PostedReviewItem({
             ) : (
               <Pre text={JSON.stringify(r.result, null, 2)} />
             )}
-            {shownComments.map((c, j) => (
-              <CommentOnDiff
-                key={`${c.path}:${c.line}:${j}`}
-                files={files}
-                loading={diffLoading}
-                path={c.path}
-                line={c.line}
-                start={c.start_line}
-                side={c.side}
-                outdated={t("This line is no longer in the PR's diff.")}
-              >
-                <Markdown text={c.body} className="posted" />
-              </CommentOnDiff>
-            ))}
+            {shownComments.map((c, j) => {
+              const thread = matchedThreads[j] ?? null;
+              const opener = thread?.comments?.[0]?.author ?? "";
+              const mayResolve = !!thread && (canResolveAny || opener.toLowerCase() === me.toLowerCase());
+              return (
+                <CommentOnDiff
+                  key={`${c.path}:${c.line}:${j}`}
+                  files={files}
+                  loading={diffLoading}
+                  path={c.path}
+                  line={c.line}
+                  start={c.start_line}
+                  side={c.side}
+                  aside={
+                    thread && (thread.is_resolved || mayResolve) ? (
+                      <InlineThreadResolve repo={repo} number={number} thread={thread} signedIn={signedIn} />
+                    ) : undefined
+                  }
+                  outdated={t("This line is no longer in the PR's diff.")}
+                >
+                  <Markdown text={c.body} className="posted" />
+                </CommentOnDiff>
+              );
+            })}
           </>
         )}
       </div>
@@ -563,7 +661,19 @@ function PostedReviewItem({
 
 /** The reviews the service posted on the PR, newest first: the main comment as GitHub
  *  renders it, then each inline comment on the code it is about. */
-function ReviewsTab({ d, repo, number }: { d: PrDetail; repo: string; number: number }) {
+function ReviewsTab({
+  d,
+  repo,
+  number,
+  me,
+  signedIn,
+}: {
+  d: PrDetail;
+  repo: string;
+  number: number;
+  me: string;
+  signedIn: boolean;
+}) {
   const t = useT();
   const [open, setOpen] = useState<number>(0);
   const commentsOf = (actionId: string): InlineComment[] => {
@@ -573,6 +683,9 @@ function ReviewsTab({ d, repo, number }: { d: PrDetail; repo: string; number: nu
   const anyComments = d.reviews.some((r) => commentsOf(r.action_id).length > 0);
   const diff = usePrDiff(repo, number, anyComments);
   const files = useMemo(() => (diff.data ? parseDiff(diff.data.diff) : null), [diff.data]);
+  const threads = d.pr.threads ?? [];
+  const isOwner = d.assignees.some((a) => a.role === "owner" && a.login.toLowerCase() === me.toLowerCase());
+  const canResolveAny = Boolean(d.can_resolve) || isOwner;
   if (!d.reviews.length) {
     return (
       <Section title={t("Reviews by the service")}>
@@ -583,17 +696,26 @@ function ReviewsTab({ d, repo, number }: { d: PrDetail; repo: string; number: nu
   return (
     <Section title={t("Reviews by the service")}>
       <div className="stack" style={{ gap: 12 }}>
-        {d.reviews.map((r, i) => (
-          <PostedReviewItem
-            key={r.action_id || i}
-            review={r}
-            comments={commentsOf(r.action_id)}
-            files={files}
-            diffLoading={diff.isLoading}
-            isOpen={open === i}
-            onToggle={(next) => (next ? setOpen(i) : open === i && setOpen(-1))}
-          />
-        ))}
+        {d.reviews.map((r, i) => {
+          const comments = commentsOf(r.action_id);
+          return (
+            <PostedReviewItem
+              key={r.action_id || i}
+              review={r}
+              comments={comments}
+              matchedThreads={matchReviewThreads(comments, threads)}
+              repo={repo}
+              number={number}
+              me={me}
+              canResolveAny={canResolveAny}
+              signedIn={signedIn}
+              files={files}
+              diffLoading={diff.isLoading}
+              isOpen={open === i}
+              onToggle={(next) => (next ? setOpen(i) : open === i && setOpen(-1))}
+            />
+          );
+        })}
       </div>
     </Section>
   );

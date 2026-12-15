@@ -193,11 +193,14 @@ export function ReviewProgressPanel({ repo, number, me }: { repo: string; number
         <ErrorBox error={check.error} />
       </Section>
       <Section title={t("Reviewers")} hint={t("assigned here first, then anyone else who reviewed")}>
-        {!d.signed_in && d.can_resolve && d.threads > d.resolved && (
-          <div style={{ marginBottom: 10 }}>
-            <ConnectGitHub why={t("Sign in with GitHub to resolve comments as yourself.")} />
-          </div>
-        )}
+        {!d.signed_in &&
+          d.reviewers.some(
+            (r) => (d.can_resolve || r.login.toLowerCase() === me.toLowerCase()) && r.comments.some((c) => !c.resolved),
+          ) && (
+            <div style={{ marginBottom: 10 }}>
+              <ConnectGitHub why={t("Sign in with GitHub to resolve comments as yourself.")} />
+            </div>
+          )}
         {d.reviewers.length === 0 ? (
           <Empty icon="pr">{t("Nobody reviews this PR yet.")}</Empty>
         ) : (

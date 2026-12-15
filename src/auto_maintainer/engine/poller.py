@@ -25,6 +25,13 @@ import hashlib
 import logging
 from collections.abc import Callable
 
+from ..domain.branch_ci import (
+    BranchCiSnapshot,
+    RecentMergedPr,
+    branch_ci_state_key,
+    branch_failing_checks,
+    evaluate_branch_checks,
+)
 from ..domain.clock import Clock
 from ..domain.codeowners import CODEOWNERS_LOCATIONS
 from ..domain.dispatch import is_bot_login
@@ -40,6 +47,7 @@ from ..domain.issue_tasks import (
 from ..domain.issues import is_tracking_issue
 from ..domain.markers import parse_markers
 from ..domain.ports import EventSink, ForgeReader, Store
+from ..domain.profile import RepoProfile
 from ..domain.records import PrAssignee
 from ..domain.snapshot import (
     CheckStatus,
@@ -393,7 +401,91 @@ class Poller:
             await self.poll_issues(repo)
         except Exception as e:
             log.warning("polling issues for %s failed: %s", repo, e)
+        try:
+            await self.poll_branch_ci(repo, profile=profile)
+        except Exception as e:
+            log.warning("polling default-branch CI for %s failed: %s", repo, e)
         return events
+
+    async def poll_branch_ci(
+        self, repo: str, *, profile: RepoProfile | None = None
+    ) -> BranchCiSnapshot | None:
+        """Refresh the default branch's latest commit checks for ``repo``, store the
+        snapshot, and emit ``branch.checks_failed`` when new real failures appear."""
+        if profile is None:
+            profile = await self.profiles.active(repo)
+        info = await self.forge.get_repo(repo)
+        branch = info.default_branch or "main"
+        sha = (info.default_branch_sha or "").strip()
+        if not sha:
+            sha = (await self.forge.default_branch_sha(repo) or "").strip()
+        if not sha or sha == "0" * 40:
+            return None
+        checks = await self.forge.commit_checks(repo, sha)
+        state, real_failed, cancelled, running, passed, latest = evaluate_branch_checks(
+            checks, profile
+        )
+        all_snaps = await self.store.list_snapshots(repo, open_only=False)
+        merged = [p for p in all_snaps if p.state == PrState.MERGED]
+        merged.sort(
+            key=lambda p: p.updated_at or p.created_at or self.clock.now(),
+            reverse=True,
+        )
+        recent_merged = [
+            RecentMergedPr(
+                number=p.number,
+                title=p.title,
+                author=p.author,
+                url=p.url,
+                merged_at=p.updated_at,
+            )
+            for p in merged[:3]
+        ]
+        snap = BranchCiSnapshot(
+            repo=repo,
+            branch=branch,
+            sha=sha,
+            state=state,
+            passed=passed,
+            running=running,
+            failed=real_failed,
+            cancelled=cancelled,
+            checks=latest,
+            recent_merged_prs=recent_merged,
+            checked_at=self.clock.now(),
+        )
+        key = branch_ci_state_key(repo)
+        raw_prev = await self.store.get_state(key)
+        prev: BranchCiSnapshot | None = None
+        if isinstance(raw_prev, dict):
+            try:
+                prev = BranchCiSnapshot.model_validate(raw_prev)
+            except Exception:
+                prev = None
+        await self.store.set_state(key, snap.model_dump(mode="json"))
+
+        alert_failed = branch_failing_checks(latest, profile)
+        if alert_failed:
+            prev_ids: set[int] = set()
+            if prev is not None and prev.sha == sha:
+                prev_ids.update(c.id for c in prev.failed)
+                if profile is not None and profile.ci.cancelled_is_failure:
+                    prev_ids.update(c.id for c in prev.cancelled)
+            cur_ids = {c.id for c in alert_failed}
+            if prev is None or prev.sha != sha or not (cur_ids <= prev_ids):
+                await self.bus.publish(
+                    Event(
+                        kind=EventKind.BRANCH_CHECKS_FAILED,
+                        repo=repo,
+                        sha=sha,
+                        payload={
+                            "branch": branch,
+                            "failed": sorted(cur_ids),
+                        },
+                        source="poller",
+                    )
+                )
+        return snap
 
     async def queue_tracking_comment_triage(
         self, old: IssueSnapshot | None, new: IssueSnapshot

@@ -69,7 +69,7 @@ export default function ServicePage() {
     );
   }
   const s = v.status;
-  const prs = (v.prs ?? []).filter((p) => p.self_improvement);
+  const prs = v.prs ?? [];
   const drafts = (proposals.data ?? []).filter((p) => p.action?.action.kind === "code.update");
   const columns: Column<HistoryRow>[] = [
     { id: "at", header: t("When"), sort: "at", cell: (h) => <When at={h.at} />, width: 100 },
@@ -220,10 +220,12 @@ export default function ServicePage() {
                       <Status value={state.ciPill} label={t(state.ciLabel)} />
                       {v.can_approve && (
                         <>
-                          {canFixServicePrCi(state) && (
+                          {p.self_improvement && canFixServicePrCi(state) && (
                             <ServiceFixCiButton number={p.number} failed={state.checkNames} size="sm" prominent={!state.conflicting} />
                           )}
-                          <ServiceMergeBaseButton number={p.number} base={base} conflicting={state.conflicting} size="sm" />
+                          {p.self_improvement && (
+                            <ServiceMergeBaseButton number={p.number} base={base} conflicting={state.conflicting} size="sm" />
+                          )}
                           <button
                             className={state.ready ? "sm primary" : "sm"}
                             disabled={merge.isPending || !state.ready}

@@ -5,6 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api, type CiObservation } from "../api";
 import { useAgent } from "../agent";
+import { BranchCiPanel } from "../branchCi";
 import { ErrorBox, PageHead, prPath, Status, timeOf, When } from "../components";
 import { useT } from "../i18n";
 import { Icon } from "../icons";
@@ -92,7 +93,14 @@ export default function CiPage() {
       id: "pr",
       primary: true,
       header: t("Pull request"),
-      cell: (o) => (o.number != null ? <Link to={prPath(o.repo, o.number)}>{`${o.repo}#${o.number}`}</Link> : o.repo),
+      cell: (o) =>
+        o.number != null ? (
+          <Link to={prPath(o.repo, o.number)}>{`${o.repo}#${o.number}`}</Link>
+        ) : (
+          <span>
+            {o.repo} <code className="small">main</code>
+          </span>
+        ),
       className: "small",
     },
     { id: "job", header: t("Job"), sort: "job", cell: (o) => <span className="small">{o.workflow ? `${o.workflow} / ${o.check_name}` : o.check_name}</span> },
@@ -127,6 +135,7 @@ export default function CiPage() {
         }
       />
       <ErrorBox error={ci.error} />
+      <BranchCiPanel />
       {ci.isLoading ? (
         <div className="card">
           <Skeleton rows={6} />

@@ -7,6 +7,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { addressedTo, api, type Me, type ServiceView } from "../api";
+import { BranchCiAlertBanner } from "../branchCi";
 import { CaughtUp, ErrorBox, prPath, Status, Tier, timeOf, useAct, When } from "../components";
 import { useMemoryChanges, useProposals, usePrs, useQuestions, useRepos, useService } from "../data";
 import { useT } from "../i18n";
@@ -201,6 +202,7 @@ export default function HomePage({ me }: { me: Me }) {
       </div>
 
       <RepoTabs names={names} scope={scope} onPick={setScope} count={(repo) => allRows.filter((p) => p.repo === repo && NEEDS_REVIEW.has(p.review_state)).length} />
+      <BranchCiAlertBanner repo={scope} />
       {!repos.isLoading && (repoRows.length === 0 || repoRows.some((r) => !r.active)) ? (
         <GettingStarted repos={repoRows} />
       ) : (
@@ -328,7 +330,7 @@ function serviceUpdates(v: ServiceView | undefined): FeedItem[] {
   if (s && s.pending.length && s.upstream_sha) {
     out.push({ id: `deploy:${s.upstream_sha}`, kind: "update", at: null, node: <DeployCard view={v} /> });
   }
-  for (const pr of (v.prs ?? []).filter((p) => p.self_improvement)) {
+  for (const pr of v.prs ?? []) {
     out.push({ id: `merge:${pr.number}`, kind: "update", at: null, node: <MergeCard pr={pr} repo={v.code_repo} branch={v.branch} /> });
   }
   return out;
@@ -394,10 +396,12 @@ function MergeCard({ pr, repo, branch }: { pr: NonNullable<ServiceView["prs"]>[n
         {state.ready ? t("Review it on GitHub; merging needs your approval here.") : blockedTitle}
       </span>
       <div className="row" style={{ flexWrap: "wrap" }}>
-        {canFixServicePrCi(state) && (
+        {pr.self_improvement && canFixServicePrCi(state) && (
           <ServiceFixCiButton number={pr.number} failed={state.checkNames} prominent={!state.conflicting} />
         )}
-        <ServiceMergeBaseButton number={pr.number} base={base} conflicting={state.conflicting} />
+        {pr.self_improvement && (
+          <ServiceMergeBaseButton number={pr.number} base={base} conflicting={state.conflicting} />
+        )}
         <button
           className={state.ready ? "primary" : ""}
           disabled={merge.isPending || merge.isSuccess || !state.ready}

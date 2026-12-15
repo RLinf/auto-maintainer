@@ -97,7 +97,13 @@ async def demo(tmp_path: Path):
                     "status": "addressed",
                     "reason": "load() now returns [] for an empty batch",
                     "fixed_in": pr.head_sha[:7],
-                }
+                },
+                {
+                    "id": "c2",
+                    "summary": "Note to self",
+                    "status": "open",
+                    "reason": "still open",
+                },
             ]
         }
 
@@ -129,7 +135,10 @@ async def test_a_check_reads_only_each_comment_and_its_code(demo) -> None:
         assert "+    if not batch: return []" in task.prompt, "its file's changes"
         assert "README.md" not in task.prompt, "only the commented file's changes"
         assert "    2      if not batch" in task.prompt, "the code around its line"
-        assert "Note to self" not in task.prompt and "Typo" not in task.prompt
+        assert "Note to self" in task.prompt, (
+            "PR author's own open threads are checked equally"
+        )
+        assert "Typo" not in task.prompt, "already resolved threads are skipped"
 
         progress = (await maria.get(f"/api/prs/{REPO}/42/progress")).json()
         [bob] = [r for r in progress["reviewers"] if r["login"] == "bob"]
@@ -139,13 +148,21 @@ async def test_a_check_reads_only_each_comment_and_its_code(demo) -> None:
             1,
             1.0,
         )
+        [author_row] = [
+            r
+            for r in progress["reviewers"]
+            if r["login"] == (await h.forge.get_pr(REPO, 42)).author
+        ]
+        assert author_row["threads"] == 1
+        assert [c["thread_id"] for c in author_row["comments"]] == ["T_self"]
         item = next(c for c in bob["comments"] if c["thread_id"] == "T_open")
         assert item["done"] and item["check"]["summary"] == (
             "Return early when the batch is empty"
         )
         assert item["excerpt"] == "Return early on an empty batch."
         assert item["url"].endswith("#discussion_r501")
-        assert progress["fixed"] == 1 and progress["addressed"] == 1.0
+        assert progress["threads"] == 3
+        assert progress["fixed"] == 1 and progress["addressed"] == 2 / 3
         [row] = [r for r in (await maria.get("/api/prs")).json() if r["number"] == 42]
         assert row["progress"]["fixed"] == 1, "the list counts what the page counts"
         assert row["progress"]["addressed"] == progress["addressed"]
@@ -309,7 +326,15 @@ async def test_periodic_check_rechecks_unaddressed_comment_on_cross_file_change(
                     "reason": "still needs a test"
                     if verdict[0] != "addressed"
                     else "covered",
-                }
+                },
+                {
+                    "id": "c2",
+                    "summary": "Note to self",
+                    "status": verdict[0],
+                    "reason": "still needs a test"
+                    if verdict[0] != "addressed"
+                    else "covered",
+                },
             ]
         }
 

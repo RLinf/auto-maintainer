@@ -855,7 +855,6 @@ async def _lab_reproduce(
     service checks the PR out and streams each side's files), and keep the machine
     for the agent, whose every command is checked against the machine's rules
     (``labs/sessions.py``). The reproduce playbook runs the agent and closes it."""
-    assert pr is not None
     if x.labs is None or x.workspace is None:
         raise RuntimeError("no test machines are configured")
     p = LabReproducePayload.model_validate(action.payload)
@@ -866,17 +865,32 @@ async def _lab_reproduce(
             return {"refused": why}
     info = await x.reader.get_repo(action.repo)
     push_fn = getattr(x.workspace, "push_mirror", None)
+    head_sha = (
+        pr.head_sha
+        if pr is not None
+        else action.head_sha
+        or info.default_branch_sha
+        or await x.reader.default_branch_sha(action.repo)
+    )
+    pr_number = pr.number if pr is not None else 0
     workdir = await x.workspace.prepare(
-        action.repo, pr.number, pr.head_sha, info.default_branch
+        action.repo,
+        pr.number if pr is not None else None,
+        head_sha,
+        info.default_branch,
     )
     try:
         base = (
-            await x.workspace.merge_base(
-                workdir, f"origin/{info.default_branch}", pr.head_sha
+            (
+                await x.workspace.merge_base(
+                    workdir, f"origin/{info.default_branch}", head_sha
+                )
+                or f"origin/{info.default_branch}"
             )
-            or f"origin/{info.default_branch}"
+            if pr is not None
+            else head_sha
         )
-        refs = {"base": base, "head": pr.head_sha}
+        refs = {"base": base, "head": head_sha}
         code = (
             {}
             if callable(push_fn)
@@ -890,7 +904,13 @@ async def _lab_reproduce(
 
     async def progress(step: LabProgress) -> None:
         if x.lab_progress is not None and job_id:
-            await x.lab_progress(job_id, action.repo, pr.number, p.lab, step)
+            await x.lab_progress(
+                job_id,
+                action.repo,
+                pr.number if pr is not None else None,
+                p.lab,
+                step,
+            )
 
     if callable(push_fn):
 
@@ -898,16 +918,16 @@ async def _lab_reproduce(
             await push_fn(
                 action.repo,
                 info.default_branch,
-                pr.head_sha,
+                head_sha,
                 target_url,
                 ssh_command=ssh_command,
-                number=pr.number,
+                number=pr.number if pr is not None else None,
             )
 
         out = await x.labs.open_session(
             p,
             action.repo,
-            pr.number,
+            pr_number,
             code,
             holder=action.id,
             binding=profile.labs.get(p.lab) if profile else None,
@@ -915,21 +935,21 @@ async def _lab_reproduce(
             job=job_id,
             sync_git=sync_git,
             default_branch=info.default_branch,
-            head_sha=pr.head_sha,
+            head_sha=head_sha,
             base_sha=base,
         )
     else:
         out = await x.labs.open_session(
             p,
             action.repo,
-            pr.number,
+            pr_number,
             code,
             holder=action.id,
             binding=profile.labs.get(p.lab) if profile else None,
             progress=progress,
             job=job_id,
         )
-    return {**out, "base_sha": base, "head_sha": pr.head_sha}
+    return {**out, "base_sha": base, "head_sha": head_sha}
 
 
 async def _memory_commit(
@@ -1484,7 +1504,7 @@ HANDLERS: dict[ActionKind, HandlerSpec] = {
     ActionKind.THREAD_RESOLVE: HandlerSpec(_thread_resolve, needs_pr=True),
     ActionKind.COMMENT_UPSERT: HandlerSpec(_comment_upsert, needs_pr=True),
     ActionKind.CI_RERUN_FAILED: HandlerSpec(
-        _rerun, needs_pr=True, needs_current_head=True
+        _rerun, needs_pr=True, optional_pr=True, needs_current_head=True
     ),
     # Runs at an older head are cancelled all the same: they test nothing current.
     ActionKind.CI_CANCEL: HandlerSpec(_cancel_runs, needs_pr=True),
@@ -1510,7 +1530,7 @@ HANDLERS: dict[ActionKind, HandlerSpec] = {
     ActionKind.ISSUE_EDIT: HandlerSpec(_issue_edit),
     ActionKind.LAB_RUN: HandlerSpec(_lab_run, needs_pr=True, needs_current_head=True),
     ActionKind.LAB_REPRODUCE: HandlerSpec(
-        _lab_reproduce, needs_pr=True, needs_current_head=True
+        _lab_reproduce, needs_pr=True, optional_pr=True, needs_current_head=True
     ),
     ActionKind.LAB_REVIEW: HandlerSpec(
         _lab_reproduce, needs_pr=True, needs_current_head=True

@@ -34,6 +34,16 @@ import logging
 from typing import Literal
 
 from ..domain.access import Grant, Role
+from ..domain.branch_ci import (
+    BranchCiNotifyState,
+    BranchCiSnapshot,
+    branch_ci_notify_key,
+    branch_ci_state_key,
+    branch_failing_checks,
+    branch_rerun_targets,
+    build_feishu_branch_ci_failure_card,
+    evaluate_branch_checks,
+)
 from ..domain.ci_notify import (
     CiNotifyState,
     FailedCheckSummary,
@@ -274,6 +284,7 @@ class CiNotify(Playbook):
         EventKind.CHECKS_UPDATED,
         EventKind.CHECKS_COMPLETED,
         EventKind.PR_RECONCILED,
+        EventKind.BRANCH_CHECKS_FAILED,
     )
 
     def __init__(self) -> None:
@@ -283,9 +294,13 @@ class CiNotify(Playbook):
         return self._locks.setdefault((repo, number), asyncio.Lock())
 
     def accepts(self, event: Event, profile: RepoProfile | None) -> bool:
+        if event.kind == EventKind.BRANCH_CHECKS_FAILED:
+            return profile is not None and bool(event.repo)
         return profile is not None and bool(event.repo) and bool(event.number)
 
     def key(self, event: Event) -> str:
+        if event.kind == EventKind.BRANCH_CHECKS_FAILED:
+            return f"ci_notify:{event.repo}:branch:{event.id}"
         return f"ci_notify:{event.repo}#{event.number}:{event.id}"
 
     async def run(self, ctx: PlaybookContext, event: Event) -> PlaybookResult:
@@ -294,7 +309,7 @@ class CiNotify(Playbook):
         if ctx.service.standby:
             return PlaybookResult(result={"skipped": "standby host"})
         profile = ctx.require_profile()
-        assert event.repo and event.number
+        assert event.repo
         if ctx.service.dev_mode and ctx.service.sandbox_repo != profile.repo:
             return PlaybookResult(result={"skipped": "dev mode"})
 
@@ -305,6 +320,11 @@ class CiNotify(Playbook):
         cfg = await load_digest_config(ctx.store, profile.repo)
         if not cfg.get("ci_dm_alerts", True):
             return PlaybookResult(result={"skipped": "ci_dm_alerts disabled"})
+
+        if event.kind == EventKind.BRANCH_CHECKS_FAILED:
+            return await self._run_branch_ci(ctx, event, profile, status, cfg)
+
+        assert event.number
 
         pr = await ctx.forge.get_pr(event.repo, event.number)
         if (
@@ -547,3 +567,166 @@ class CiNotify(Playbook):
         return PlaybookResult(
             result={"sent": sent_kinds, "dms_sent": dms_sent, "group_sent": group_sent}
         )
+
+    async def _run_branch_ci(
+        self,
+        ctx: PlaybookContext,
+        event: Event,
+        profile: RepoProfile,
+        status: dict[str, object],
+        cfg: dict[str, object],
+    ) -> PlaybookResult:
+        repo = profile.repo
+        today_iso = ctx.clock.now().date().isoformat()
+        targets = (
+            await _maintainer_feishu_targets(ctx, profile, today_iso)
+            if status.get("app_configured")
+            else []
+        )
+        group_dest = (
+            await resolve_feishu_group_target(ctx.store, repo, status, cfg=cfg)
+            if cfg.get("ci_group_alerts", True)
+            else None
+        )
+        if not targets and group_dest is None:
+            return PlaybookResult(result={"skipped": "no bound maintainers or group"})
+
+        raw_snap = await ctx.store.get_state(branch_ci_state_key(repo))
+        snap: BranchCiSnapshot | None = None
+        if isinstance(raw_snap, dict):
+            try:
+                snap = BranchCiSnapshot.model_validate(raw_snap)
+            except Exception:
+                snap = None
+        if snap is None or (event.sha and snap.sha != event.sha):
+            info = await ctx.forge.get_repo(repo)
+            branch = str(event.payload.get("branch") or info.default_branch or "main")
+            sha = (
+                event.sha
+                or info.default_branch_sha
+                or await ctx.forge.default_branch_sha(repo)
+            )
+            checks = await ctx.forge.commit_checks(repo, sha)
+            st, real_failed, cancelled, running, passed, latest = (
+                evaluate_branch_checks(checks, profile)
+            )
+            snap = BranchCiSnapshot(
+                repo=repo,
+                branch=branch,
+                sha=sha,
+                state=st,
+                passed=passed,
+                running=running,
+                failed=real_failed,
+                cancelled=cancelled,
+                checks=latest,
+                checked_at=ctx.clock.now(),
+            )
+
+        raw_failed = branch_failing_checks(snap.checks, profile)
+        if not raw_failed:
+            return PlaybookResult(
+                result={"skipped": "no failing default-branch checks"}
+            )
+
+        observations = await ctx.store.list_ci_observations(repo=repo, sha=snap.sha)
+        obs_by_name: dict[str, CiObservation] = {}
+        for obs in observations:
+            if obs.number is None:
+                obs_by_name[obs.check_name] = obs
+        failed = [
+            c
+            for c in raw_failed
+            if not is_flaky_or_infra_observation(obs_by_name.get(c.name))
+        ]
+        if not failed:
+            return PlaybookResult(
+                result={"skipped": "default-branch failures already marked flaky/infra"}
+            )
+
+        lang = str(cfg.get("language") or "zh")
+        base_url = str(ctx.service.base_url or "").rstrip("/")
+        author_open_ids: dict[str, str] = {}
+        for prof in await ctx.store.list_member_dispatch(repo):
+            oid = (prof.feishu_open_id or "").strip()
+            if oid.lower().startswith("ou_"):
+                author_open_ids[prof.login.lower()] = oid
+
+        async with self._lock(repo, 0):
+            raw_state = await ctx.store.get_state(branch_ci_notify_key(repo))
+            try:
+                bstate = (
+                    BranchCiNotifyState.model_validate(raw_state)
+                    if isinstance(raw_state, dict)
+                    else BranchCiNotifyState()
+                )
+            except Exception:
+                bstate = BranchCiNotifyState()
+            fkey = failure_dedupe_key(snap.sha, failed)
+            if not fkey or fkey == bstate.failure_key:
+                return PlaybookResult(result={"skipped": "already notified for sha"})
+
+            summaries: list[FailedCheckSummary] = []
+            log_reads = 0
+            for check in failed:
+                obs = obs_by_name.get(check.name)
+                log_text: str | None = None
+                has_obs_text = obs is not None and (
+                    obs.root_cause is not None or bool(obs.explanation)
+                )
+                if (
+                    not has_obs_text
+                    and not (check.summary or "").strip()
+                    and log_reads < MAX_LOG_LOOKUPS
+                ):
+                    log_reads += 1
+                    try:
+                        log_text = await ctx.ci.log_of(repo, check)
+                    except Exception:
+                        log_text = None
+                summaries.append(
+                    summarize_failed_check(check, observation=obs, log_text=log_text)
+                )
+
+            card = build_feishu_branch_ci_failure_card(
+                snap,
+                summaries,
+                dashboard_url=base_url,
+                author_open_ids=author_open_ids,
+                has_rerunnable=bool(branch_rerun_targets(snap.checks, profile)),
+                language=lang,
+            )
+            sent_to = await _send_dms(ctx, targets, card)
+            sent_grp = await _send_group_card(ctx, group_dest, card)
+            if sent_to or sent_grp:
+                bstate.failure_key = fkey
+                bstate.notified_at = ctx.clock.now().isoformat()
+                await ctx.store.set_state(
+                    branch_ci_notify_key(repo), bstate.model_dump(mode="json")
+                )
+                await ctx.store.add_audit(
+                    AuditEntry(
+                        kind="branch_ci_notify",
+                        repo=repo,
+                        actor="service",
+                        summary=(
+                            f"sent Feishu default-branch CI failure alert for {repo} ({snap.branch}@{snap.sha[:8]}, "
+                            f"{len(failed)} failed check(s)) to {len(sent_to)} maintainer(s)"
+                            + (" + group" if sent_grp else "")
+                        ),
+                        data={
+                            "branch": snap.branch,
+                            "sha": snap.sha,
+                            "checks": [c.name for c in failed],
+                            "recipients": sent_to,
+                            "group_sent": sent_grp,
+                        },
+                    )
+                )
+            return PlaybookResult(
+                result={
+                    "sent": ["branch_failed"] if (sent_to or sent_grp) else [],
+                    "dms_sent": len(sent_to),
+                    "group_sent": int(sent_grp),
+                }
+            )

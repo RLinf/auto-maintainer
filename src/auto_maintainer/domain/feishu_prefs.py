@@ -734,6 +734,38 @@ def ci_action_buttons(
     ]
 
 
+def branch_ci_action_buttons(
+    repo: str, *, has_rerunnable: bool = True, zh: bool = True
+) -> list[dict[str, Any]]:
+    """Interactive buttons for default-branch CI failure cards."""
+    if not repo:
+        return []
+    btns: list[dict[str, Any]] = []
+    if has_rerunnable:
+        btns.append(
+            feishu_button(
+                "🔄 重跑失败 CI" if zh else "🔄 Rerun failed CI",
+                {"am_action": "rerun_branch_ci", "repo": repo},
+                kind="primary",
+            )
+        )
+    btns.append(
+        feishu_button(
+            "🛠️ 智能体修复并开 PR" if zh else "🛠️ Fix & open PR",
+            {"am_action": "fix_branch_ci", "repo": repo},
+            kind="default" if has_rerunnable else "primary",
+        )
+    )
+    btns.append(
+        feishu_button(
+            "🔍 诊断主分支 CI" if zh else "🔍 Diagnose CI",
+            {"am_action": "diagnose_branch_ci", "repo": repo},
+            kind="default",
+        )
+    )
+    return btns
+
+
 def merge_problem_buttons(
     repo: str, number: int, *, zh: bool = True
 ) -> list[dict[str, Any]]:

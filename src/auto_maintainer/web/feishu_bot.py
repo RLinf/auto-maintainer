@@ -1736,6 +1736,75 @@ async def _handle_card_action(
             }
         }
 
+    def _branch_repo() -> str | None:
+        repo = str(val.get("repo") or "").strip()
+        if not repo or ".." in repo or "?" in repo or "#" in repo:
+            return None
+        return repo
+
+    if action_name == "rerun_branch_ci":
+        repo = _branch_repo()
+        if repo is None:
+            return {"toast": {"type": "error", "content": "无效的仓库参数"}}
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/repos/{repo}/branch-ci/rerun",
+            payload={},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已触发 {repo} 主分支失败 CI 重跑"
+                if res.ok
+                else _clean_card_error(res.note),
+            }
+        }
+
+    if action_name == "diagnose_branch_ci":
+        repo = _branch_repo()
+        if repo is None:
+            return {"toast": {"type": "error", "content": "无效的仓库参数"}}
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/repos/{repo}/branch-ci/diagnose",
+            payload={},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已启动 {repo} 主分支 CI 根因诊断，完成后会私聊推送"
+                if res.ok
+                else _clean_card_error(res.note),
+            }
+        }
+
+    if action_name == "fix_branch_ci":
+        repo = _branch_repo()
+        if repo is None:
+            return {"toast": {"type": "error", "content": "无效的仓库参数"}}
+        res = await execute_api_call(
+            app,
+            service,
+            user,
+            method="POST",
+            path=f"/api/repos/{repo}/branch-ci/fix",
+            payload={},
+        )
+        return {
+            "toast": {
+                "type": "success" if res.ok else "error",
+                "content": f"已启动 {repo} 主分支智能体修复，完成后将生成基于个人 Fork 的 PR 提案"
+                if res.ok
+                else _clean_card_error(res.note),
+            }
+        }
+
     if action_name == "merge_retry":
         rn = _repo_num()
         if rn is None:

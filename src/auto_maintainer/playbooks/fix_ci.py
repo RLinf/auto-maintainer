@@ -57,6 +57,11 @@ from ..domain.actions import (
     make_action,
 )
 from ..domain.agents import AgentTask, TaskKind
+from ..domain.branch_ci import (
+    BranchCiSnapshot,
+    branch_ci_state_key,
+    branch_failing_checks,
+)
 from ..domain.events import Event, EventKind
 from ..domain.ids import same_commit, short_sha
 from ..domain.merge_schedule import fix_key
@@ -138,6 +143,15 @@ SERVICE_FIX_CI = """You are fixing failing CI checks on a self-improvement pull 
 - When something blocks a sound fix (the intended behavior is unclear, two fixes are equally plausible), ask {who} with your tool for asking the user.
 - Wait for every command you start to finish and read its result; do not end while one still runs.
 - End with a short message: the cause of each failed job, what you changed for it, what you ran to check it and what came out, and what you could not fix and why."""
+
+BRANCH_FIX_CI = """You are fixing failing CI on the default branch `{branch}` of `{repo}` (at commit `{sha}`) for {who}, inside an automated maintainer service. The working directory is a checkout of `{branch}` at `{sha}`.
+- Find why each failed job below fails: {read_log}, inspect recent commits with `git log -n 10 --oneline` / `git show`, and read the service's diagnosis and log excerpts below.
+- Fix every failed job below with the smallest sound change on `{branch}` that makes CI pass cleanly (either fixing the regression directly or minimally repairing the broken code/test).
+- Do not commit, push, or post, and never ask whether to: the service will show your diff to {who}, who decides whether to open a fix PR from their personal fork into `{branch}`.
+{test}
+- When something blocks a sound fix (the intended behavior is unclear, two fixes are equally plausible), ask {who} with your tool for asking the user.
+- Write any text in {public_language}: plain and specific.
+- End with a short message: the cause of each failed job (and which recent commit/PR broke it if clear), what you changed for it, what you ran to check it and what came out, and what you could not fix and why."""
 
 SESSION_GRACE_SECONDS = 600
 """How much longer than its session the agent's run may take, to finish its account."""
@@ -235,19 +249,24 @@ class FixCiPlaybook(Playbook):
     needs_profile = False
 
     def accepts(self, event, profile) -> bool:  # type: ignore[no-untyped-def]
-        if (
-            event.payload.get("command") != "fix_ci"
-            or not event.payload.get("by")
-            or event.number is None
-        ):
+        cmd = event.payload.get("command")
+        if not event.payload.get("by"):
+            return False
+        if cmd == "fix_branch_ci":
+            return profile is not None and bool(event.repo)
+        if cmd != "fix_ci" or event.number is None:
             return False
         return profile is not None or bool(event.payload.get("service_pr"))
 
     def key(self, event: Event) -> str:
+        if event.payload.get("command") == "fix_branch_ci" or event.number is None:
+            return f"fix_ci:{event.repo}:branch:req:{event.id}"
         return f"fix_ci:{event.repo}#{event.number}:req:{event.id}"
 
     async def run(self, ctx: PlaybookContext, event: Event) -> PlaybookResult:
         request = _request(ctx, event)
+        if request.payload.get("command") == "fix_branch_ci":
+            return await self._for_branch_ci(ctx, request)
         if request.payload.get("service_pr"):
             return await self._for_service_pr(ctx, request)
         profile = ctx.require_profile()
@@ -581,6 +600,296 @@ class FixCiPlaybook(Playbook):
             actions=[action],
             events=[self._wake(pr)] if scheduled else [],
             result=outcome,
+        )
+
+    async def _for_branch_ci(
+        self, ctx: PlaybookContext, request: Event
+    ) -> PlaybookResult:
+        """Fix failing CI on a repository's default branch and draft a ``pr.fix``
+        proposal (``number=None``) that opens a new PR from the approver's personal fork."""
+        profile = ctx.require_profile()
+        assert request.repo
+        repo = profile.repo
+        by = str(request.payload["by"])
+        ctx.requested_by = by
+        ctx.agent = request.payload.get("agent") or None
+        ctx.trusted_input = by in profile.people.team or (
+            await ctx.permission(by)
+        ).at_least(profile.people.team_min_permission)
+
+        info = await ctx.forge.get_repo(repo)
+        branch = info.default_branch or "main"
+        sha = (
+            request.sha
+            or info.default_branch_sha
+            or await ctx.forge.default_branch_sha(repo)
+        )
+        all_checks = await ctx.forge.commit_checks(repo, sha)
+        failed = branch_failing_checks(all_checks, profile)
+        chosen = set(request.payload.get("jobs") or [])
+        if chosen:
+            failed = [c for c in failed if c.name in chosen]
+        if not failed:
+            return PlaybookResult(
+                result={"skipped": f"no CI job failed on {branch} at {short_sha(sha)}"}
+            )
+
+        jobs = [
+            f"- {c.workflow + ' / ' if c.workflow else ''}{c.name}: {c.conclusion}"
+            + (f" (run {c.run_id})" if c.run_id else "")
+            for c in failed
+        ]
+        names = {c.name for c in failed}
+
+        session_id: str | None = None
+        machine_note = ""
+        lab_action = str(request.payload.get("lab_action") or "")
+        if lab_action:
+            record = await ctx.store.get_action(lab_action)
+            if record is not None and record.status in (
+                ActionStatus.NEW,
+                ActionStatus.PROPOSED,
+                ActionStatus.QUEUED,
+                ActionStatus.INTENT,
+            ):
+                return PlaybookResult(
+                    wait=Wait(
+                        kinds=[EventKind.ACTION_EXECUTED, EventKind.ACTION_FAILED],
+                        seconds=6 * 3600,
+                        reason="waiting for the test machine's session to open",
+                        action_ids=[lab_action],
+                    ),
+                    result={"action": lab_action},
+                )
+            session_id, machine_note = self._session(record)
+
+        observations = [
+            o
+            for o in await ctx.store.list_ci_observations(repo, sha=sha)
+            if o.number is None
+        ]
+        found = diagnoses(observations, names)
+
+        log_excerpts: list[str] = []
+        for c in failed[:6]:
+            try:
+                raw_log = await ctx.ci.log_of(repo, c)
+            except Exception:
+                raw_log = None
+            text = excerpt(raw_log) if raw_log else (c.summary or "").strip()
+            if text:
+                log_excerpts.append(f"{c.name}:\n{text[-15_000:]}")
+        logs_text = "\n\n".join(log_excerpts)
+
+        recent_prs_text = ""
+        raw_snap = await ctx.store.get_state(branch_ci_state_key(repo))
+        if isinstance(raw_snap, dict):
+            try:
+                snap = BranchCiSnapshot.model_validate(raw_snap)
+                if snap.recent_merged_prs:
+                    recent_prs_text = (
+                        "Recently merged PRs on this branch:\n"
+                        + "\n".join(
+                            f"- #{m.number} {m.title} (by @{m.author})"
+                            for m in snap.recent_merged_prs[:5]
+                        )
+                    )
+            except Exception:
+                recent_prs_text = ""
+
+        workdir = await ctx.prepare_workdir(repo, None, sha, branch)
+        answer = described = None
+        commands: list[dict[str, Any]] = []
+        token = (
+            ctx.lab_sessions.token(session_id)
+            if session_id and ctx.lab_sessions is not None
+            else None
+        )
+        lab = str(request.payload.get("lab") or "")
+        try:
+            if token and ctx.lab_sessions is not None and session_id:
+                ctx.lab_sessions.allow_sync(session_id, workdir)
+            note = str(request.payload.get("note") or "").strip()
+            machine = ctx.service.machines.get(lab) if token else None
+            prompt = "\n\n".join(
+                part
+                for part in [
+                    BRANCH_FIX_CI.format(
+                        repo=repo,
+                        branch=branch,
+                        sha=short_sha(sha),
+                        who=f"{by}, a maintainer",
+                        read_log=_read_log(repo),
+                        test=ON_MACHINE.format(lab=lab) if token else NO_MACHINE,
+                        public_language=profile.languages.public,
+                    ),
+                    machine_note,
+                    f"The environment and rules of {lab}, from its maintainers; follow "
+                    f"them:\n{machine.description.strip()}"
+                    if machine and machine.description.strip()
+                    else "",
+                    work_lessons_block(
+                        await ctx.knowledge.agent_lessons(
+                            repo, [lab] if token and lab else []
+                        )
+                    ),
+                    f"Failed CI jobs on `{branch}` at `{short_sha(sha)}`:\n"
+                    + "\n".join(jobs),
+                    untrusted("branch.recent_prs", recent_prs_text, 4_000)
+                    if recent_prs_text
+                    else "",
+                    "The service's diagnosis of them:\n"
+                    + untrusted("ci.diagnosis", found, 12_000)
+                    if found
+                    else "",
+                    "Failed CI job log excerpts:\n"
+                    + untrusted("ci.logs", logs_text, 40_000)
+                    if logs_text
+                    else "",
+                    f"What {by} added: " + untrusted("maintainer.note", note, 2000)
+                    if note
+                    else "",
+                ]
+                if part
+            )
+            seconds = 2400
+            if token and ctx.lab_sessions is not None and session_id:
+                seconds = (
+                    max(seconds, ctx.lab_sessions.hard_seconds_left(session_id))
+                    + SESSION_GRACE_SECONDS
+                )
+            answer = await ctx.ask(
+                AgentTask(
+                    kind=TaskKind.FIX,
+                    prompt=prompt,
+                    workdir=workdir,
+                    mode="workspace_write",
+                    skill_dirs=ctx.skill_dirs(),
+                    repo=repo,
+                    min_timeout_seconds=seconds,
+                    lab_session=token,
+                    env={"AM_LAB_SOCKET": str(ctx.service.lab_socket or "")}
+                    if token
+                    else {},
+                )
+            )
+            account = checkout_paths(answer.text.strip(), workdir) if answer.ok else ""
+            await ctx.keep_work_session(answer, workdir)
+            changes = await ctx.workspace.changes(workdir)
+            if answer.ok and changes.files:
+                described = await ctx.ask(
+                    AgentTask(
+                        kind=TaskKind.FIX,
+                        prompt="\n\n".join(
+                            [
+                                DESCRIBE.format(
+                                    public_language=profile.languages.public
+                                ),
+                                f"The agent was asked to fix these failed CI jobs on `{branch}`; "
+                                "use each job's name as its id:\n" + "\n".join(jobs),
+                                *(
+                                    [untrusted("agent.account", account, 12_000)]
+                                    if account
+                                    else []
+                                ),
+                                untrusted("fix.diff", changes.patch, 60_000),
+                                schema_hint(FixResult.model_json_schema()),
+                            ]
+                        ),
+                        workdir=workdir,
+                        mode="read_only",
+                        repo=repo,
+                        untrusted_input=True,
+                    ),
+                    FixResult,
+                )
+        finally:
+            keep = keeps_session(ctx, answer)
+            await ctx.release_workdir(workdir, keep=keep)
+            if session_id and ctx.lab_sessions is not None:
+                if keep:
+                    await ctx.lab_sessions.stop_processes(session_id)
+                else:
+                    closed = await ctx.lab_sessions.close(session_id)
+                    commands = list((closed or {}).get("commands") or [])
+
+        if answer is None or not answer.ok:
+            error = answer.error if answer else "no answer"
+            if answer is not None and may_succeed_later(answer):
+                raise RuntimeError(f"the branch CI fix agent failed: {error}")
+            return PlaybookResult(failed=f"the branch CI fix agent failed: {error}")
+
+        ran = [
+            f"- `{c.get('command')}`: "
+            + (
+                "refused"
+                if c.get("refused")
+                else f"exit {c.get('exit_code')}"
+                + (", timed out" if c.get("timed_out") else "")
+            )
+            for c in commands
+        ]
+        if not changes.files:
+            return PlaybookResult(
+                result={
+                    "branch": branch,
+                    "skipped": "the agent changed nothing",
+                    "summary": clip(account, 2000),
+                    "commands": ran,
+                    **({"tested_on": lab, "commit": sha} if ran else {}),
+                }
+            )
+        if described is not None and described.ok and described.structured is not None:
+            fix = FixResult.model_validate(described.structured)
+        else:
+            fix = FixResult(
+                title=f"Fix failing CI on {branch}",
+                summary=clip(account, 8000)
+                or f"Fixes for failing CI jobs on {branch}.",
+            )
+        lines = [fix.summary, ""]
+        lines += [f"- {f.id}: {f.change}" for f in fix.fixed]
+        if fix.skipped:
+            lines += ["", "Not changed:"] + [
+                f"- {f.id}: {f.reason}" for f in fix.skipped
+            ]
+        lines += ["", f"Fixes failing CI on `{branch}` at `{short_sha(sha)}`."]
+        draft = bool(request.payload.get("draft", False))
+        action = make_action(
+            ActionKind.PR_FIX,
+            repo,
+            FixPrPayload(
+                title=fix.title.strip()[:120] or f"Fix failing CI on {branch}",
+                body="\n".join(lines).strip(),
+                patch=changes.patch,
+                base_sha=sha,
+                base_ref=branch,
+                target="pr",
+                draft=draft,
+                files=changes.files,
+                findings=[f.id for f in fix.fixed] or sorted(names),
+                runtime=answer.runtime,
+                requested_by=by,
+            ),
+            number=None,
+            head_sha=sha,
+            discriminator=f"branch-ci:req:{request.id}",
+            rationale=f"fix failing CI on {branch} ({short_sha(sha)}), asked by {by}"
+            + (f"; tested with {len(ran)} commands on a test machine" if ran else ""),
+            draft_for=by,
+            provenance=Provenance(requested_by=by),
+        )
+        return PlaybookResult(
+            actions=[action],
+            result={
+                "branch": branch,
+                "sha": sha,
+                "files": changes.files,
+                "fixed": [f.id for f in fix.fixed],
+                "commands": ran,
+                "summary": clip(account, 2000),
+                **({"tested_on": lab, "commit": sha} if ran else {}),
+            },
         )
 
     async def _for_service_pr(

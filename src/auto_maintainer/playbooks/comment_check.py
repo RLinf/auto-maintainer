@@ -69,13 +69,8 @@ class CommentCheckResult(BaseModel):
 
 
 def open_threads(pr: PrSnapshot) -> list[ReviewThread]:
-    """The PR's unresolved review threads someone other than its author opened."""
-    author = pr.author.lower()
-    return [
-        t
-        for t in pr.threads
-        if not t.is_resolved and t.comments and t.comments[0].author.lower() != author
-    ]
+    """All unresolved review threads on ``pr``, including threads opened by its author."""
+    return [t for t in pr.threads if not t.is_resolved and t.comments]
 
 
 def _unchanged(

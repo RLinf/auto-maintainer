@@ -102,6 +102,7 @@ export function CommentOnDiff({
   line,
   start,
   side,
+  aside,
   children,
   outdated,
 }: {
@@ -111,18 +112,22 @@ export function CommentOnDiff({
   line: number;
   start?: number | null;
   side?: string;
+  aside?: ReactNode;
   children: ReactNode;
   outdated: string;
 }) {
   const lines = files ? linesFor(files, path, line, start, side) : null;
   return (
     <div className="diff-comment">
-      <div className="diff-comment-file mono">
-        {path}
-        <span className="muted">
-          :{start ? `${start}-` : ""}
-          {line}
+      <div className="diff-comment-file mono" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <span>
+          {path}
+          <span className="muted">
+            :{start ? `${start}-` : ""}
+            {line}
+          </span>
         </span>
+        {aside}
       </div>
       {lines ? (
         <DiffLines lines={lines} highlight={line} />

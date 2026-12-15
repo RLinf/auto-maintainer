@@ -13,6 +13,7 @@ import { useAgent } from "../agent";
 import { api } from "../api";
 import { Empty, ErrorBox, PageHead, prPath, Section, useAct, When } from "../components";
 import { useRepos } from "../data";
+import { BranchCiAlertBanner } from "../branchCi";
 import { FixCiButton } from "../fixCi";
 import { useT } from "../i18n";
 import { Icon } from "../icons";
@@ -355,6 +356,7 @@ export default function MergePage() {
         <div className="stack" style={{ gap: 18 }}>
           <ScopeBanner v={v} />
           <GithubPermBanner v={v} />
+          <BranchCiAlertBanner repo={v.repo} />
           <MyFailedBanner v={v} />
           <Controls v={v} />
           <ScheduleSection v={v} />

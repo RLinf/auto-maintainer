@@ -941,15 +941,16 @@ def test_review_progress_counts_each_reviewers_resolved_threads_over_time() -> N
     ]
     progress = review_progress(pr, roles)
     people = {r.login: r for r in progress.reviewers}
-    assert [r.login for r in progress.reviewers] == ["erin", "bob", "carol"], (
-        "assigned reviewers first; dave, whom GitHub only asks, has not reviewed"
+    assert [r.login for r in progress.reviewers] == ["erin", "bob", "carol", "alice"], (
+        "assigned reviewers first; author threads are tracked equally; dave, whom GitHub only asks, has not reviewed"
     )
     bob = people["bob"]
     assert (bob.verdict, bob.at_head, bob.reviews) == ("CHANGES_REQUESTED", False, 2)
     assert (bob.threads, bob.resolved, bob.outdated, bob.addressed) == (4, 2, 1, 0.5)
+    assert (people["alice"].threads, people["alice"].resolved) == (1, 0)
     assert people["carol"].at_head and people["carol"].addressed is None
     assert people["erin"].assigned
-    assert (progress.threads, progress.resolved, progress.addressed) == (4, 2, 0.5)
+    assert (progress.threads, progress.resolved, progress.addressed) == (5, 2, 0.4)
     assert progress.approved_at_head == ["carol"]
     assert progress.changes_requested_by == ["bob"]
     steps = [
@@ -959,6 +960,7 @@ def test_review_progress_counts_each_reviewers_resolved_threads_over_time() -> N
         ("opened", "alice", 0, 0, 1),
         ("role", "erin", 0, 0, 0),
         ("review", "bob", 3, 1, 0),
+        ("review", "alice", 1, 0, 0),
         ("commits", "alice", 0, 0, 2),
         ("review", "carol", 0, 0, 0),
         ("review", "bob", 1, 1, 0),

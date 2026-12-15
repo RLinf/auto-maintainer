@@ -16,14 +16,16 @@
 how much of each reviewer's feedback is addressed, and the timeline of reviews and
 pushes.
 
-Feedback is the review threads a reviewer opened on the PR's lines; a thread is
-addressed once it is resolved, or once a comment check (``playbooks/comment_check``)
-found the code now does what it asks (``fixed``, counted apart from resolved). A
-thread whose lines changed since (outdated) but that nobody resolved or checked still
-counts as open; the report counts those apart, as likely answered by a push. A review without threads (a
-verdict with a message) has nothing to resolve: its reviewer's latest verdict, and
-whether it was given at the current head, say where they stand. Threads the PR's
-author opened are notes, not feedback, and count nowhere.
+Feedback is the review threads opened on the PR's lines (including threads
+opened by the PR's author, since the forge's conversation-resolution check
+requires every open thread to be resolved); a thread is addressed once it is
+resolved, or once a comment check (``playbooks/comment_check``) found the code
+now does what it asks (``fixed``, counted apart from resolved). A thread whose
+lines changed since (outdated) but that nobody resolved or checked still counts
+as open; the report counts those apart, as likely answered by a push. A review
+without threads (a verdict with a message) has nothing to resolve: its
+reviewer's latest verdict, and whether it was given at the current head, say
+where they stand.
 """
 
 from __future__ import annotations
@@ -230,7 +232,7 @@ def review_progress(
         ):
             p.last_at = review.submitted_at
 
-    threads = [t for t in pr.threads if (_opener(t) or author).lower() != author]
+    threads = [t for t in pr.threads if _opener(t)]
     for thread in threads:
         p = person(_opener(thread) or "")
         p.threads += 1
@@ -294,7 +296,15 @@ def review_progress(
             key=lambda p: (not p.assigned, p.verdict is None, p.login.lower()),
         ),
     )
-    out.timeline = _timeline(pr, assignees, reviews, threads, checks)
+    author_reviews = sorted(
+        (
+            r
+            for r in pr.reviews
+            if r.state != ReviewEventState.PENDING and r.author.lower() == author
+        ),
+        key=lambda r: (r.submitted_at is None, r.submitted_at),
+    )
+    out.timeline = _timeline(pr, assignees, reviews, threads, checks, author_reviews)
     return out
 
 
@@ -304,6 +314,7 @@ def _timeline(
     reviews: list,
     threads: list[ReviewThread],
     checks: dict[str, CommentCheck],
+    author_reviews: list | None = None,
 ) -> list[ProgressEvent]:
     events: list[ProgressEvent] = []
     runs: dict[datetime, list[CommentCheck]] = {}
@@ -346,6 +357,30 @@ def _timeline(
                 or (opened - review.submitted_at).total_seconds() <= SAME_REVIEW_SECONDS
             )
         ]
+        unclaimed = [t for t in unclaimed if t not in mine]
+        events.append(
+            ProgressEvent(
+                at=review.submitted_at,
+                kind="review",
+                login=review.author,
+                state=review.state.value,
+                threads=len(mine),
+                resolved=sum(1 for t in mine if t.is_resolved),
+            )
+        )
+    for review in author_reviews or []:
+        mine = [
+            t
+            for t in unclaimed
+            if (_opener(t) or "").lower() == review.author.lower()
+            and (
+                review.submitted_at is None
+                or (opened := _opened_at(t)) is None
+                or (opened - review.submitted_at).total_seconds() <= SAME_REVIEW_SECONDS
+            )
+        ]
+        if not mine:
+            continue
         unclaimed = [t for t in unclaimed if t not in mine]
         events.append(
             ProgressEvent(

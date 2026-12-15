@@ -39,6 +39,7 @@ from ..domain.feishu_prefs import (
     FEISHU_SELF_IMPROVE_GROUPS_KEY,
     FeishuUserPrefs,
     allows_notification,
+    branch_ci_action_buttons,
     build_proactive_card,
     ci_action_buttons,
     feishu_chat_url,
@@ -56,6 +57,11 @@ from ..domain.feishu_prefs import (
 from ..domain.ports import Store
 from ..domain.records import JobStatus
 from ..domain.secrets import redact_secrets
+from ..domain.service_watch import (
+    SERVICE_WATCH_STATE_KEY,
+    parse_service_watch_state,
+    record_notified_pr,
+)
 from ..domain.snapshot import PrState
 from .base import Playbook, PlaybookContext, PlaybookResult
 from .dispatch_plan import load_digest_config, resolve_feishu_group_target
@@ -191,6 +197,7 @@ _REVIEW_WORK_PLAYBOOKS = frozenset(
         "merge_base",
         "reproduce",
         "ci_root_cause",
+        "ci_doctor",
     }
 )
 
@@ -198,10 +205,11 @@ _PLAYBOOK_LABEL_ZH: dict[str, str] = {
     "review": "PR 评审",
     "followup": "PR 跟进评审",
     "fix": "PR 智能体修复",
-    "fix_ci": "PR CI 修复",
+    "fix_ci": "CI 智能体修复",
     "merge_base": "基准分支合并/解冲突",
     "reproduce": "测试机复现",
     "ci_root_cause": "CI 根因分析",
+    "ci_doctor": "CI 根因诊断",
     "self_improve": "系统自我改进",
 }
 
@@ -209,10 +217,11 @@ _PLAYBOOK_LABEL_EN: dict[str, str] = {
     "review": "PR review",
     "followup": "PR follow-up review",
     "fix": "PR agent fix",
-    "fix_ci": "PR CI fix",
+    "fix_ci": "CI agent fix",
     "merge_base": "Base merge / conflict resolution",
     "reproduce": "Lab reproduction",
     "ci_root_cause": "CI root-cause analysis",
+    "ci_doctor": "CI diagnosis",
     "self_improve": "Self-improvement",
 }
 
@@ -345,7 +354,7 @@ def _format_job_result_summary(pb: str, res_dict: dict[str, Any], *, zh: bool) -
     """Concise, secret-redacted summary for non-proposal job completions."""
     if not res_dict:
         return ""
-    if pb == "ci_root_cause":
+    if pb in ("ci_root_cause", "ci_doctor"):
         raw_causes = res_dict.get("causes") or res_dict.get("diagnoses")
         if isinstance(raw_causes, list) and raw_causes:
             lines: list[str] = []
@@ -577,9 +586,15 @@ class FeishuProactiveNotify(Playbook):
                 ctx.store, pr_author, repo_hint=job.repo
             )
 
+        branch_name = str(res_dict.get("branch") or "").strip()
+        is_branch_job = job.number is None and bool(
+            branch_name or pb in ("ci_doctor", "fix_ci")
+        )
         pr_link = (
             feishu_pr_url(base_url, job.repo, job.number)
             if (base_url and job.repo and job.number is not None)
+            else f"{base_url}/ci"
+            if (base_url and is_branch_job)
             else base_url
         )
         inbox_link = f"{base_url}/inbox" if base_url else ""
@@ -596,11 +611,12 @@ class FeishuProactiveNotify(Playbook):
             label = (
                 _PLAYBOOK_LABEL_ZH.get(pb, pb) if zh else _PLAYBOOK_LABEL_EN.get(pb, pb)
             )
-            ref = (
-                f"{job.repo}#{job.number}"
-                if job.repo and job.number
-                else (job.repo or "")
-            )
+            if job.repo and job.number:
+                ref = f"{job.repo}#{job.number}"
+            elif job.repo and branch_name:
+                ref = f"{job.repo} ({branch_name})"
+            else:
+                ref = job.repo or ""
             ref_md = f"[{ref}]({pr_link})" if (pr_link and ref) else f"**{ref}**"
             author_md = ""
             if pr_author:
@@ -725,15 +741,31 @@ class FeishuProactiveNotify(Playbook):
                     summary_md = _format_job_result_summary(pb, res_dict, zh=zh)
                     if summary_md:
                         detail_lines.append(summary_md)
-                    if pb == "ci_root_cause" and job.repo and job.number is not None:
-                        card_actions = ci_action_buttons(
-                            job.repo, job.number, "failed", zh=zh
-                        )
+                    if pb in ("ci_root_cause", "ci_doctor") and job.repo:
+                        if job.number is not None:
+                            card_actions = ci_action_buttons(
+                                job.repo, job.number, "failed", zh=zh
+                            )
+                        else:
+                            card_actions = [
+                                b
+                                for b in branch_ci_action_buttons(job.repo, zh=zh)
+                                if b.get("value", {}).get("am_action")
+                                != "diagnose_branch_ci"
+                            ]
                     if not detail_lines:
                         detail_lines.append(
-                            "评审草稿或结果已就绪，可前往 PR 页面查看并确认发布。"
+                            (
+                                "主分支 CI 诊断/修复结果已就绪，可前往 CI 健康页查看。"
+                                if is_branch_job
+                                else "评审草稿或结果已就绪，可前往 PR 页面查看并确认发布。"
+                            )
                             if zh
-                            else "The draft or result is ready to inspect on the PR page."
+                            else (
+                                "The default-branch CI result is ready on the CI Health page."
+                                if is_branch_job
+                                else "The draft or result is ready to inspect on the PR page."
+                            )
                         )
 
                 header_line = (
@@ -755,7 +787,11 @@ class FeishuProactiveNotify(Playbook):
                     markdown=md,
                     template="green",
                     link_url=pr_link,
-                    link_label="查看 PR 与草稿" if zh else "Open PR",
+                    link_label=(
+                        ("查看 CI 健康页" if is_branch_job else "查看 PR 与草稿")
+                        if zh
+                        else ("Open CI Health" if is_branch_job else "Open PR")
+                    ),
                     secondary_url=inbox_link,
                     secondary_label="前往审批页" if zh else "Open Approvals",
                     actions=card_actions or None,
@@ -919,6 +955,15 @@ class FeishuProactiveNotify(Playbook):
                 )
 
             sent = await _send_to_users(ctx, recipients, "self_improve", _build_pr)
+            if sent and pr_num_int is not None:
+                wstate = parse_service_watch_state(
+                    await ctx.store.get_state(SERVICE_WATCH_STATE_KEY)
+                )
+                updated_ws = record_notified_pr(wstate, pr_num_int)
+                if updated_ws != wstate:
+                    await ctx.store.set_state(
+                        SERVICE_WATCH_STATE_KEY, updated_ws.model_dump(mode="json")
+                    )
             group_sent = False
             group_cid, group_repo = await _thread_feishu_group(ctx.store, thread_id)
             if group_cid:

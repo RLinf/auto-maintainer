@@ -1703,9 +1703,18 @@ export interface PrDetail {
       completed_at?: string | null;
     }[];
     reviews?: { id: number; author: string; state: string; submitted_at: string | null; commit_sha: string | null }[];
+    threads?: {
+      id: string;
+      is_resolved: boolean;
+      is_outdated: boolean;
+      path: string | null;
+      line: number | null;
+      comments: { id: number; author: string; body: string; created_at: string | null }[];
+    }[];
     requested_reviewers?: string[];
   };
   assignees: Assignee[];
+  can_resolve?: boolean;
   review_state: { state: string; reviewed_sha: string | null; latest_review_state: string | null };
   /** Review starts a review of the person's own: they own or review this PR here, and
    * the reviews it has are others'. */

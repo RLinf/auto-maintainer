@@ -52,6 +52,11 @@ from ..domain.actions import (
     make_action,
 )
 from ..domain.agents import AgentTask, TaskKind
+from ..domain.branch_ci import (
+    BranchCiSnapshot,
+    branch_ci_state_key,
+    branch_failing_checks,
+)
 from ..domain.events import Event, EventKind
 from ..domain.ids import same_commit, short_sha
 from ..domain.memory import Signal, SignalKind
@@ -541,8 +546,15 @@ class CiDoctor(Playbook):
     def accepts(self, event: Event, profile: RepoProfile | None) -> bool:
         if event.kind == EventKind.PR_COMMENT:
             return _rerun_requested(event)
+        cmd = event.payload.get("command")
+        if cmd == "branch_ci_diagnose":
+            return (
+                profile is not None
+                and bool(event.repo)
+                and bool(event.payload.get("by"))
+            )
         return (
-            event.payload.get("command") == "ci_diagnose"
+            cmd == "ci_diagnose"
             and bool(event.payload.get("by"))
             and event.number is not None
         )
@@ -550,11 +562,16 @@ class CiDoctor(Playbook):
     def key(self, event: Event) -> str:
         if event.kind == EventKind.PR_COMMENT:
             return f"ci_doctor:{event.repo}#{event.number}:rerun:{event.payload.get('comment_id')}"
+        if event.payload.get("command") == "branch_ci_diagnose":
+            return f"ci_doctor:{event.repo}:branch:req:{event.id}"
         return f"ci_doctor:{event.repo}#{event.number}:req:{event.id}"
 
     async def run(self, ctx: PlaybookContext, event: Event) -> PlaybookResult:
         profile = ctx.require_profile()
-        assert event.repo and event.number
+        assert event.repo
+        if event.payload.get("command") == "branch_ci_diagnose":
+            return await self._run_branch_ci(ctx, event, profile)
+        assert event.number
         pr = await ctx.forge.get_pr(event.repo, event.number)
         if pr is None or not in_scope(pr, profile):
             return PlaybookResult(result={"skipped": "out of scope"})
@@ -791,6 +808,302 @@ class CiDoctor(Playbook):
             actions.append(action)
         return PlaybookResult(actions=actions, result={"runs": runs})
 
+    async def _run_branch_ci(
+        self, ctx: PlaybookContext, event: Event, profile: RepoProfile
+    ) -> PlaybookResult:
+        """Diagnose failing CI checks on a repository's default branch."""
+        repo = profile.repo
+        by = str(event.payload["by"])
+        ctx.requested_by = by
+        ctx.trusted_input = by in profile.people.team or (
+            await ctx.permission(by)
+        ).at_least(profile.people.team_min_permission)
+
+        info = await ctx.forge.get_repo(repo)
+        branch = info.default_branch or "main"
+        sha = (
+            event.sha
+            or info.default_branch_sha
+            or await ctx.forge.default_branch_sha(repo)
+        )
+        checks = branch_failing_checks(
+            await ctx.forge.commit_checks(repo, sha), profile
+        )
+        chosen = set(event.payload.get("jobs") or [])
+        if chosen:
+            checks = [c for c in checks if c.name in chosen]
+        if not checks:
+            return PlaybookResult(
+                result={"skipped": f"no CI job failed on {branch} at {short_sha(sha)}"}
+            )
+
+        raw_snap = await ctx.store.get_state(branch_ci_state_key(repo))
+        recent_prs_text = ""
+        if isinstance(raw_snap, dict):
+            try:
+                snap = BranchCiSnapshot.model_validate(raw_snap)
+                if snap.recent_merged_prs:
+                    recent_prs_text = "Recently merged PRs:\n" + "\n".join(
+                        f"- #{m.number} {m.title} (by @{m.author})"
+                        for m in snap.recent_merged_prs[:5]
+                    )
+            except Exception:
+                recent_prs_text = ""
+
+        signatures = await ctx.knowledge.flake_signatures(repo, profile)
+        seen = await ctx.store.list_ci_observations(
+            repo, since=ctx.clock.now() - timedelta(days=REUSE_DAYS)
+        )
+        judged = [
+            o
+            for o in await ctx.store.list_ci_observations(
+                repo, since=ctx.clock.now() - timedelta(days=VERDICT_DAYS)
+            )
+            if o.verdict
+        ]
+
+        failures: list[Failure] = []
+        new: list[tuple[CheckRun, str, FlakeSignature | None, str | None]] = []
+        for check in checks:
+            log = await ctx.ci.log_of(repo, check) or check.summary or ""
+            sig = match_signature(log, check, signatures)
+            mark = fingerprint(log, check)
+            word = next(
+                (
+                    o
+                    for o in reversed(judged)
+                    if mark and o.fingerprint == mark and o.check_name == check.name
+                ),
+                None,
+            )
+            before = (
+                next(
+                    (
+                        obs
+                        for obs in reversed(seen)
+                        if mark
+                        and obs.fingerprint == mark
+                        and obs.check_name == check.name
+                        and not obs.signature
+                        and obs.confidence > 0.0
+                        and (
+                            (obs.number is None and same_commit(obs.sha, sha))
+                            or obs.category in ("flaky", "infra")
+                        )
+                    ),
+                    None,
+                )
+                if sig is None
+                else None
+            )
+            if word is not None:
+                diagnosis = Diagnosis(
+                    category="flaky" if word.verdict == "flaky" else "pr_caused",
+                    confidence=1.0,
+                    explanation=f"{word.verdict_by} marked the same failure "
+                    + ("flaky" if word.verdict == "flaky" else "a real failure")
+                    + (f": {word.explanation}" if word.explanation else ""),
+                )
+                before = None
+            elif sig is not None:
+                diagnosis = Diagnosis(
+                    category=sig.category,
+                    confidence=0.9,
+                    explanation=sig.description or f"matched {sig.id}",
+                )
+            elif before is not None:
+                diagnosis = Diagnosis(
+                    category=before.category,  # type: ignore[arg-type]
+                    confidence=before.confidence,
+                    explanation=before.explanation,
+                )
+            else:
+                new.append((check, log, sig, mark))
+                continue
+            prev_cause = (
+                before.root_cause
+                if before is not None
+                and before.number is None
+                and same_commit(before.sha, sha)
+                else None
+            )
+            failures.append(
+                Failure(
+                    check,
+                    sig,
+                    diagnosis,
+                    log,
+                    fingerprint=mark,
+                    cause=prev_cause,
+                )
+            )
+
+        found = (
+            await _diagnose_branch_all(
+                ctx,
+                repo,
+                branch,
+                sha,
+                [(c, excerpt(lg)) for c, lg, _, _ in new],
+                lessons(judged),
+                recent_prs_text,
+            )
+            if profile.ci.diagnose == "agent" and new
+            else {}
+        )
+        for check, log, sig, mark in new:
+            diagnosis = found.get(check.name) or Diagnosis(
+                category="unknown",
+                confidence=0.0,
+                explanation="no diagnosis"
+                if profile.ci.diagnose == "agent"
+                else "no flake pattern matches its log",
+            )
+            failures.append(Failure(check, sig, diagnosis, log, fingerprint=mark))
+
+        actions = []
+        signals = []
+        reruns: set[int] = set()
+        hints = ActionHints(author_is_team=True)
+        for failure in failures:
+            check, diagnosis, sig = failure.check, failure.diagnosis, failure.sig
+            if (
+                diagnosis.category == "flaky"
+                and check.run_id
+                and check.run_id not in reruns
+            ):
+                done = await _branch_reruns_at_sha(ctx, repo, sha, check.run_id)
+                if done >= profile.ci.rerun.max_per_sha:
+                    failure.reruns = done
+                else:
+                    reruns.add(check.run_id)
+                    action = make_action(
+                        ActionKind.CI_RERUN_FAILED,
+                        repo,
+                        RerunPayload(
+                            run_id=check.run_id,
+                            workflow=check.workflow,
+                            attempt=check.run_attempt,
+                        ),
+                        number=None,
+                        head_sha=sha,
+                        discriminator=f"branch:{check.run_id}:{done}",
+                        rationale=f"{branch} {check.name}: {diagnosis.explanation}",
+                        hints=hints,
+                    )
+                    action.provenance.requested_by = by
+                    actions.append(action)
+            if diagnosis.signature and sig is None:
+                signals.append(
+                    Signal(
+                        kind=SignalKind.CI_OUTCOME,
+                        repo=repo,
+                        payload={
+                            "suggested_signature": diagnosis.signature.model_dump(),
+                            "check": check.name,
+                            "category": diagnosis.category,
+                        },
+                    )
+                )
+
+        real = [f for f in failures if f.real]
+        asked = [f for f in real if f.needs_cause] if profile.ci.root_cause else []
+        known = [f.cause for f in real if f.cause is not None]
+        causes: list[RootCause] | None = None
+        if asked:
+            causes = await _root_cause_branch(
+                ctx, repo, branch, sha, asked, recent_prs_text
+            )
+        if known:
+            unique = {c.model_dump_json(): c for c in known}
+            causes = [*(causes or []), *unique.values()]
+
+        by_job = {job: c for c in causes or [] for job in c.jobs}
+        for f in failures:
+            cause = by_job.get(f.check.name)
+            run = f.check.run_id
+            if (
+                cause is not None
+                and cause.origin in ("infra", "flaky")
+                and f.diagnosis.category not in ("flaky", "infra")
+            ):
+                f.diagnosis = f.diagnosis.model_copy(
+                    update={"category": cause.origin, "explanation": cause.cause}
+                )
+                if run and run not in reruns:
+                    done = await _branch_reruns_at_sha(ctx, repo, sha, run)
+                    if done < profile.ci.rerun.max_per_sha:
+                        reruns.add(run)
+                        action = make_action(
+                            ActionKind.CI_RERUN_FAILED,
+                            repo,
+                            RerunPayload(
+                                run_id=run,
+                                workflow=f.check.workflow,
+                                attempt=f.check.run_attempt,
+                            ),
+                            number=None,
+                            head_sha=sha,
+                            discriminator=f"branch:{run}:{done}",
+                            rationale=f"{branch} {f.check.name}: {cause.cause}",
+                            hints=hints,
+                        )
+                        action.provenance.requested_by = by
+                        actions.append(action)
+
+        for f in failures:
+            await ctx.store.add_ci_observation(
+                CiObservation(
+                    repo=repo,
+                    number=None,
+                    sha=sha,
+                    run_id=f.check.run_id,
+                    check_id=f.check.id,
+                    check_name=f.check.name,
+                    workflow=f.check.workflow,
+                    details_url=f.check.details_url,
+                    category=f.diagnosis.category,
+                    signature=f.sig.id if f.sig else None,
+                    confidence=f.diagnosis.confidence,
+                    explanation=f.diagnosis.explanation,
+                    rerun=f.check.run_id in reruns,
+                    root_cause=by_job.get(f.check.name),
+                    fingerprint=f.fingerprint,
+                )
+            )
+
+        summary_rows: list[dict[str, str]] = []
+        for c in causes or []:
+            summary_rows.append(
+                {
+                    "check": ", ".join(c.jobs),
+                    "origin": c.origin,
+                    "cause": f"{c.failing}: {c.cause}"
+                    + (f" (fix: {c.fix})" if c.fix else ""),
+                }
+            )
+        covered = {job for c in causes or [] for job in c.jobs}
+        for f in failures:
+            if f.check.name not in covered:
+                summary_rows.append(
+                    {
+                        "check": f.check.name,
+                        "origin": f.diagnosis.category,
+                        "cause": f.diagnosis.explanation,
+                    }
+                )
+        return PlaybookResult(
+            actions=actions,
+            signals=signals,
+            result={
+                "branch": branch,
+                "sha": sha,
+                "reruns": sorted(reruns),
+                "root_causes": len(causes or []),
+                "causes": summary_rows,
+            },
+        )
+
 
 async def _root_cause(
     ctx: PlaybookContext,
@@ -949,3 +1262,140 @@ async def _diagnose(
     if not answer.ok or answer.structured is None:
         return None
     return Diagnosis.model_validate(answer.structured)
+
+
+async def _branch_reruns_at_sha(
+    ctx: PlaybookContext, repo: str, sha: str, run_id: int
+) -> int:
+    records = await ctx.store.list_actions(
+        repo=repo,
+        kinds=[ActionKind.CI_RERUN_FAILED],
+        statuses=[ActionStatus.EXECUTED],
+    )
+    return sum(
+        1
+        for r in records
+        if r.action.number is None
+        and r.action.payload.get("run_id") == run_id
+        and same_commit(r.action.head_sha, sha)
+    )
+
+
+async def _diagnose_branch_all(
+    ctx: PlaybookContext,
+    repo: str,
+    branch: str,
+    sha: str,
+    logs: list[tuple[CheckRun, str]],
+    learned: str = "",
+    recent_prs: str = "",
+) -> dict[str, Diagnosis]:
+    if not logs:
+        return {}
+    each = max(8_000, 60_000 // len(logs))
+    prompt = "\n\n".join(
+        part
+        for part in [
+            "Classify each of these failed CI jobs on the default branch "
+            f"`{branch}` of `{repo}` at commit `{short_sha(sha)}`, one entry per job "
+            "under its name. `flaky`: transient (network, timeouts, nondeterminism). "
+            "`infra`: the runner or CI system failed. `pr_caused`: a code/test regression "
+            "merged onto the default branch broke a build or test. `unknown`: not enough "
+            "evidence. Suggest a regex signature only for flaky or infra failures that "
+            f"will recur. {FROM_THE_LOG}",
+            learned,
+            untrusted("branch.recent_prs", recent_prs, 4_000) if recent_prs else "",
+            *(
+                untrusted(
+                    f"ci.log {check.name}",
+                    f"Job: {check.name} (workflow {check.workflow}, run "
+                    f"{check.run_id})\n\n{log}",
+                    each,
+                )
+                for check, log in logs
+            ),
+            schema_hint(Diagnoses.model_json_schema()),
+        ]
+        if part
+    )
+    task = AgentTask(
+        kind=TaskKind.CI_DIAGNOSE,
+        prompt=prompt,
+        workdir=ctx.scratch(),
+        output_schema=Diagnoses.model_json_schema(),
+        repo=repo,
+        budget="quick",
+    )
+    answer = await ctx.ask(task, Diagnoses)
+    if not answer.ok or answer.structured is None:
+        return {}
+    names = {check.name for check, _ in logs}
+    return {
+        d.job: Diagnosis.model_validate(d.model_dump(exclude={"job"}))
+        for d in Diagnoses.model_validate(answer.structured).jobs
+        if d.job in names
+    }
+
+
+async def _root_cause_branch(
+    ctx: PlaybookContext,
+    repo: str,
+    branch: str,
+    sha: str,
+    failures: list[Failure],
+    recent_prs: str = "",
+) -> list[RootCause] | None:
+    """Ask an agent, in a read-only checkout of ``branch`` at ``sha``, why these
+    default-branch CI jobs fail and which recent commit/PR caused it."""
+    workdir = await ctx.workspace.prepare(repo, None, sha, branch)
+    try:
+        logs = [
+            untrusted(
+                f"ci.log {f.check.name}",
+                f"Job: {f.check.name} (workflow {f.check.workflow}, run "
+                f"{f.check.run_id})\nFirst look: {f.diagnosis.category}: "
+                f"{f.diagnosis.explanation}"
+                + (f"\nIt failed again after {f.reruns} reruns." if f.reruns else "")
+                + f"\n\n{excerpt(f.log)}",
+                30_000,
+            )
+            for f in failures
+        ]
+        prompt = "\n\n".join(
+            part
+            for part in [
+                "Find the root cause of these CI failures on the default branch "
+                f"`{branch}` of `{repo}` at commit `{sha}` (after recent merges). "
+                "The working directory is a checkout of that commit. Check `git log -n 10 --oneline` "
+                "and inspect the failing tests, code, and recent commits until you can "
+                "name the mechanism (and which commit/PR introduced the regression, if any). "
+                "Return one cause per distinct reason, listing the jobs it explains, what "
+                "fails, why, culprit files/lines, and the smallest fix. Use origin `base` "
+                "for a code/test regression on this default branch, `infra` for the runner "
+                "or CI service, `flaky` for nondeterminism, or `unclear` when the evidence "
+                "does not settle it.",
+                work_lessons_block(await ctx.knowledge.agent_lessons(repo)),
+                untrusted("branch.recent_prs", recent_prs, 4_000) if recent_prs else "",
+                *logs,
+                schema_hint(RootCauseReport.model_json_schema()),
+            ]
+            if part
+        )
+        task = AgentTask(
+            kind=TaskKind.CI_ROOT_CAUSE,
+            prompt=prompt,
+            workdir=workdir,
+            output_schema=RootCauseReport.model_json_schema(),
+            skill_dirs=ctx.skill_dirs(),
+            repo=repo,
+        )
+        answer = await ctx.ask(task, RootCauseReport)
+        if not answer.ok or answer.structured is None:
+            return None
+        report = RootCauseReport.model_validate(answer.structured)
+        causes = accepted_causes(
+            report, [f.check.name for f in failures], [], Path(workdir)
+        )
+        return causes or None
+    finally:
+        await ctx.workspace.release(workdir)

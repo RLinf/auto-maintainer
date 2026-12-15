@@ -40,6 +40,8 @@ class EventKind(StrEnum):
     CHECKS_UPDATED = "checks.updated"
     """Non-completed checks appeared or changed state (for example, a fork PR
     workflow held for approval or a rerun entering the runner queue)."""
+    BRANCH_CHECKS_FAILED = "branch.checks_failed"
+    """One or more checks on a repository's default branch failed."""
     ISSUE_OPENED = "issue.opened"
     ISSUE_COMMENT_TRIAGE = "issue.comment_triage"
     """Triage unhandled tracking-issue comments to classify whether each needs a reply."""

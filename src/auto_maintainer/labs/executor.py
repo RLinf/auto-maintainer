@@ -1486,7 +1486,10 @@ class LabExecutor:
         return f"{home.stdout.strip()}/{root}"
 
     async def pr_open(self, repo: str, number: int) -> bool:
-        """Whether the service knows ``repo#number`` as an open PR."""
+        """Whether the service knows ``repo#number`` as an open PR (``0`` is the
+        repository's default branch lasting folder, cleaned by idle age)."""
+        if number == 0:
+            return True
         snapshot = await self.store.get_snapshot(repo, number)
         return snapshot is not None and snapshot.state == PrState.OPEN
 
