@@ -161,7 +161,12 @@ def test_approvals_collapse_wiring_and_translations() -> None:
     collapse_btn_idx = card_src.index("{onToggleCollapse && (", header_idx)
     checkbox_idx = card_src.index('type="checkbox"', header_idx)
     collapsed_body_idx = card_src.index("{!collapsed && (", checkbox_idx)
-    details_idx = card_src.index("{details}", collapsed_body_idx)
+    details_match = re.search(
+        r"\{details\}|:\s*\(\s*details\s*\)|\n\s+details\n",
+        card_src[collapsed_body_idx:],
+    )
+    assert details_match is not None
+    details_idx = collapsed_body_idx + details_match.start()
     non_decider_row_idx = card_src.index("{!done && !decides && (", details_idx)
     decider_row_idx = card_src.index("{!done && decides && (", non_decider_row_idx)
     assert collapse_btn_idx < checkbox_idx < collapsed_body_idx < details_idx

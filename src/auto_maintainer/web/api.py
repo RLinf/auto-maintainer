@@ -147,6 +147,9 @@ from ..domain.snapshot import (
     PrTimelineEntry,
     ReviewEventState,
     StarHistoryRaw,
+    comment_excerpt,
+    comment_url,
+    find_thread_comment,
 )
 from ..playbooks.base import author_is_team
 from ..playbooks.ci_automation import load_prior_failure
@@ -827,6 +830,66 @@ async def _can_push(service: Service, user: User, record: ActionRecord) -> bool 
     if pr.head_repo in (None, "", action.repo):
         return True
     return pr.maintainer_can_modify
+
+
+async def _thread_context(
+    service: Service,
+    record: ActionRecord,
+    snapshots: dict[tuple[str, int], PrSnapshot | None],
+) -> dict[str, Any]:
+    """Identifying context of the review comment a ``thread.reply`` targets.
+
+    Reads the stored PR snapshot (cached per ``(repo, number)`` within a request) so
+    existing proposals drafted without display metadata still show file, line, author,
+    excerpt, and link; falls back to fields stored on the payload when the snapshot
+    does not carry that thread.
+    """
+    action = record.action
+    payload = action.payload
+    raw_id = payload.get("comment_id")
+    comment_id = (
+        raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
+    )
+    path = payload.get("path") if isinstance(payload.get("path"), str) else None
+    raw_line = payload.get("line")
+    line = (
+        raw_line
+        if isinstance(raw_line, int) and not isinstance(raw_line, bool)
+        else None
+    )
+    author = payload.get("author") if isinstance(payload.get("author"), str) else None
+    excerpt = (
+        payload.get("excerpt") if isinstance(payload.get("excerpt"), str) else None
+    )
+    url = payload.get("url") if isinstance(payload.get("url"), str) else None
+
+    if action.number is not None and comment_id is not None:
+        key = (action.repo, action.number)
+        if key not in snapshots:
+            snapshots[key] = await service.store.get_snapshot(
+                action.repo, action.number
+            )
+        pr = snapshots[key]
+        if pr is not None:
+            match = find_thread_comment(pr, comment_id)
+            if match is not None:
+                thread, comment = match
+                path = thread.path or path
+                line = thread.line if thread.line is not None else line
+                author = comment.author or author
+                excerpt = comment_excerpt(comment.body) or excerpt
+                url = comment_url(pr, comment.id) or url
+            elif not url:
+                url = comment_url(pr, comment_id) or None
+
+    return {
+        "comment_id": comment_id,
+        "path": path or None,
+        "line": line,
+        "author": author or None,
+        "excerpt": excerpt or None,
+        "url": url or None,
+    }
 
 
 async def approvals_view(
@@ -4238,6 +4301,7 @@ def build_router() -> APIRouter:
 
         # The PRs the user owns, per repository: they change others' drafts there.
         owned: dict[str, set[int]] = {}
+        snapshots: dict[tuple[str, int], PrSnapshot | None] = {}
         me = user.login.lower()
         out = []
         for p in await service.store.list_proposals(state, repo):
@@ -4305,6 +4369,10 @@ def build_router() -> APIRouter:
                     "public_language": pub_langs[p.repo],
                     "can_push": await _can_push(service, user, record)
                     if record is not None and record.action.kind == ActionKind.PR_FIX
+                    else None,
+                    "thread": await _thread_context(service, record, snapshots)
+                    if record is not None
+                    and record.action.kind == ActionKind.THREAD_REPLY
                     else None,
                 }
             )

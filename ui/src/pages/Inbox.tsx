@@ -13,6 +13,7 @@ import { BulkBar, ListToolbar, useList } from "../list";
 import { watchAction } from "../events";
 import { actionTitle, kindLabel, ProposalCard, PROPOSAL_KEYS } from "../proposal";
 import { collapseProposals, expandProposals, proposalCollapseState, toggleProposalCollapsed } from "../proposalCollapse";
+import { threadReplySearchText } from "../proposalThread";
 import { Skeleton, Tabs, useTab, useToast } from "../ui";
 
 export { useProposals } from "../data";
@@ -42,7 +43,7 @@ export default function InboxPage({ me }: { me: Me }) {
     rows: source,
     key: (p) => p.id,
     search: (p) =>
-      `${p.repo} ${p.action?.action.kind ?? ""} ${kindLabel(p.action?.action.kind ?? "")} ${p.action?.action.rationale ?? ""} #${p.action?.action.number ?? ""} ${String(p.action?.action.payload.body ?? "")} ${p.action?.error ?? ""}`,
+      `${p.repo} ${p.action?.action.kind ?? ""} ${kindLabel(p.action?.action.kind ?? "")} ${p.action?.action.rationale ?? ""} #${p.action?.action.number ?? ""} ${String(p.action?.action.payload.body ?? "")} ${threadReplySearchText(p)} ${p.action?.error ?? ""}`,
     facets: [
       { id: "repo", label: t("Repository"), values: (p) => p.repo },
       { id: "by", label: t("Asked by"), values: askedBy },

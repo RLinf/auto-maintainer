@@ -18,6 +18,7 @@ import { fixableFindings } from "./prActions";
 import { Icon } from "./icons";
 import { Markdown } from "./markdown";
 import { openJob } from "./openJob";
+import { threadReplyContext } from "./proposalThread";
 import { MenuItem, Popover, useToast } from "./ui";
 import {
   detectTextLanguage,
@@ -238,6 +239,8 @@ export function ProposalCard({
   const isDraftPr = isFix && payload.draft === true;
   // A PR's or issue's new title and description are set only by a person, as themselves.
   const isEdit = kind === "pr.edit" || kind === "issue.edit";
+  const threadCtx = threadReplyContext(proposal);
+  const hasThreadDetails = !!threadCtx && Boolean(threadCtx.location || threadCtx.author || threadCtx.commentId != null || threadCtx.url || threadCtx.excerpt);
   // A fork's held workflows are approved only by a person too, as themselves.
   const onlyAsMe = isEdit || kind === "ci.approve_run";
   // A fix, or a merge of the base branch, goes onto the PR's branch or as a PR into
@@ -484,6 +487,10 @@ export function ProposalCard({
         )}
         {onSelect && !done && decides && <input type="checkbox" aria-label={`Select ${kindLabel(kind)}`} checked={!!selected} onChange={onSelect} />}
         <strong>{isNewPr ? (isDraftPr ? t("Open a draft PR") : t("Open a PR")) : t(kindLabel(kind))}</strong>
+        {threadCtx?.finding && <span className="pill status-info">{threadCtx.finding}</span>}
+        {collapsed && threadCtx && (threadCtx.location || threadCtx.commentId != null) && (
+          <code className="small muted">{threadCtx.location || `#${threadCtx.commentId}`}</code>
+        )}
         {action.number != null && (
           <Link
             to={
@@ -509,6 +516,24 @@ export function ProposalCard({
       {!collapsed && (
         <>
           {action.rationale && <div className="small muted">{action.rationale}</div>}
+          {hasThreadDetails && threadCtx && (
+            <div className="thread-reply-context">
+              <div className="row small muted" style={{ gap: 6 }}>
+                <span>{t("Replying to")}</span>
+                {threadCtx.location && <code>{threadCtx.location}</code>}
+                {threadCtx.author && <span>@{threadCtx.author}</span>}
+                {threadCtx.url ? (
+                  <a href={threadCtx.url} target="_blank" rel="noreferrer" className="row" style={{ gap: 3 }}>
+                    {threadCtx.commentId != null ? `${t("Comment")} #${threadCtx.commentId}` : t("Original comment")}
+                    <Icon name="external" size={12} />
+                  </a>
+                ) : (
+                  threadCtx.commentId != null && <span className="mono">#{threadCtx.commentId}</span>
+                )}
+              </div>
+              {threadCtx.excerpt && <Markdown text={threadCtx.excerpt} className="thread-reply-excerpt" />}
+            </div>
+          )}
           {proposal.state === "failed" && record?.error && (
             <div className="small" style={{ color: "var(--bad)" }}>
               {record.error}

@@ -37,7 +37,7 @@ from pydantic import BaseModel, Field
 
 from .ids import same_commit
 from .records import PrAssignee
-from .snapshot import PrSnapshot, ReviewEventState, ReviewThread
+from .snapshot import PrSnapshot, ReviewEventState, ReviewThread, comment_url
 
 SAME_REVIEW_SECONDS = 120
 """A thread whose first comment is this close before a review belongs to it: GitHub
@@ -186,11 +186,6 @@ def _opened_at(thread: ReviewThread) -> datetime | None:
     return thread.comments[0].created_at if thread.comments else None
 
 
-def _comment_url(pr: PrSnapshot, comment_id: int) -> str:
-    anchor = "note_" if "/-/merge_requests/" in pr.url else "discussion_r"
-    return f"{pr.url}#{anchor}{comment_id}" if pr.url else ""
-
-
 def review_progress(
     pr: PrSnapshot,
     assignees: list[PrAssignee] | None = None,
@@ -249,7 +244,7 @@ def review_progress(
                 thread_id=thread.id,
                 path=thread.path,
                 line=thread.line,
-                url=_comment_url(pr, first.id) if first else "",
+                url=comment_url(pr, first.id) if first else "",
                 excerpt=(first.body.strip().splitlines() or [""])[0][:160]
                 if first
                 else "",

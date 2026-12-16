@@ -444,3 +444,32 @@ class RunnerInfo(_Model):
 class CommentRef(_Model):
     id: int
     url: str = ""
+
+
+def comment_url(pr: PrSnapshot, comment_id: int) -> str:
+    """Direct forge URL for review comment ``comment_id`` on ``pr``, or ``""``."""
+    anchor = "note_" if "/-/merge_requests/" in pr.url else "discussion_r"
+    return f"{pr.url}#{anchor}{comment_id}" if pr.url else ""
+
+
+def comment_excerpt(body: str, limit: int = 200) -> str:
+    """First meaningful line of a review comment, truncated to ``limit`` characters."""
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line or (line.startswith("<!--") and line.endswith("-->")):
+            continue
+        if len(line) <= limit:
+            return line
+        return f"{line[: limit - 1].rstrip()}…"
+    return ""
+
+
+def find_thread_comment(
+    pr: PrSnapshot, comment_id: int
+) -> tuple[ReviewThread, ThreadComment] | None:
+    """Return the review thread and comment matching ``comment_id`` in ``pr``."""
+    for thread in pr.threads:
+        for comment in thread.comments:
+            if comment.id == comment_id:
+                return thread, comment
+    return None

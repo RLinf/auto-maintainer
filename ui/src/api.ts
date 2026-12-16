@@ -1161,6 +1161,15 @@ export interface ActionRecord {
   updated_at: string;
 }
 
+export interface ProposalThreadContext {
+  comment_id?: number | null;
+  path?: string | null;
+  line?: number | null;
+  author?: string | null;
+  excerpt?: string | null;
+  url?: string | null;
+}
+
 export interface ProposalWithAction extends Proposal {
   action: ActionRecord | null;
   /** Who asked for the action: the reviewer a draft is for, or the person whose request made it. */
@@ -1175,6 +1184,8 @@ export interface ProposalWithAction extends Proposal {
   public_language?: string;
   /** For a fix or merge: whether the viewer may push to the PR's branch (``null``: unknown). */
   can_push?: boolean | null;
+  /** For a thread reply: identifying context of the review comment being replied to. */
+  thread?: ProposalThreadContext | null;
 }
 
 export interface Evaluation {
