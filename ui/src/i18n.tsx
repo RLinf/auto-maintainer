@@ -4125,6 +4125,15 @@ const zh: Record<string, string> = {
   "Approve fix PR": "审批修复 PR",
   "No checks": "暂无检查",
   "failing": "失败",
+  "Reply in threads": "批量回复讨论",
+  "Select all thread replies": "全选所有讨论回复",
+  "Select thread reply": "选择此讨论回复",
+  "Posting…": "发布中…",
+  "thread reply approved": "条讨论回复已批准",
+  "thread replies approved": "条讨论回复已批准",
+  "thread reply rejected": "条讨论回复已拒绝",
+  "thread replies rejected": "条讨论回复已拒绝",
+  "Some thread replies failed": "部分讨论回复失败",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

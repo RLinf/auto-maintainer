@@ -15,7 +15,8 @@ import { useT } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { Markdown } from "./markdown";
 import { openJob } from "./openJob";
-import { ProposalCard } from "./proposal";
+import { ProposalCard, ThreadReplyBatchCard } from "./proposal";
+import { groupThreadReplyProposals } from "./proposalThread";
 import { QuestionCard } from "./pages/Questions";
 import { ReviewTalk } from "./reviewTalk";
 import { Skeleton, useFollowBottom, useToast } from "./ui";
@@ -536,9 +537,18 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
             {produced.length > 0 && (
               <section className="stack" style={{ gap: 8 }}>
                 <span className="kind-chip">{t("Waiting for your decision")}</span>
-                {produced.map((p) => (
-                  <ProposalCard key={p.id} proposal={p} />
-                ))}
+                {groupThreadReplyProposals(produced).map((entry) =>
+                  entry.kind === "thread_reply_batch" ? (
+                    <ThreadReplyBatchCard
+                      key={entry.key}
+                      proposals={entry.proposals}
+                      repo={entry.repo}
+                      number={entry.number}
+                    />
+                  ) : (
+                    <ProposalCard key={entry.proposal.id} proposal={entry.proposal} />
+                  ),
+                )}
               </section>
             )}
             {failedProduced.length > 0 && (
@@ -1058,9 +1068,18 @@ export function PrWork({ repo, number, me }: { repo: string; number: number; me:
       {drafts.length > 0 && (
         <div className="stack" style={{ gap: 10, marginTop: jobs.length ? 12 : 0 }}>
           <span className="kind-chip">{t("Waiting for a decision")}</span>
-          {drafts.map((p) => (
-            <ProposalCard key={p.id} proposal={p} compact />
-          ))}
+          {groupThreadReplyProposals(drafts).map((entry) =>
+            entry.kind === "thread_reply_batch" ? (
+              <ThreadReplyBatchCard
+                key={entry.key}
+                proposals={entry.proposals}
+                repo={entry.repo}
+                number={entry.number}
+              />
+            ) : (
+              <ProposalCard key={entry.proposal.id} proposal={entry.proposal} compact />
+            ),
+          )}
         </div>
       )}
       {failedDrafts.length > 0 && (

@@ -11,9 +11,9 @@ import { useT } from "../i18n";
 import { Icon } from "../icons";
 import { BulkBar, ListToolbar, useList } from "../list";
 import { watchAction } from "../events";
-import { actionTitle, kindLabel, ProposalCard, PROPOSAL_KEYS } from "../proposal";
+import { actionTitle, kindLabel, ProposalCard, PROPOSAL_KEYS, ThreadReplyBatchCard } from "../proposal";
 import { collapseProposals, expandProposals, proposalCollapseState, toggleProposalCollapsed } from "../proposalCollapse";
-import { threadReplySearchText } from "../proposalThread";
+import { groupThreadReplyProposals, threadReplySearchText } from "../proposalThread";
 import { Skeleton, Tabs, useTab, useToast } from "../ui";
 
 export { useProposals } from "../data";
@@ -144,16 +144,34 @@ export default function InboxPage({ me }: { me: Me }) {
                   )}
                 </div>
               )}
-              {items.map((p) => (
-                <ProposalCard
-                  key={p.id}
-                  proposal={p}
-                  selected={tab === "failed" ? false : list.isSelected(p)}
-                  onSelect={tab === "failed" ? undefined : () => list.toggle(p)}
-                  collapsed={collapsed.has(p.id)}
-                  onToggleCollapse={() => setCollapsed((c) => toggleProposalCollapsed(c, p.id))}
-                />
-              ))}
+              {groupThreadReplyProposals(items).map((entry) => {
+                if (entry.kind === "thread_reply_batch") {
+                  const batchCollapsed = entry.proposals.every((p) => collapsed.has(p.id));
+                  return (
+                    <ThreadReplyBatchCard
+                      key={entry.key}
+                      proposals={entry.proposals}
+                      repo={entry.repo}
+                      number={entry.number}
+                      collapsed={batchCollapsed}
+                      onToggleCollapse={() =>
+                        setCollapsed((c) => (batchCollapsed ? expandProposals(c, entry.proposals) : collapseProposals(c, entry.proposals)))
+                      }
+                    />
+                  );
+                }
+                const p = entry.proposal;
+                return (
+                  <ProposalCard
+                    key={p.id}
+                    proposal={p}
+                    selected={tab === "failed" ? false : list.isSelected(p)}
+                    onSelect={tab === "failed" ? undefined : () => list.toggle(p)}
+                    collapsed={collapsed.has(p.id)}
+                    onToggleCollapse={() => setCollapsed((c) => toggleProposalCollapsed(c, p.id))}
+                  />
+                );
+              })}
             </Fragment>
           ))}
           {!list.grouped && list.pages > 1 && (

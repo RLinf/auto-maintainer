@@ -535,13 +535,17 @@ export function issuePath(repo: string, number: number | null | undefined): stri
 export function RejectButton({
   onReject,
   busy,
+  disabled,
   label = "Reject",
+  suffix = "",
   size,
   quiet,
 }: {
   onReject: (reason: string) => void;
   busy?: boolean;
+  disabled?: boolean;
   label?: string;
+  suffix?: string;
   size?: "sm";
   /** A plain text button, for cards whose main action is something else. */
   quiet?: boolean;
@@ -551,8 +555,9 @@ export function RejectButton({
   const [reason, setReason] = useState("");
   if (!open) {
     return (
-      <button className={`${quiet ? "ghost danger-text" : "danger"} ${size ?? ""}`} onClick={() => setOpen(true)}>
+      <button className={`${quiet ? "ghost danger-text" : "danger"} ${size ?? ""}`} disabled={disabled || busy} onClick={() => setOpen(true)}>
         {t(label)}
+        {suffix}
       </button>
     );
   }
@@ -565,8 +570,9 @@ export function RejectButton({
       }}
     >
       <input autoFocus value={reason} onChange={(e) => setReason(e.target.value)} placeholder={t("Reason (optional)")} className="grow-input" style={size ? { height: 28 } : undefined} />
-      <button className={`danger solid ${size ?? ""}`} disabled={busy}>
+      <button className={`danger solid ${size ?? ""}`} disabled={disabled || busy}>
         {t(label)}
+        {suffix}
       </button>
       <button type="button" className={`ghost ${size ?? ""}`} onClick={() => setOpen(false)}>
         {t("Cancel")}

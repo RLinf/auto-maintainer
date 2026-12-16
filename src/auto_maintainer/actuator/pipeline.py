@@ -571,6 +571,7 @@ class ActionPipeline:
             if post_as != login or action.kind not in (
                 ActionKind.REVIEW_POST,
                 ActionKind.REVIEW_UPDATE,
+                ActionKind.THREAD_REPLY,
                 ActionKind.PR_FIX,
                 ActionKind.PR_UPDATE_BRANCH,
                 ActionKind.PR_APPROVE,
@@ -583,10 +584,10 @@ class ActionPipeline:
                 ActionKind.THREAD_RESOLVE,
             ):
                 raise ApprovalError(
-                    "only a review draft, a review's revision, a fix, a branch "
-                    "update, an approval, a merge, an edit of the PR or issue, an "
-                    "issue comment or label, or resolving a review thread can be "
-                    "done as its approver"
+                    "only a review draft, a review's revision, a thread reply, a fix, "
+                    "a branch update, an approval, a merge, an edit of the PR or "
+                    "issue, an issue comment or label, or resolving a review thread "
+                    "can be done as its approver"
                 )
             record.post_as = post_as
         elif action.kind == ActionKind.PR_FIX:
