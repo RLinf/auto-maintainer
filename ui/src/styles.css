@@ -700,6 +700,9 @@ details > summary { cursor: pointer; color: var(--text-2); }
 
 .proposal { border: 1px solid var(--border); border-radius: var(--r); padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; background: var(--surface); }
 .inline-comment { border-left: 3px solid var(--border-strong); padding-left: 10px; }
+.thread-reply-context { border-left: 3px solid var(--border-strong); padding: 6px 10px; border-radius: 0 var(--r) var(--r) 0; background: var(--surface-2); display: flex; flex-direction: column; gap: 4px; }
+.thread-reply-excerpt { font-size: 13px; color: var(--text-2); }
+.thread-reply-excerpt p:last-child { margin-bottom: 0; }
 .checklist { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
 .checklist li { display: flex; gap: 8px; align-items: flex-start; }
 .check-ok { color: var(--ok); } .check-bad { color: var(--bad); } .check-wait { color: var(--warn); }

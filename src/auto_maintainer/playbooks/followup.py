@@ -39,7 +39,14 @@ from ..domain.review import (
     classify_review_state,
     render_followup,
 )
-from ..domain.snapshot import PrSnapshot, PrState
+from ..domain.snapshot import (
+    PrSnapshot,
+    PrState,
+    ReviewThread,
+    ThreadComment,
+    comment_excerpt,
+    comment_url,
+)
 from .base import (
     PR_EVENTS,
     Playbook,
@@ -311,15 +318,21 @@ class Followup(Playbook):
         for status in result.statuses:
             if status.status != "resolved":
                 continue
-            comment_id = self._thread_for(ctx, pr, status.id)
-            if comment_id:
+            target = self._thread_for(ctx, pr, status.id)
+            if target is not None:
+                thread, first = target
                 actions.append(
                     make_action(
                         ActionKind.THREAD_REPLY,
                         pr.repo,
                         ThreadReplyPayload(
-                            comment_id=comment_id,
+                            comment_id=first.id,
                             body=f"Resolved in `{short_sha(status.fixed_in or pr.head_sha)}`.",
+                            path=thread.path,
+                            line=thread.line,
+                            author=first.author or None,
+                            excerpt=comment_excerpt(first.body) or None,
+                            url=comment_url(pr, first.id) or None,
                         ),
                         number=pr.number,
                         head_sha=pr.head_sha,
@@ -493,7 +506,7 @@ class Followup(Playbook):
 
     def _thread_for(
         self, ctx: PlaybookContext, pr: PrSnapshot, finding_id: str
-    ) -> int | None:
+    ) -> tuple[ReviewThread, ThreadComment] | None:
         ids = {i.lower() for i in ctx.identities()}
         for thread in pr.threads:
             if thread.is_resolved or not thread.comments:
@@ -507,5 +520,5 @@ class Followup(Playbook):
                     for c in thread.comments[1:]
                 )
                 if not already and not same_commit(first.commit_sha, pr.head_sha):
-                    return first.id
+                    return thread, first
         return None

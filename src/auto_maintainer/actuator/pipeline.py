@@ -682,6 +682,10 @@ class ActionPipeline:
             # Which review is edited, and by whom, stay as drafted; the text changes.
             for key in ("target", "target_id", "kind", "revises", "author"):
                 new_payload[key] = action.payload.get(key, new_payload[key])
+        elif action.kind == ActionKind.THREAD_REPLY:
+            # Which review comment is replied to, and its context, stay as drafted.
+            for key in ("comment_id", "path", "line", "author", "excerpt", "url"):
+                new_payload[key] = action.payload.get(key, new_payload[key])
         new_head = (
             head_sha
             if head_sha

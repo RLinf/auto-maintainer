@@ -309,6 +309,16 @@ class ThreadReplyPayload(_Payload):
     comment_id: int
     body: str
     post_language: str | None = None
+    path: str | None = None
+    """File path of the review thread being replied to, for dashboard display."""
+    line: int | None = None
+    """Line number of the review thread being replied to, for dashboard display."""
+    author: str | None = None
+    """Author of the original review comment, for dashboard display."""
+    excerpt: str | None = None
+    """Short excerpt of the original review comment, for dashboard display."""
+    url: str | None = None
+    """Direct forge URL of the original review comment, for dashboard display."""
 
 
 class ThreadResolvePayload(BaseModel):

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from auto_maintainer.domain.actions import ActionStatus, ProposalState
+from auto_maintainer.domain.actions import ActionKind, ActionStatus, ProposalState
 from auto_maintainer.domain.agents import AgentTask
 from auto_maintainer.domain.events import EventKind
 from auto_maintainer.domain.markers import parse_markers
@@ -230,6 +230,16 @@ async def test_followup_after_new_commits(harness: Harness) -> None:
     assert "All earlier review comments are resolved" in reviews[1]["body"]
     replies = harness.forge.writes_of("reply_to_review_comment")
     assert replies and "Resolved in `bbbbbbb`" in replies[0]["body"]
+    reply_actions = await harness.store.list_actions(
+        repo="acme/widget", number=42, kinds=[ActionKind.THREAD_REPLY]
+    )
+    assert len(reply_actions) == 1
+    reply_payload = reply_actions[0].action.payload
+    assert reply_payload["path"] == "src/loader.py"
+    assert reply_payload["line"] == 12
+    assert reply_payload["author"] == "auto-maintainer[bot]"
+    assert "Off-by-one" in (reply_payload["excerpt"] or "")
+    assert reply_payload["url"].endswith(f"#discussion_r{reply_payload['comment_id']}")
 
 
 async def test_asked_about_flaky_ci_the_doctor_reruns_it(harness: Harness) -> None:

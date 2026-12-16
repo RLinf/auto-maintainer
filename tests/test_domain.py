@@ -1199,3 +1199,46 @@ def test_an_approved_profile_from_before_keeps_resolving_conflicts_off() -> None
     assert not RepoProfile(repo="acme/widget").merge.schedule.resolve.enabled
     defaults, _, _ = load_defaults()
     assert defaults["merge"]["schedule"]["resolve"]["enabled"] is True
+
+
+def test_thread_comment_helpers() -> None:
+    from auto_maintainer.domain.snapshot import (
+        comment_excerpt,
+        comment_url,
+        find_thread_comment,
+    )
+
+    gh = make_pr(
+        url="https://github.com/acme/widget/pull/42",
+        threads=[
+            ReviewThread(
+                id="t1",
+                path="src/a.py",
+                line=15,
+                comments=[
+                    ThreadComment(id=101, author="bot", body="**F1 · major: bug**"),
+                    ThreadComment(id=102, author="alice", body="Fixed."),
+                ],
+            )
+        ],
+    )
+    gl = make_pr(url="https://gitlab.example.com/acme/widget/-/merge_requests/42")
+    assert (
+        comment_url(gh, 101) == "https://github.com/acme/widget/pull/42#discussion_r101"
+    )
+    assert (
+        comment_url(gl, 101)
+        == "https://gitlab.example.com/acme/widget/-/merge_requests/42#note_101"
+    )
+    assert comment_url(make_pr(url=""), 101) == ""
+
+    assert (
+        comment_excerpt("<!-- am:review -->\n\n  First line  \nSecond") == "First line"
+    )
+    assert comment_excerpt("   \n\n") == ""
+    assert comment_excerpt("a" * 30, limit=10) == "aaaaaaaaa…"
+
+    found = find_thread_comment(gh, 102)
+    assert found is not None
+    assert found[0].id == "t1" and found[1].author == "alice"
+    assert find_thread_comment(gh, 999) is None

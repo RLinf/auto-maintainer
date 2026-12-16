@@ -899,3 +899,139 @@ async def test_the_pr_page_gets_its_timeline_without_the_actions_payloads(
         3,
         "use a set",
     )
+
+
+async def test_thread_reply_proposals_include_target_thread_context(demo) -> None:
+    from auto_maintainer.domain.actions import (
+        ActionKind,
+        Proposal,
+        ThreadReplyPayload,
+        make_action,
+    )
+    from auto_maintainer.domain.records import ActionRecord
+    from auto_maintainer.domain.snapshot import ReviewThread, ThreadComment
+
+    h, app = demo
+    pr = await h.store.get_snapshot("acme/widget", 42)
+    assert pr is not None
+    pr_with_threads = pr.model_copy(
+        update={
+            "url": "https://github.com/acme/widget/pull/42",
+            "threads": [
+                ReviewThread(
+                    id="thr_1",
+                    path="src/runner.py",
+                    line=42,
+                    comments=[
+                        ThreadComment(
+                            id=4732244491,
+                            author="auto-maintainer",
+                            body="**F1 · major · correctness: Missing lock**\n\nGuard shared state.",
+                        )
+                    ],
+                ),
+                ReviewThread(
+                    id="thr_5",
+                    path="src/worker.py",
+                    line=108,
+                    comments=[
+                        ThreadComment(
+                            id=4732244498,
+                            author="auto-maintainer",
+                            body="<!-- am:review -->\n\n**F5 · minor · cleanup: Unused helper**",
+                        )
+                    ],
+                ),
+            ],
+        }
+    )
+    await h.store.save_snapshot(pr_with_threads)
+
+    # Legacy payloads (comment_id + body only) are enriched from the stored PR snapshot,
+    # and a proposal whose thread is missing from the snapshot falls back to payload fields.
+    cases = [
+        (
+            "F1",
+            ThreadReplyPayload(comment_id=4732244491, body="Resolved in `83e14d8`."),
+        ),
+        (
+            "F5",
+            ThreadReplyPayload(comment_id=4732244498, body="Resolved in `83e14d8`."),
+        ),
+        (
+            "F6",
+            ThreadReplyPayload(
+                comment_id=4732244500,
+                body="Resolved in `83e14d8`.",
+                path="src/config.py",
+                line=19,
+                author="maria",
+                excerpt="Validate timeout",
+            ),
+        ),
+    ]
+    proposal_ids: dict[str, str] = {}
+    for disc, payload in cases:
+        action = make_action(
+            ActionKind.THREAD_REPLY,
+            "acme/widget",
+            payload,
+            number=42,
+            head_sha="83e14d8" + "0" * 33,
+            discriminator=disc,
+            draft_for="maria",
+        )
+        prop = Proposal(action_id=action.id, repo=action.repo, requested_by="maria")
+        await h.store.add_action(ActionRecord(action=action, status="proposed"))
+        await h.store.add_proposal(prop)
+        proposal_ids[disc] = prop.id
+
+    async with _client(app, "maria") as maria:
+        rows = {p["id"]: p for p in (await maria.get("/api/proposals")).json()}
+
+        f1 = rows[proposal_ids["F1"]]["thread"]
+        assert f1 == {
+            "comment_id": 4732244491,
+            "path": "src/runner.py",
+            "line": 42,
+            "author": "auto-maintainer",
+            "excerpt": "**F1 · major · correctness: Missing lock**",
+            "url": "https://github.com/acme/widget/pull/42#discussion_r4732244491",
+        }
+        f5 = rows[proposal_ids["F5"]]["thread"]
+        assert f5 == {
+            "comment_id": 4732244498,
+            "path": "src/worker.py",
+            "line": 108,
+            "author": "auto-maintainer",
+            "excerpt": "**F5 · minor · cleanup: Unused helper**",
+            "url": "https://github.com/acme/widget/pull/42#discussion_r4732244498",
+        }
+        f6 = rows[proposal_ids["F6"]]["thread"]
+        assert f6 == {
+            "comment_id": 4732244500,
+            "path": "src/config.py",
+            "line": 19,
+            "author": "maria",
+            "excerpt": "Validate timeout",
+            "url": "https://github.com/acme/widget/pull/42#discussion_r4732244500",
+        }
+
+        # Editing the reply body keeps the target comment_id and context intact.
+        edited = await maria.post(
+            f"/api/proposals/{proposal_ids['F6']}/edit",
+            json={
+                "payload": {
+                    "comment_id": 1,
+                    "body": "Fixed in `83e14d8`.",
+                    "path": "wrong.py",
+                }
+            },
+        )
+        assert edited.status_code == 200, edited.text
+        after = {p["id"]: p for p in (await maria.get("/api/proposals")).json()}[
+            proposal_ids["F6"]
+        ]
+        assert after["action"]["action"]["payload"]["body"] == "Fixed in `83e14d8`."
+        assert after["action"]["action"]["payload"]["comment_id"] == 4732244500
+        assert after["action"]["action"]["payload"]["path"] == "src/config.py"
