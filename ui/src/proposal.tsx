@@ -18,7 +18,13 @@ import { fixableFindings } from "./prActions";
 import { Icon } from "./icons";
 import { Markdown } from "./markdown";
 import { openJob } from "./openJob";
-import { threadReplyContext } from "./proposalThread";
+import {
+  isDecidableThreadReply,
+  selectedThreadReplyIds,
+  threadReplyContext,
+  toggleAllThreadReplies,
+  toggleThreadReplySelected,
+} from "./proposalThread";
 import { MenuItem, Popover, useToast } from "./ui";
 import {
   detectTextLanguage,
@@ -33,7 +39,7 @@ import { ConnectGitHub } from "./connectGitHub";
 export const PROPOSAL_KEYS = [["proposals"], ["service"], ["pr"], ["prs"], ["issue"], ["issues"], ["repos"], ["audit"], ["work"], ["job"]];
 
 /** Kinds a maintainer may approve as themselves, with their own GitHub account. */
-const AS_ME = new Set(["review.post", "pr.fix", "issue.comment", "issue.label", "issue.edit"]);
+const AS_ME = new Set(["review.post", "thread.reply", "pr.fix", "issue.comment", "issue.label", "issue.edit"]);
 
 /** Kinds whose prose can be displayed in the user's language and posted in an independent language. */
 const TRANSLATABLE_BODY = new Set([
@@ -425,7 +431,7 @@ export function ProposalCard({
         : t("Push the fix")
       : kind === "lab.reproduce"
         ? `${t("Run on")} ${str(payload.lab)}`
-        : kind === "review.post" || kind === "issue.comment"
+        : kind === "review.post" || kind === "issue.comment" || kind === "thread.reply"
           ? postAsMe
             ? t("Post as me")
             : t("Post")
@@ -625,7 +631,7 @@ export function ProposalCard({
                   ? `${approveLabel} (${t("edited")})`
                   : approveLabel}
             </button>
-            {canAsMe && kind === "review.post" && (
+            {canAsMe && (kind === "review.post" || kind === "thread.reply") && (
               <Popover
                 align="left"
                 label={t("Post as")}
@@ -1706,6 +1712,556 @@ export function FinalOutput({ jobId }: { jobId: string | null | undefined }) {
         {t("The agent's final output")}
       </button>
       {open && <FinalText text={text} />}
+    </div>
+  );
+}
+
+/** One pending ``thread.reply`` item inside ``ThreadReplyBatchCard``: checkbox, target
+ *  thread context (finding, file/line, author, link, excerpt), reply preview or inline
+ *  editor, and per-item save/discard controls. */
+function ThreadReplyBatchItem({
+  proposal,
+  checked,
+  decidable,
+  busy,
+  editing,
+  draftBody,
+  postLang,
+  repoPubLang,
+  itemError,
+  onToggle,
+  onStartEdit,
+  onChangeDraft,
+  onDiscardEdit,
+  onSaved,
+}: {
+  proposal: ProposalWithAction;
+  checked: boolean;
+  decidable: boolean;
+  busy: boolean;
+  editing: boolean;
+  draftBody: string;
+  postLang: PostLanguageChoice;
+  repoPubLang: "en" | "zh";
+  itemError?: unknown;
+  onToggle: () => void;
+  onStartEdit: (initialBody: string) => void;
+  onChangeDraft: (body: string) => void;
+  onDiscardEdit: () => void;
+  onSaved: () => void;
+}) {
+  const t = useT();
+  const me = useMe().data;
+  const action = proposal.action?.action;
+  const payload = (action?.payload ?? {}) as Record<string, unknown>;
+  const savedBody = str(payload.body);
+  const [raw, setRaw] = useState(false);
+  const ctx = threadReplyContext(proposal);
+  const edits = proposal.can_edit ?? decidable;
+  const requester = proposal.requester ?? proposal.requested_by;
+  const effectivePostLang: "en" | "zh" = postLang === "repo" ? repoPubLang : postLang;
+  const isTranslatable = typeof payload.body === "string" && savedBody.trim().length > 0;
+  const tr = useAutoTranslateAction({
+    actionId: action?.id ?? "",
+    body: savedBody,
+    enabled: isTranslatable && !editing && !raw,
+  });
+  const displayBody = tr.showingTranslation && tr.translatedBody !== null ? tr.translatedBody : savedBody;
+  const save = useAct(
+    () =>
+      api.post(`/api/proposals/${proposal.id}/edit`, {
+        payload: { ...payload, body: draftBody },
+      }),
+    PROPOSAL_KEYS,
+  );
+  const labelTarget = ctx?.finding || ctx?.location || (ctx?.commentId != null ? `#${ctx.commentId}` : proposal.id);
+
+  return (
+    <div className={`thread-reply-batch-item${decidable && !checked ? " unselected" : ""}`}>
+      <div className="row" style={{ gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        {decidable && (
+          <input
+            type="checkbox"
+            aria-label={`${t("Select thread reply")} ${labelTarget}`}
+            checked={checked}
+            disabled={busy}
+            onChange={onToggle}
+          />
+        )}
+        {ctx?.finding && <span className="pill status-info">{ctx.finding}</span>}
+        {ctx?.location && <code className="small">{ctx.location}</code>}
+        {ctx?.author && <span className="small muted">@{ctx.author}</span>}
+        {ctx?.url ? (
+          <a href={ctx.url} target="_blank" rel="noreferrer" className="row small muted" style={{ gap: 3 }}>
+            {ctx.commentId != null ? `${t("Comment")} #${ctx.commentId}` : t("Original comment")}
+            <Icon name="external" size={12} />
+          </a>
+        ) : (
+          ctx?.commentId != null && <span className="mono small muted">#{ctx.commentId}</span>
+        )}
+        {proposal.edited && !editing && <span className="small muted">({t("edited")})</span>}
+        <span className="row right" style={{ gap: 6 }}>
+          {!editing && typeof payload.body === "string" && (
+            <button type="button" className="ghost sm" onClick={() => setRaw(!raw)}>
+              {raw ? t("Show as it will look") : t("Show the Markdown")}
+            </button>
+          )}
+          {edits && editing && (
+            <button
+              type="button"
+              className="sm"
+              disabled={save.isPending || busy}
+              onClick={() => save.mutate(undefined, { onSuccess: onSaved })}
+            >
+              <Icon name="check" size={14} />
+              {save.isPending ? t("Saving…") : t("Save")}
+            </button>
+          )}
+          {edits && editing && isTranslatable && tr.translatedBody !== null && (
+            <button
+              type="button"
+              className="ghost sm"
+              title={t("Load the translated text into the editor; it will be translated into the chosen posting language when posted.")}
+              onClick={() => {
+                if (tr.translatedBody !== null) onChangeDraft(tr.translatedBody);
+              }}
+            >
+              <Icon name="globe" size={14} />
+              {t("Edit from translation")}
+            </button>
+          )}
+          {edits && (
+            <button
+              type="button"
+              className="ghost sm"
+              disabled={busy}
+              onClick={() => {
+                if (editing) {
+                  onDiscardEdit();
+                } else {
+                  setRaw(false);
+                  onStartEdit(savedBody);
+                }
+              }}
+            >
+              {editing ? t("Discard edits") : t("Edit")}
+            </button>
+          )}
+        </span>
+      </div>
+      {ctx?.excerpt && (
+        <div className="thread-reply-context">
+          <Markdown text={ctx.excerpt} className="thread-reply-excerpt" />
+        </div>
+      )}
+      {proposal.warnings.length > 0 && (
+        <ul className="small" style={{ margin: 0, paddingLeft: 18, color: "var(--warn)" }}>
+          {proposal.warnings.map((w) => (
+            <li key={w}>{w}</li>
+          ))}
+        </ul>
+      )}
+      {editing ? (
+        <textarea
+          className="prose editor"
+          value={draftBody}
+          onChange={(e) => onChangeDraft(e.target.value)}
+          rows={Math.max(4, Math.min(20, draftBody.split("\n").length + 2))}
+        />
+      ) : (
+        <>
+          {isTranslatable && !raw && (
+            <TranslationBar
+              tr={tr}
+              postLangNote={`${t("Posts in")}: ${
+                postLang === "repo"
+                  ? `${t("Repo public")} (${LANGUAGE_CODE_LABEL[repoPubLang]})`
+                  : LANGUAGE_NAME[effectivePostLang]
+              }`}
+            />
+          )}
+          {isTranslatable && !raw && tr.awaitingTranslation ? (
+            <TranslationPlaceholder tr={tr} />
+          ) : raw ? (
+            <pre className="pre">{savedBody}</pre>
+          ) : (
+            <Markdown text={displayBody} className="posted" />
+          )}
+        </>
+      )}
+      {!decidable && (
+        <span className="small muted">
+          {requester
+            ? `${t("A maintainer of the repository, or the person who asked for it, decides this:")} @${requester === me?.login ? t("you") : requester}.`
+            : t("A maintainer of the repository decides this.")}
+        </span>
+      )}
+      <ErrorBox error={save.error || itemError} />
+    </div>
+  );
+}
+
+/** Combined card for 2+ pending ``thread.reply`` proposals on the same PR: lists every
+ *  reply with its target thread context, default-checked selection, per-item editing,
+ *  and one-click batch Post (as me or as service) and Reject for selected items. */
+export function ThreadReplyBatchCard({
+  proposals,
+  repo,
+  number,
+  collapsed = false,
+  onToggleCollapse,
+}: {
+  proposals: ProposalWithAction[];
+  repo: string;
+  number: number;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
+}) {
+  const t = useT();
+  const toast = useToast();
+  const me = useMe().data;
+  const [unchecked, setUnchecked] = useState<Set<string>>(() => new Set());
+  const [asMe, setAsMe] = useState(readAsMe);
+  const [postLangOverride, setPostLangOverride] = useState<PostLanguageChoice | null>(null);
+  const [editingIds, setEditingIds] = useState<Set<string>>(() => new Set());
+  const [draftBodies, setDraftBodies] = useState<Record<string, string>>({});
+  const [itemErrors, setItemErrors] = useState<Record<string, unknown>>({});
+  const [batchError, setBatchError] = useState<unknown>(null);
+  const [rejectGen, setRejectGen] = useState(0);
+  const masterRef = useRef<HTMLInputElement>(null);
+
+  const decidable = useMemo(() => proposals.filter(isDecidableThreadReply), [proposals]);
+  const decidableIds = useMemo(() => decidable.map((p) => p.id), [decidable]);
+  const selectedIds = useMemo(() => selectedThreadReplyIds(proposals, unchecked), [proposals, unchecked]);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const allSelected = decidableIds.length > 0 && selectedIds.length === decidableIds.length;
+  const someSelected = selectedIds.length > 0 && selectedIds.length < decidableIds.length;
+
+  useEffect(() => {
+    if (masterRef.current) masterRef.current.indeterminate = someSelected;
+  }, [someSelected]);
+
+  const canAsMe = !!me?.can_post_as_me;
+  const postAsMe = canAsMe && asMe;
+  const repoPubLang: "en" | "zh" = (proposals[0]?.public_language ?? "en").toLowerCase().startsWith("zh") ? "zh" : "en";
+  const postLang: PostLanguageChoice = postLangOverride ?? me?.language_prefs?.post_language ?? "repo";
+  const effectivePostLang: "en" | "zh" = postLang === "repo" ? repoPubLang : postLang;
+
+  const hasUnsavedEdit = (p: ProposalWithAction): boolean => {
+    const orig = str(p.action?.action.payload.body);
+    return draftBodies[p.id] !== undefined && (editingIds.has(p.id) || draftBodies[p.id] !== orig);
+  };
+  const anyEdited = proposals.some((p) => selectedSet.has(p.id) && hasUnsavedEdit(p));
+  const willTranslateOnPost = useMemo(
+    () =>
+      proposals.some((p) => {
+        if (!selectedSet.has(p.id)) return false;
+        const orig = str(p.action?.action.payload.body);
+        const text = draftBodies[p.id] !== undefined && (editingIds.has(p.id) || draftBodies[p.id] !== orig) ? draftBodies[p.id] : orig;
+        return text.trim().length > 0 && detectTextLanguage(text) !== effectivePostLang;
+      }),
+    [proposals, selectedSet, draftBodies, editingIds, effectivePostLang],
+  );
+
+  const batchApprove = useAct(async (as?: boolean) => {
+    batchReject.reset();
+    const mine = as ?? postAsMe;
+    const chosen = proposals.filter((p) => selectedSet.has(p.id));
+    let succeeded = 0;
+    const failed: { id: string; error: unknown }[] = [];
+    const nextErrors: Record<string, unknown> = {};
+    for (const p of chosen) {
+      const payload = (p.action?.action.payload ?? {}) as Record<string, unknown>;
+      const edited = hasUnsavedEdit(p) ? { ...payload, body: draftBodies[p.id] } : undefined;
+      watchAction(p.action_id, actionTitle("thread.reply", number, t));
+      try {
+        await api.post(`/api/proposals/${p.id}/approve`, {
+          ...(edited ? { payload: edited } : {}),
+          ...(mine ? { as_me: true } : {}),
+          post_language: postLang,
+        });
+        succeeded += 1;
+        setEditingIds((prev) => {
+          if (!prev.has(p.id)) return prev;
+          const next = new Set(prev);
+          next.delete(p.id);
+          return next;
+        });
+        setDraftBodies((prev) => {
+          if (!(p.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[p.id];
+          return next;
+        });
+      } catch (e) {
+        unwatchAction(p.action_id);
+        failed.push({ id: p.id, error: e });
+        nextErrors[p.id] = e;
+      }
+    }
+    setItemErrors(nextErrors);
+    if (succeeded === 0 && failed.length > 0) {
+      setBatchError(failed[0].error);
+      throw failed[0].error;
+    }
+    setBatchError(failed.length > 0 ? failed[0].error : null);
+    return { succeeded, failed: failed.length };
+  }, PROPOSAL_KEYS);
+
+  const batchReject = useAct(async (reason: string) => {
+    batchApprove.reset();
+    const chosen = proposals.filter((p) => selectedSet.has(p.id));
+    let succeeded = 0;
+    const failed: { id: string; error: unknown }[] = [];
+    const nextErrors: Record<string, unknown> = {};
+    for (const p of chosen) {
+      try {
+        await api.post(`/api/proposals/${p.id}/reject`, { reason });
+        succeeded += 1;
+      } catch (e) {
+        failed.push({ id: p.id, error: e });
+        nextErrors[p.id] = e;
+      }
+    }
+    setItemErrors(nextErrors);
+    if (succeeded === 0 && failed.length > 0) {
+      setBatchError(failed[0].error);
+      throw failed[0].error;
+    }
+    setBatchError(failed.length > 0 ? failed[0].error : null);
+    return { succeeded, failed: failed.length };
+  }, PROPOSAL_KEYS);
+
+  const busy = batchApprove.isPending || batchReject.isPending;
+  const heads = new Set(proposals.map((p) => p.action?.action.head_sha ?? "").filter(Boolean));
+  const sharedHead = heads.size === 1 ? [...heads][0] : "";
+  const requesters = new Set(proposals.map((p) => p.requester ?? p.requested_by ?? "").filter(Boolean));
+  const sharedRequester = requesters.size === 1 ? [...requesters][0] : "";
+  const latestCreatedAt = proposals.reduce<string | null>(
+    (best, p) => (!best || (Date.parse(p.created_at) || 0) > (Date.parse(best) || 0) ? p.created_at : best),
+    null,
+  );
+  const findingsSummary = proposals
+    .map((p) => threadReplyContext(p)?.finding)
+    .filter((f): f is string => Boolean(f));
+  const approveBaseLabel = postAsMe ? t("Post as me") : t("Post");
+  const approveLabel = `${approveBaseLabel} (${selectedIds.length})`;
+
+  return (
+    <div className="proposal thread-reply-batch">
+      <div className="row">
+        {onToggleCollapse && (
+          <button
+            type="button"
+            className="ghost icon sm"
+            aria-expanded={!collapsed}
+            aria-label={collapsed ? t("Expand") : t("Collapse")}
+            title={collapsed ? t("Expand") : t("Collapse")}
+            onClick={onToggleCollapse}
+          >
+            <Icon name={collapsed ? "chevronRight" : "chevronDown"} size={14} />
+          </button>
+        )}
+        {decidableIds.length > 0 && (
+          <input
+            ref={masterRef}
+            type="checkbox"
+            aria-label={t("Select all thread replies")}
+            checked={allSelected}
+            disabled={busy}
+            onChange={() => setUnchecked((u) => toggleAllThreadReplies(u, decidableIds))}
+          />
+        )}
+        <strong>{t("Reply in threads")}</strong>
+        <span className="pill status-info">{proposals.length}</span>
+        {collapsed && findingsSummary.length > 0 && (
+          <span className="small muted">{findingsSummary.join(", ")}</span>
+        )}
+        <Link to={prPath(repo, number)} className="small">
+          {repo}#{number}
+        </Link>
+        {sharedHead && <span className="mono muted">{sharedHead.slice(0, 7)}</span>}
+        <Status value="pending" />
+        <span className="muted small right">
+          {sharedRequester ? `${t("requested by")} ${sharedRequester === me?.login ? t("you") : sharedRequester} · ` : ""}
+          {latestCreatedAt && <When at={latestCreatedAt} />}
+        </span>
+      </div>
+      {!collapsed && (
+        <div className="thread-reply-batch-items">
+          {proposals.map((p) => {
+            const decidableItem = isDecidableThreadReply(p);
+            const editing = editingIds.has(p.id);
+            const savedBody = str(p.action?.action.payload.body);
+            return (
+              <ThreadReplyBatchItem
+                key={p.id}
+                proposal={p}
+                checked={selectedSet.has(p.id)}
+                decidable={decidableItem}
+                busy={busy}
+                editing={editing}
+                draftBody={draftBodies[p.id] ?? savedBody}
+                postLang={postLang}
+                repoPubLang={repoPubLang}
+                itemError={itemErrors[p.id]}
+                onToggle={() => setUnchecked((u) => toggleThreadReplySelected(u, p.id))}
+                onStartEdit={(initialBody) => {
+                  setDraftBodies((prev) => ({ ...prev, [p.id]: prev[p.id] ?? initialBody }));
+                  setEditingIds((prev) => new Set(prev).add(p.id));
+                }}
+                onChangeDraft={(nextBody) => setDraftBodies((prev) => ({ ...prev, [p.id]: nextBody }))}
+                onDiscardEdit={() => {
+                  setEditingIds((prev) => {
+                    const next = new Set(prev);
+                    next.delete(p.id);
+                    return next;
+                  });
+                  setDraftBodies((prev) => {
+                    const next = { ...prev };
+                    delete next[p.id];
+                    return next;
+                  });
+                }}
+                onSaved={() => {
+                  setEditingIds((prev) => {
+                    const next = new Set(prev);
+                    next.delete(p.id);
+                    return next;
+                  });
+                  setDraftBodies((prev) => {
+                    const next = { ...prev };
+                    delete next[p.id];
+                    return next;
+                  });
+                }}
+              />
+            );
+          })}
+        </div>
+      )}
+      {decidableIds.length === 0 ? (
+        <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <span className="small muted">
+            {sharedRequester
+              ? `${t("A maintainer of the repository, or the person who asked for it, decides this:")} @${sharedRequester}.`
+              : t("A maintainer of the repository decides this.")}
+          </span>
+        </div>
+      ) : (
+        <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <div className="split-button">
+            <button
+              className="primary"
+              disabled={busy || selectedIds.length === 0}
+              onClick={() =>
+                batchApprove.mutate(undefined, {
+                  onSuccess: ({ succeeded, failed }) => {
+                    if (failed > 0) {
+                      toast({ title: t("Some thread replies failed"), icon: "x" });
+                    } else if (succeeded > 0) {
+                      toast({
+                        title: `${succeeded} ${t(succeeded === 1 ? "thread reply approved" : "thread replies approved")}`,
+                        icon: "check",
+                      });
+                    }
+                  },
+                })
+              }
+            >
+              <Icon name="check" size={14} />
+              {batchApprove.isPending
+                ? willTranslateOnPost
+                  ? t("Translating & posting…")
+                  : t("Posting…")
+                : anyEdited
+                  ? `${approveLabel} (${t("edited")})`
+                  : approveLabel}
+            </button>
+            {canAsMe && (
+              <Popover
+                align="left"
+                label={t("Post as")}
+                trigger={(open, toggle) => (
+                  <button
+                    className="primary caret"
+                    aria-label={t("Post as")}
+                    aria-expanded={open}
+                    disabled={busy}
+                    onClick={toggle}
+                  >
+                    <Icon name="chevronDown" size={14} />
+                  </button>
+                )}
+              >
+                {(close) => (
+                  <>
+                    <MenuItem
+                      checked={asMe}
+                      onClick={() => {
+                        setAsMe(true);
+                        saveAsMe(true);
+                        close();
+                      }}
+                    >
+                      {t("Post as me")} (@{me?.login})
+                    </MenuItem>
+                    <MenuItem
+                      checked={!asMe}
+                      onClick={() => {
+                        setAsMe(false);
+                        saveAsMe(false);
+                        close();
+                      }}
+                    >
+                      {t("Post as the service account")}
+                    </MenuItem>
+                  </>
+                )}
+              </Popover>
+            )}
+          </div>
+          <select
+            value={postLang}
+            onChange={(e) => setPostLangOverride(e.target.value as PostLanguageChoice)}
+            aria-label={t("Posting language")}
+            title={t("Language used when posting to GitHub (independent of display language)")}
+            disabled={busy}
+          >
+            <option value="repo">{`${t("Post in")}: ${t("Repo public")} (${LANGUAGE_CODE_LABEL[repoPubLang]})`}</option>
+            <option value="en">{`${t("Post in")}: English`}</option>
+            <option value="zh">{`${t("Post in")}: 中文`}</option>
+          </select>
+          <RejectButton
+            key={rejectGen}
+            quiet
+            busy={batchReject.isPending}
+            disabled={busy || selectedIds.length === 0}
+            suffix={` (${selectedIds.length})`}
+            onReject={(reason) =>
+              batchReject.mutate(reason, {
+                onSuccess: ({ succeeded, failed }) => {
+                  setRejectGen((g) => g + 1);
+                  if (failed > 0) {
+                    toast({ title: t("Some thread replies failed"), icon: "x" });
+                  } else if (succeeded > 0) {
+                    toast({
+                      title: `${succeeded} ${t(succeeded === 1 ? "thread reply rejected" : "thread replies rejected")}`,
+                      icon: "check",
+                    });
+                  }
+                },
+              })
+            }
+          />
+          {selectedIds.length < decidableIds.length && (
+            <span className="small muted right">
+              {selectedIds.length}/{decidableIds.length} {t("selected")}
+            </span>
+          )}
+        </div>
+      )}
+      <ErrorBox error={batchApprove.error || batchReject.error || batchError} />
     </div>
   );
 }

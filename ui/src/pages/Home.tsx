@@ -15,7 +15,8 @@ import { RepoTabs, useRepoScope } from "../repoScope";
 import { Icon } from "../icons";
 import { Markdown } from "../markdown";
 import { canFixServicePrCi, describeServicePrMerge } from "../prActions";
-import { ProposalCard, ServiceFixCiButton, ServiceMergeBaseButton } from "../proposal";
+import { ProposalCard, ServiceFixCiButton, ServiceMergeBaseButton, ThreadReplyBatchCard } from "../proposal";
+import { groupThreadReplyProposals } from "../proposalThread";
 import { Skeleton, useRememberedView, useTab } from "../ui";
 import { ACTIVE, useWork } from "../jobs";
 import { AgentWork, GettingStarted, ReviewCard } from "./homeParts";
@@ -114,7 +115,25 @@ export default function HomePage({ me }: { me: Me }) {
       out.push({ id: `ci_failed:${f.repo}#${f.number}`, kind: "ci_failed", at: f.since, node: <ScheduledFailureCard item={f} />, mine: true });
     }
     for (const q of (questions.data ?? []).filter((x) => inScope(x.repo) && addressedTo(x, me.login))) out.push({ id: q.id, kind: "question", at: q.created_at, node: <QuestionCard question={q} compact />, mine: q.asked_for === me.login });
-    for (const p of (proposals.data ?? []).filter((x) => inScope(x.repo) && (x.waits_on_me ?? x.can_decide !== false))) out.push({ id: p.id, kind: "proposal", at: p.created_at, node: <ProposalCard proposal={p} compact /> });
+    for (const entry of groupThreadReplyProposals(
+      (proposals.data ?? []).filter((x) => inScope(x.repo) && (x.waits_on_me ?? x.can_decide !== false)),
+    )) {
+      if (entry.kind === "thread_reply_batch") {
+        const latestAt = entry.proposals.reduce<string | null>(
+          (best, p) => (!best || (timeOf(p.created_at) ?? 0) > (timeOf(best) ?? 0) ? p.created_at : best),
+          null,
+        );
+        out.push({
+          id: entry.key,
+          kind: "proposal",
+          at: latestAt ?? entry.proposals[0]?.created_at ?? null,
+          node: <ThreadReplyBatchCard proposals={entry.proposals} repo={entry.repo} number={entry.number} />,
+        });
+      } else {
+        const p = entry.proposal;
+        out.push({ id: p.id, kind: "proposal", at: p.created_at, node: <ProposalCard proposal={p} compact /> });
+      }
+    }
     for (const c of (memory.data ?? []).filter((x) => !scope || !x.repos.length || x.repos.includes(scope))) out.push({ id: c.id, kind: "memory", at: c.created_at, node: <ChangeCard change={c} compact /> });
     for (const u of updates) out.push(u);
     return out;

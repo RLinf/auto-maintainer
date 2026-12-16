@@ -1035,3 +1035,92 @@ async def test_thread_reply_proposals_include_target_thread_context(demo) -> Non
         assert after["action"]["action"]["payload"]["body"] == "Fixed in `83e14d8`."
         assert after["action"]["action"]["payload"]["comment_id"] == 4732244500
         assert after["action"]["action"]["payload"]["path"] == "src/config.py"
+
+
+async def test_thread_reply_approve_as_me_and_as_service(demo) -> None:
+    """A reviewer may approve ``thread.reply`` proposals either as themselves (``as_me: true``)
+    or as the service account, and cannot spoof another person's ``post_as`` login."""
+    from auto_maintainer.actuator.pipeline import ApprovalError
+    from auto_maintainer.domain.actions import (
+        ActionKind,
+        Proposal,
+        ThreadReplyPayload,
+        make_action,
+    )
+    from auto_maintainer.domain.records import ActionRecord
+    from auto_maintainer.store.secrets import UserToken
+
+    h, app = demo
+    assert h.service.a.user_tokens is not None
+    await h.service.a.user_tokens.set("maria", UserToken(token="m-tok"))
+    # Raise thread.reply to propose so approvals execute through the actuator.
+    profile_path = "repos/acme/widget/profile.yaml"
+    h.memory.files[profile_path] = (
+        h.memory.files[profile_path]
+        .replace(
+            "  comment.upsert: {level: propose}\n",
+            "  comment.upsert: {level: propose}\n  thread.reply: {level: propose}\n",
+        )
+        .replace(
+            "  comment.upsert:\n    level: propose\n",
+            "  comment.upsert:\n    level: propose\n  thread.reply:\n    level: propose\n",
+        )
+    )
+    if "thread.reply" not in h.memory.files[profile_path]:
+        import yaml
+
+        data = yaml.safe_load(h.memory.files[profile_path])
+        data.setdefault("actions", {})["thread.reply"] = {"level": "propose"}
+        h.memory.files[profile_path] = yaml.safe_dump(data, sort_keys=False)
+    await h.approve_directly("acme/widget", "maria")
+
+    pr = await h.store.get_snapshot("acme/widget", 42)
+    assert pr is not None
+
+    def _add_reply(disc: str, comment_id: int) -> tuple[ActionRecord, Proposal]:
+        action = make_action(
+            ActionKind.THREAD_REPLY,
+            "acme/widget",
+            ThreadReplyPayload(comment_id=comment_id, body=f"Resolved {disc}."),
+            number=42,
+            head_sha=pr.head_sha,
+            discriminator=disc,
+            draft_for="maria",
+        )
+        rec = ActionRecord(action=action, status="proposed")
+        prop = Proposal(action_id=action.id, repo=action.repo, requested_by="maria")
+        return rec, prop
+
+    r1, p1 = _add_reply("F1", 4732244491)
+    r2, p2 = _add_reply("F2", 4732244492)
+    r3, p3 = _add_reply("F3", 4732244493)
+    for rec, prop in ((r1, p1), (r2, p2), (r3, p3)):
+        await h.store.add_action(rec)
+        await h.store.add_proposal(prop)
+
+    # Spoofing another login for post_as is refused.
+    with pytest.raises(ApprovalError):
+        await h.service.pipeline.approve(p3.id, "maria", post_as="walt")
+
+    async with _client(app, "maria") as maria:
+        as_me = await maria.post(
+            f"/api/proposals/{p1.id}/approve", json={"as_me": True}
+        )
+        assert as_me.status_code == 200, as_me.text
+        as_svc = await maria.post(
+            f"/api/proposals/{p2.id}/approve", json={"as_me": False}
+        )
+        assert as_svc.status_code == 200, as_svc.text
+
+    await h.service.actuator.drain()
+    rec1 = await h.store.get_action(r1.action.id)
+    rec2 = await h.store.get_action(r2.action.id)
+    assert rec1 is not None and rec1.status == "executed"
+    assert rec1.post_as == "maria"
+    assert rec1.external_ref.get("posted_as") == "maria"
+    assert rec2 is not None and rec2.status == "executed"
+    assert rec2.post_as is None
+    assert "posted_as" not in rec2.external_ref
+    replies = h.forge.writes_of("reply_to_review_comment")
+    assert len(replies) == 2
+    assert {r["comment_id"] for r in replies} == {4732244491, 4732244492}

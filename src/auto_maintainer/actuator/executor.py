@@ -39,6 +39,7 @@ AS_PERSON = frozenset(
     {
         ActionKind.REVIEW_POST,
         ActionKind.REVIEW_UPDATE,
+        ActionKind.THREAD_REPLY,
         ActionKind.PR_FIX,
         ActionKind.PR_UPDATE_BRANCH,
         ActionKind.PR_APPROVE,
