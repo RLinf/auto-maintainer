@@ -26,12 +26,13 @@ changes and go through the gate as any other.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from ..domain.access import Grant
@@ -102,6 +103,7 @@ from .api import (
     require_view,
     service_of,
     shows_maintainer,
+    shows_owner,
     visible_repos,
 )
 from .api import (
@@ -216,6 +218,9 @@ class ReadyBody(BaseModel):
     """``None`` for every condition the merge rules hold a PR to."""
 
 
+_UNSET: Any = object()
+
+
 async def gate_of(
     service: Service,
     profile: RepoProfile,
@@ -223,17 +228,23 @@ async def gate_of(
     pr: PrSnapshot,
     arm: MergeArm | None,
     known: dict[str, Permission] | None = None,
+    *,
+    hygiene: dict[str, Any] | None = _UNSET,
+    paused: bool | None = None,
 ) -> GateResult:
     """The merge gate for ``pr`` as the merge job reads it, from what the service
     has: reviewers' permissions cached for the views (``known``, by lowercase login,
     when the caller read them for many PRs at once; the rest read in parallel), the
-    hygiene results kept."""
+    hygiene results kept (pre-fetched in bulk by ``hygiene`` when given)."""
     known = dict(known or {})
     missing = [r.author for r in pr.reviews if r.author.lower() not in known]
     if missing:
         known.update(await permissions_of(service, pr.repo, missing))
     perms = {r.author: known[r.author.lower()] for r in pr.reviews}
-    hygiene = await service.store.get_state(hygiene_key(pr.repo, pr.number)) or {}
+    if hygiene is _UNSET:
+        hygiene = await service.store.get_state(hygiene_key(pr.repo, pr.number)) or {}
+    else:
+        hygiene = hygiene or {}
     blocking: dict[str, bool] = {}
     blocking_details: dict[str, str] = {}
     for r in hygiene.get("results", []):
@@ -251,6 +262,7 @@ async def gate_of(
         if s.blocking and s.enabled and s.id not in blocking:
             blocking[s.id] = False
             blocking_details[s.id] = "not checked yet at this commit"
+    is_paused = paused if paused is not None else await service.pipeline.paused(pr.repo)
     return evaluate_merge_gate(
         pr,
         profile,
@@ -259,7 +271,7 @@ async def gate_of(
         perms,
         service.info.identities,
         blocking,
-        await service.pipeline.paused(pr.repo),
+        is_paused,
         service.clock.now(),
         blocking_details=blocking_details,
     )
@@ -356,7 +368,12 @@ async def schedule_brief(service: Service, repo: str, number: int) -> list[str]:
 
 
 async def _ci_now(
-    service: Service, repo: str, arms: list[MergeArm], prs: Any
+    service: Service,
+    repo: str,
+    arms: list[MergeArm],
+    prs: Any,
+    *,
+    states: dict[int, ScheduleState] | None = None,
 ) -> list[dict[str, Any]]:
     """The open PRs whose workflow runs hold or wait for CI machines now, from the
     snapshots the service keeps: the scheduled PR holding the turn first, then the
@@ -371,7 +388,15 @@ async def _ci_now(
             continue
         runs = {rid: r.workflow for rid, r in states_now.items()}
         arm = armed.get(pr.number)
-        phase = (await _state(service, repo, pr.number)).phase if arm else None
+        if arm:
+            st = (
+                states[pr.number]
+                if states is not None and pr.number in states
+                else await _state(service, repo, pr.number)
+            )
+            phase = st.phase
+        else:
+            phase = None
         started = [
             c.started_at
             for c in latest_checks(pr.checks)
@@ -631,7 +656,7 @@ async def _scope_view(service: Service, user: User) -> dict[str, Any] | None:
     found = service.scope_request()
     if found is None:
         return None
-    owner = (await service.service_gate(user.login)).allowed
+    owner = (await shows_owner(service, user.login)).allowed
     shown = {k: found[k] for k in ("scopes", "login", "state", "started_at")}
     if owner and found["state"] == "pending":
         shown |= {"code": found["code"], "url": found["url"]}
@@ -746,7 +771,7 @@ def build_router() -> APIRouter:
     @r.get("/{repo:path}/view")
     async def view(
         request: Request, repo: str, user: User = Depends(current_user)
-    ) -> dict[str, Any]:
+    ) -> Response:
         """Everything the page shows for ``repo``."""
         service = service_of(request)
         repo = _repo(repo)
@@ -758,14 +783,39 @@ def build_router() -> APIRouter:
             profile = await service.profiles.active(repo)
             if profile is None:
                 raise HTTPException(409, f"{repo} has no approved profile yet")
-            info = await service.view_repo(repo)
-            arms = ordered(await service.store.list_arms(repo))
+            (
+                info,
+                raw_arms,
+                active_jobs,
+                raw_snaps,
+                hygiene_states,
+                schedule_states_raw,
+                paused,
+                draft,
+                suggestions,
+                merged_history,
+                own_patterns,
+            ) = await asyncio.gather(
+                service.view_repo(repo),
+                service.store.list_arms(repo),
+                service.store.list_jobs(
+                    [JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING],
+                    repo=repo,
+                ),
+                service.store.list_snapshots(repo),
+                service.store.get_states(prefix=f"hygiene:{repo}#"),
+                service.store.get_states(prefix=f"merge-schedule:{repo}#"),
+                service.pipeline.paused(repo),
+                service.store.get_state(DRAFT_KEY.format(repo=repo)),
+                service.store.get_state(SUGGESTIONS.format(repo=repo)),
+                service.store.get_state(MERGED_KEY.format(repo=repo)),
+                _own_pattern_ids(service, repo),
+            )
+            arms = ordered(raw_arms)
             armed = {a.number: a for a in arms}
             jobs: dict[int, dict[str, Any]] = {}
             rules_job: dict[str, Any] | None = None
-            for job in await service.store.list_jobs(
-                [JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING]
-            ):
+            for job in active_jobs:
                 if job.repo != repo:
                     continue
                 if job.playbook == "ci_rules":
@@ -782,7 +832,15 @@ def build_router() -> APIRouter:
                             "status": job.status,
                             "playbook": job.playbook,
                         }
-            snaps = {p.number: p for p in await service.store.list_snapshots(repo)}
+            snaps = {p.number: p for p in raw_snaps}
+            arm_states: dict[int, ScheduleState] = {}
+            for arm in arms:
+                raw_state = schedule_states_raw.get(state_key(repo, arm.number))
+                arm_states[arm.number] = (
+                    ScheduleState.model_validate(raw_state)
+                    if isinstance(raw_state, dict)
+                    else ScheduleState()
+                )
             scheduled, failed = [], []
             for arm in arms:
                 pr = snaps.get(arm.number) or await service.store.get_snapshot(
@@ -790,7 +848,7 @@ def build_router() -> APIRouter:
                 )
                 if pr is None:
                     continue
-                state = await _state(service, repo, arm.number)
+                state = arm_states[arm.number]
                 row = {
                     **_row(pr, profile),
                     "phase": state.phase,
@@ -822,7 +880,17 @@ def build_router() -> APIRouter:
             )
             conds = ready_conditions(profile)
             for pr in unarmed:
-                gate = await gate_of(service, profile, info, pr, None, known)
+                raw_hyg = hygiene_states.get(hygiene_key(pr.repo, pr.number))
+                gate = await gate_of(
+                    service,
+                    profile,
+                    info,
+                    pr,
+                    None,
+                    known,
+                    hygiene=raw_hyg if isinstance(raw_hyg, dict) else {},
+                    paused=paused,
+                )
                 items = list(candidate_items(gate, conds))
                 if (
                     pr.is_draft
@@ -852,8 +920,6 @@ def build_router() -> APIRouter:
             not_ready.sort(
                 key=lambda r: (bool(r.get("draft")), len(r["reasons"]), -r["number"])
             )
-            draft = await service.store.get_state(DRAFT_KEY.format(repo=repo))
-            own_patterns = await _own_pattern_ids(service, repo)
             start = profile.ci.start
             return {
                 "repo": repo,
@@ -863,7 +929,7 @@ def build_router() -> APIRouter:
                 "auto": profile.merge.schedule.auto,
                 "auto_by": profile.merge.schedule.auto_by,
                 "resolve_all": profile.merge.schedule.resolve_all,
-                "paused": await service.pipeline.paused(repo),
+                "paused": paused,
                 "checking": service.checking_prs(repo),
                 "check_progress": service.check_progress(repo),
                 "rules": {
@@ -914,10 +980,7 @@ def build_router() -> APIRouter:
                         }
                         for sig in profile.ci.flake_signatures
                     ],
-                    "suggestions": await service.store.get_state(
-                        SUGGESTIONS.format(repo=repo)
-                    )
-                    or [],
+                    "suggestions": suggestions or [],
                 },
                 "ci_start": {
                     **start.model_dump(mode="json"),
@@ -934,24 +997,50 @@ def build_router() -> APIRouter:
                 "rules_job": rules_job,
                 "scheduled": scheduled,
                 "failed": failed,
-                "ci_now": await _ci_now(service, repo, arms, snaps.values()),
+                "ci_now": await _ci_now(
+                    service, repo, arms, snaps.values(), states=arm_states
+                ),
                 "candidates": candidates,
                 "not_ready": not_ready,
-                "merged": await service.store.get_state(MERGED_KEY.format(repo=repo))
-                or [],
+                "merged": merged_history or [],
             }
 
-        shared = await request.app.state.recent.shared(("merge-view", repo), compute)
-        effective = await access_of(service, user, repo)
-        return {
-            **shared,
-            "me": user.login,
-            "can_arrange": effective.can(Grant.MERGE_SCHEDULE),
-            "can_configure": await shows_maintainer(service, user, repo),
-            "github_permission": str(await permission(service, user, repo)),
-            "signed_in": await service.can_post_as(user.login),
-            "scope_request": await _scope_view(service, user),
-        }
+        progress = service.check_progress(repo)
+        progress_key = (
+            (progress["done"], progress["total"]) if progress is not None else None
+        )
+
+        async def _full() -> dict[str, Any]:
+            (
+                shared,
+                effective,
+                can_cfg,
+                gh_perm,
+                signed_in,
+                scope_req,
+            ) = await asyncio.gather(
+                request.app.state.recent.shared(
+                    ("merge-view", repo, progress_key), compute
+                ),
+                access_of(service, user, repo),
+                shows_maintainer(service, user, repo),
+                permission(service, user, repo),
+                service.can_post_as(user.login),
+                _scope_view(service, user),
+            )
+            return {
+                **shared,
+                "me": user.login,
+                "can_arrange": effective.can(Grant.MERGE_SCHEDULE),
+                "can_configure": can_cfg,
+                "github_permission": str(gh_perm),
+                "signed_in": signed_in,
+                "scope_request": scope_req,
+            }
+
+        return await request.app.state.recent.json(
+            ("merge-view-user", repo, user.login.lower(), progress_key), _full
+        )
 
     @r.post("/{repo:path}/schedule")
     async def schedule(

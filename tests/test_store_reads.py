@@ -189,3 +189,119 @@ async def test_set_state_none_deletes_row_and_hygiene_reconciled_dedupes(
     )
     assert hygiene.key(e1) == hygiene.key(e2), "repeated reconciles on same SHA dedupe"
     assert hygiene.key(e1) != hygiene.key(e3), "new commit SHA re-checks hygiene"
+
+
+async def test_batch_store_queries_and_indexed_action_job_id(tmp_path: Path) -> None:
+    """Batch helpers (``get_actions_many``, ``get_users_many``,
+    ``count_open_snapshots_by_repo``, ``count_pending_proposals_by_repo``) and
+    indexed ``list_actions(job_ids=...)`` return exact results without N+1 reads."""
+    import sqlite3
+
+    from auto_maintainer.domain.actions import (
+        Action,
+        ActionKind,
+        Proposal,
+        ProposalState,
+        Provenance,
+    )
+    from auto_maintainer.domain.ports import UserRecord
+    from auto_maintainer.domain.records import ActionRecord, ActionStatus
+    from auto_maintainer.domain.snapshot import PrSnapshot, PrState
+
+    db = tmp_path / "batch.db"
+    store = await SqliteStore.open(db)
+    try:
+        a1 = ActionRecord(
+            action=Action(
+                id="act_1",
+                kind=ActionKind.REVIEW_POST,
+                repo="acme/widget",
+                number=1,
+                head_sha="a" * 40,
+                payload={"body": "huge markdown", "title": "t1"},
+                idempotency_key="k1",
+                provenance=Provenance(playbook="review", job_id="job_alpha"),
+            ),
+            status=ActionStatus.PROPOSED,
+        )
+        a2 = ActionRecord(
+            action=Action(
+                id="act_2",
+                kind=ActionKind.LABEL_APPLY,
+                repo="acme/widget",
+                number=2,
+                head_sha="b" * 40,
+                payload={"labels": ["bug"]},
+                idempotency_key="k2",
+                provenance=Provenance(playbook="triage", job_id="job_beta"),
+            ),
+            status=ActionStatus.PROPOSED,
+        )
+        await store.add_action(a1)
+        await store.add_action(a2)
+        await store.add_proposal(
+            Proposal(
+                id="prop_1",
+                action_id="act_1",
+                repo="acme/widget",
+                state=ProposalState.PENDING,
+            )
+        )
+        await store.add_proposal(
+            Proposal(
+                id="prop_2",
+                action_id="act_2",
+                repo="acme/widget",
+                state=ProposalState.APPROVED,
+            )
+        )
+        await store.save_snapshot(
+            PrSnapshot(
+                repo="acme/widget",
+                number=1,
+                title="Open PR",
+                author="alice",
+                state=PrState.OPEN,
+                base_ref="main",
+                head_ref="feat",
+                head_sha="a" * 40,
+            )
+        )
+        await store.save_snapshot(
+            PrSnapshot(
+                repo="acme/widget",
+                number=2,
+                title="Closed PR",
+                author="alice",
+                state=PrState.CLOSED,
+                base_ref="main",
+                head_ref="old",
+                head_sha="b" * 40,
+            )
+        )
+        await store.save_user(UserRecord(login="alice"))
+        await store.save_user(UserRecord(login="bob"))
+
+        by_id = await store.get_actions_many(["act_1", "act_2", "missing"])
+        assert set(by_id) == {"act_1", "act_2"}
+        assert by_id["act_1"].action.payload["body"] == "huge markdown"
+
+        trimmed = await store.get_actions_many(["act_1"], payload=[])
+        assert trimmed["act_1"].action.payload == {}
+
+        by_job = await store.list_actions(job_ids=["job_alpha"], payload=[])
+        assert [r.action.id for r in by_job] == ["act_1"]
+
+        users = await store.get_users_many(["alice", "bob", "ghost"])
+        assert set(users) == {"alice", "bob"}
+
+        assert await store.count_open_snapshots_by_repo() == {"acme/widget": 1}
+        assert await store.count_pending_proposals_by_repo() == {"acme/widget": 1}
+
+        with sqlite3.connect(db) as conn:
+            plan = conn.execute(
+                "EXPLAIN QUERY PLAN SELECT data FROM actions WHERE job_id IN ('job_alpha')"
+            ).fetchall()
+            assert any("ix_actions_job_id" in str(row) for row in plan), plan
+    finally:
+        await store.close()

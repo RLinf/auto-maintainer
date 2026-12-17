@@ -960,16 +960,18 @@ record."""
 
 
 def _read_permission(
-    service: Service, user: User, repo: str, record: Any
+    service: Service, user: User, repo: str, record: Any, *, live: bool = False
 ) -> asyncio.Future[Permission]:
     """The read of the user's permission on ``repo`` from the forge, kept on their
-    record once it answers: the one under way, or a new one."""
+    record once it answers: the one under way, or a new one. ``live=True`` (used on
+    explicit refusal rechecks) bypasses the forge reader's short TTL cache."""
     key = (repo, user.login.lower())
     reading = service._permission_reads.get(key)
     if reading is None:
 
         async def _load() -> Permission:
-            perm = await service.a.actuator_reader.get_permission(repo, user.login)
+            reader = service.a.actuator_reader if live else service.a.forge
+            perm = await reader.get_permission(repo, user.login)
             # Reads for several repositories end at once: each saves onto the
             # newest record, or one would drop what another just kept.
             async with _SAVES.setdefault(user.login.lower(), asyncio.Lock()):
@@ -987,21 +989,21 @@ def _read_permission(
     return reading
 
 
-async def permission(
-    service: Service, user: User, repo: str, *, recheck: bool = False
+async def _permission_with_record(
+    service: Service,
+    user: User,
+    repo: str,
+    record: Any,
+    *,
+    recheck: bool = False,
 ) -> Permission:
-    """The user's permission on ``repo``, cached for at most ``PERMISSION_TTL`` per
-    repository, for viewing only; one older than ``PERMISSION_REFRESH`` is still
-    shown at once while it is read again in the background. With ``recheck`` (before
-    a refusal is shown) one older than ``REFUSAL_RECHECK`` is read again and waited
-    for, so someone given access on the forge has it on their next load; when that
-    read fails, the kept one stands."""
     now = service.clock.now()
-    record, kept, checked = await _kept_permission(service, user, repo)
+    kept = Permission(record.permissions[repo]) if repo in record.permissions else None
+    checked = record.permissions_checked.get(repo)
     fresh_for = REFUSAL_RECHECK if recheck else PERMISSION_REFRESH
     if kept is not None and checked and now - checked < fresh_for:
         return kept
-    reading = _read_permission(service, user, repo, record)
+    reading = _read_permission(service, user, repo, record, live=recheck)
     if recheck and kept is not None:
         try:
             return await asyncio.shield(reading)
@@ -1012,13 +1014,26 @@ async def permission(
     return await asyncio.shield(reading)
 
 
+async def permission(
+    service: Service, user: User, repo: str, *, recheck: bool = False
+) -> Permission:
+    """The user's permission on ``repo``, cached for at most ``PERMISSION_TTL`` per
+    repository, for viewing only; one older than ``PERMISSION_REFRESH`` is still
+    shown at once while it is read again in the background. With ``recheck`` (before
+    a refusal is shown) one older than ``REFUSAL_RECHECK`` is read again and waited
+    for, so someone given access on the forge has it on their next load; when that
+    read fails, the kept one stands."""
+    record, _, _ = await _kept_permission(service, user, repo)
+    return await _permission_with_record(service, user, repo, record, recheck=recheck)
+
+
 async def recheck_later(service: Service, user: User, repo: str) -> bool:
     """Read the user's permission on ``repo`` again in the background unless it was
     read in the last ``REFUSAL_RECHECK``; whether a read is under way."""
     record, kept, checked = await _kept_permission(service, user, repo)
     if kept is not None and checked and service.clock.now() - checked < REFUSAL_RECHECK:
         return (repo, user.login.lower()) in service._permission_reads
-    _read_permission(service, user, repo, record)
+    _read_permission(service, user, repo, record, live=True)
     return True
 
 
@@ -1031,16 +1046,27 @@ def rechecking(service: Service, user: User) -> bool:
 async def permissions_of(
     service: Service, repo: str, logins: list[str]
 ) -> dict[str, Permission]:
-    """Each login's cached permission on ``repo`` (by lowercase login), reading
-    expired ones in parallel."""
+    """Each login's cached permission on ``repo`` (by lowercase login), batch-loading
+    stored user records in one query and reading expired ones in parallel."""
+    from ..domain.ports import UserRecord
+
     by_lower: dict[str, str] = {}
     for login in logins:
         by_lower.setdefault(login.lower(), login)
     if not by_lower:
         return {}
-    resolved = await asyncio.gather(
-        *(permission(service, User(login=login), repo) for login in by_lower.values())
-    )
+    stored = await service.store.get_users_many(list(by_lower.values()))
+    stored_lower = {k.lower(): v for k, v in stored.items()}
+
+    async def _one(login: str) -> Permission:
+        rec = (
+            stored.get(login)
+            or stored_lower.get(login.lower())
+            or UserRecord(login=login)
+        )
+        return await _permission_with_record(service, User(login=login), repo, rec)
+
+    resolved = await asyncio.gather(*(_one(login) for login in by_lower.values()))
     return dict(zip(by_lower.keys(), resolved, strict=True))
 
 
@@ -1785,30 +1811,33 @@ def build_router() -> APIRouter:
     # -- repositories and profiles ------------------------------------------------------
 
     @r.get("/repos")
-    async def repos(
-        request: Request, user: User = Depends(current_user)
-    ) -> list[dict[str, Any]]:
+    async def repos(request: Request, user: User = Depends(current_user)) -> Response:
         service = service_of(request)
-        out = []
         visible = set(await visible_repos(service, user))
-        for record in await service.store.list_repos():
-            if record.repo not in visible:
-                continue
-            state = await service.store.get_profile_state(record.repo)
-            snapshots = await service.store.list_snapshots(record.repo)
-            pending = list(
-                await service.store.list_proposals(ProposalState.PENDING, record.repo)
+        key = ("repos", user.login.lower(), tuple(sorted(visible)))
+
+        async def compute() -> list[dict[str, Any]]:
+            records, snap_counts, prop_counts = await asyncio.gather(
+                service.store.list_repos(),
+                service.store.count_open_snapshots_by_repo(),
+                service.store.count_pending_proposals_by_repo(),
             )
-            out.append(
+            shown = [record for record in records if record.repo in visible]
+            states = await asyncio.gather(
+                *(service.store.get_profile_state(rec.repo) for rec in shown)
+            )
+            return [
                 {
                     **record.model_dump(mode="json"),
-                    "open_prs": len(snapshots),
-                    "pending_proposals": len(pending),
+                    "open_prs": snap_counts.get(record.repo, 0),
+                    "pending_proposals": prop_counts.get(record.repo, 0),
                     "candidate_pending": bool(state and state.candidate_hash),
                     "candidate_error": state.candidate_error if state else None,
                 }
-            )
-        return out
+                for record, state in zip(shown, states, strict=True)
+            ]
+
+        return await request.app.state.recent.json(key, compute)
 
     @r.post("/repos")
     async def add_repo(
@@ -2476,19 +2505,23 @@ def build_router() -> APIRouter:
 
         async def compute() -> list[dict[str, Any]]:
             me = user.login.lower()
-            rows = []
-            for name in repos_:
+
+            async def _for_repo(name: str) -> list[dict[str, Any]]:
                 # Everyone's rows of the repository, built once for all the tabs
                 # that ask at the same moment; this person's filters and what they
                 # may see follow.
-                shared = await request.app.state.recent.shared(
-                    ("prs-rows", name), lambda name=name: pr_rows(service, name)
+                shared, acc, feishu_ok = await asyncio.gather(
+                    request.app.state.recent.shared(
+                        ("prs-rows", name), lambda name=name: pr_rows(service, name)
+                    ),
+                    access_of(service, user, name),
+                    can_see_feishu(service, user, name),
                 )
                 if not shared:
-                    continue
+                    return []
                 # Internal scores only for who may see them (design 2.7).
-                scored = (await access_of(service, user, name)).can(Grant.SEE_SCORES)
-                feishu_ok = await can_see_feishu(service, user, name)
+                scored = acc.can(Grant.SEE_SCORES)
+                out: list[dict[str, Any]] = []
                 for row in shared:
                     if tier and (not scored or row["tier"] != tier):
                         continue
@@ -2503,7 +2536,11 @@ def build_router() -> APIRouter:
                         row.update(UNSCORED)
                     if not feishu_ok:
                         row["mainline"] = None
-                    rows.append(row)
+                    out.append(row)
+                return out
+
+            per_repo = await asyncio.gather(*(_for_repo(name) for name in repos_))
+            rows = [row for chunk in per_repo for row in chunk]
             rows.sort(key=lambda x: (x["_rank"], -x["number"]))
             for row in rows:
                 del row["_rank"]
@@ -2685,11 +2722,11 @@ def build_router() -> APIRouter:
         arm = await service.store.get_arm(repo, number)
         gate = None
         if profile is not None and arm is not None:
-            info = await service.view_repo(repo)
-            perms = {
-                r_.author: await permission(service, User(login=r_.author), repo)
-                for r_ in pr.reviews
-            }
+            info, known = await asyncio.gather(
+                service.view_repo(repo),
+                permissions_of(service, repo, [r_.author for r_ in pr.reviews]),
+            )
+            perms = {r_.author: known[r_.author.lower()] for r_ in pr.reviews}
             gate = evaluate_merge_gate(
                 pr,
                 profile,
@@ -4328,96 +4365,132 @@ def build_router() -> APIRouter:
         state: ProposalState | None = ProposalState.PENDING,
         repo: str | None = None,
         kind: ActionKind | None = None,
+        summary: bool = False,
         user: User = Depends(current_user),
-    ) -> list[dict[str, Any]]:
+    ) -> Response:
         service = service_of(request)
         visible = set(await visible_repos(service, user))
-        code_repo = service.settings.code_repo
-        code_visible: bool | None = None
-        code_allowed: bool | None = None
-        maintains: dict[str, bool] = {}
-        others: dict[str, bool] = {}
-        pub_langs: dict[str, str] = {}
-        from .translate import normalize_lang_code
+        key = (
+            "proposals",
+            user.login.lower(),
+            state.value if state is not None else None,
+            repo,
+            kind.value if kind is not None else None,
+            summary,
+            tuple(sorted(visible)),
+        )
 
-        # The PRs the user owns, per repository: they change others' drafts there.
-        owned: dict[str, set[int]] = {}
-        snapshots: dict[tuple[str, int], PrSnapshot | None] = {}
-        me = user.login.lower()
-        out = []
-        for p in await service.store.list_proposals(state, repo):
-            record = None
-            if p.repo not in visible:
-                if p.repo != code_repo:
-                    continue
-                record = await service.store.get_action(p.action_id)
-                if record is None or record.action.kind != ActionKind.CODE_UPDATE:
-                    continue
-                if code_visible is None:
-                    perm = await permission(service, user, code_repo)
-                    code_visible = (
-                        perm.at_least(Permission.READ)
-                        or user.login in service.settings.operators
-                    )
-                if not code_visible:
-                    continue
-            if record is None:
-                record = await service.store.get_action(p.action_id)
-            if kind is not None and (record is None or record.action.kind != kind):
-                continue
-            if record is not None and record.action.kind == ActionKind.CODE_UPDATE:
-                if code_allowed is None:
-                    code_allowed = (await shows_owner(service, user.login)).allowed
-                can_decide = can_edit = code_allowed
-            else:
-                if p.repo not in maintains:
-                    maintains[p.repo] = (await access_of(service, user, p.repo)).can(
-                        Grant.DECIDE_OTHERS
-                    )
-                can_decide = await may_decide(
-                    service, user, p, record, maintainer=maintains[p.repo]
-                )
-                if p.repo not in owned:
-                    owned[p.repo] = {
-                        a.number
-                        for a in await service.store.list_assignees(p.repo)
-                        if a.role == "owner" and a.login.lower() == me
-                    }
-                can_edit = can_decide or (
-                    record is not None and record.action.number in owned[p.repo]
-                )
-                if not (can_decide or can_edit):
-                    # Others' drafts only for who may see others' work there.
-                    if p.repo not in others:
-                        others[p.repo] = (await access_of(service, user, p.repo)).can(
-                            Grant.SEE_OTHERS_WORK
-                        )
-                    if not others[p.repo]:
-                        continue
-            if p.repo not in pub_langs:
-                prof = await service.profiles.active(p.repo)
-                pub_langs[p.repo] = normalize_lang_code(
-                    prof.languages.public if prof else "en"
-                )
-            out.append(
-                {
-                    **p.model_dump(mode="json"),
-                    "action": record.model_dump(mode="json") if record else None,
-                    "requester": proposal_requester(p, record),
-                    "can_decide": can_decide,
-                    "waits_on_me": bool(can_decide) and waits_on(p, record, user.login),
-                    "can_edit": can_edit,
-                    "public_language": pub_langs[p.repo],
-                    "can_push": await _can_push(service, user, record)
-                    if record is not None and record.action.kind == ActionKind.PR_FIX
-                    else None,
-                    "thread": await _thread_context(service, record, snapshots)
-                    if record is not None
-                    and record.action.kind == ActionKind.THREAD_REPLY
-                    else None,
-                }
+        async def compute() -> list[dict[str, Any]]:
+            code_repo = service.settings.code_repo
+            code_visible: bool | None = None
+            code_allowed: bool | None = None
+            maintains: dict[str, bool] = {}
+            others: dict[str, bool] = {}
+            pub_langs: dict[str, str] = {}
+            from .translate import normalize_lang_code
+
+            # The PRs the user owns, per repository: they change others' drafts there.
+            owned: dict[str, set[int]] = {}
+            snapshots: dict[tuple[str, int], PrSnapshot | None] = {}
+            me = user.login.lower()
+            listed = await service.store.list_proposals(state, repo)
+            if not listed:
+                return []
+            relevant = [p for p in listed if p.repo in visible or p.repo == code_repo]
+            actions_by_id = await service.store.get_actions_many(
+                [p.action_id for p in relevant],
+                payload=[] if summary else None,
             )
-        return out
+            out = []
+            for p in relevant:
+                record = actions_by_id.get(p.action_id)
+                if p.repo not in visible:
+                    if p.repo != code_repo:
+                        continue
+                    if record is None or record.action.kind != ActionKind.CODE_UPDATE:
+                        continue
+                    if code_visible is None:
+                        perm = await permission(service, user, code_repo)
+                        code_visible = (
+                            perm.at_least(Permission.READ)
+                            or user.login in service.settings.operators
+                        )
+                    if not code_visible:
+                        continue
+                if kind is not None and (record is None or record.action.kind != kind):
+                    continue
+                if record is not None and record.action.kind == ActionKind.CODE_UPDATE:
+                    if code_allowed is None:
+                        code_allowed = (await shows_owner(service, user.login)).allowed
+                    can_decide = can_edit = code_allowed
+                else:
+                    if p.repo not in maintains:
+                        maintains[p.repo] = (
+                            await access_of(service, user, p.repo)
+                        ).can(Grant.DECIDE_OTHERS)
+                    can_decide = await may_decide(
+                        service, user, p, record, maintainer=maintains[p.repo]
+                    )
+                    if p.repo not in owned:
+                        owned[p.repo] = {
+                            a.number
+                            for a in await service.store.list_assignees(p.repo)
+                            if a.role == "owner" and a.login.lower() == me
+                        }
+                    can_edit = can_decide or (
+                        record is not None and record.action.number in owned[p.repo]
+                    )
+                    if not (can_decide or can_edit):
+                        # Others' drafts only for who may see others' work there.
+                        if p.repo not in others:
+                            others[p.repo] = (
+                                await access_of(service, user, p.repo)
+                            ).can(Grant.SEE_OTHERS_WORK)
+                        if not others[p.repo]:
+                            continue
+                waits = bool(can_decide) and waits_on(p, record, user.login)
+                if summary:
+                    out.append(
+                        {
+                            "id": p.id,
+                            "action_id": p.action_id,
+                            "repo": p.repo,
+                            "state": p.state.value,
+                            "created_at": p.created_at.isoformat(),
+                            "requester": proposal_requester(p, record),
+                            "can_decide": can_decide,
+                            "waits_on_me": waits,
+                            "can_edit": can_edit,
+                        }
+                    )
+                    continue
+                if p.repo not in pub_langs:
+                    prof = await service.profiles.active(p.repo)
+                    pub_langs[p.repo] = normalize_lang_code(
+                        prof.languages.public if prof else "en"
+                    )
+                out.append(
+                    {
+                        **p.model_dump(mode="json"),
+                        "action": record.model_dump(mode="json") if record else None,
+                        "requester": proposal_requester(p, record),
+                        "can_decide": can_decide,
+                        "waits_on_me": waits,
+                        "can_edit": can_edit,
+                        "public_language": pub_langs[p.repo],
+                        "can_push": await _can_push(service, user, record)
+                        if record is not None
+                        and record.action.kind == ActionKind.PR_FIX
+                        else None,
+                        "thread": await _thread_context(service, record, snapshots)
+                        if record is not None
+                        and record.action.kind == ActionKind.THREAD_REPLY
+                        else None,
+                    }
+                )
+            return out
+
+        return await request.app.state.recent.json(key, compute)
 
     @r.post("/proposals/{proposal_id}/approve")
     async def approve(
@@ -5120,8 +5193,13 @@ def build_router() -> APIRouter:
         else:
             repos_ = await visible_repos(service, user)
         can_push = await service.can_post_as(user.login)
-        active_statuses = {JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING}
-        all_jobs = await service.store.list_jobs()
+        active_statuses = [JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING]
+        all_jobs = await service.store.list_jobs(
+            active_statuses,
+            repo=repo,
+            playbooks=["ci_doctor", "fix_ci"],
+            limit=200,
+        )
         branches: list[dict[str, Any]] = []
         for name in repos_:
             profile = await service.profiles.active(name)
@@ -5162,11 +5240,17 @@ def build_router() -> APIRouter:
                 if j.repo == name
                 and j.number is None
                 and j.playbook in ("ci_doctor", "fix_ci")
-                and j.status in active_statuses
             ]
             pending_props: list[dict[str, Any]] = []
-            for prop in await service.store.list_proposals(ProposalState.PENDING, name):
-                rec = await service.store.get_action(prop.action_id)
+            repo_pending = await service.store.list_proposals(
+                ProposalState.PENDING, name
+            )
+            prop_actions = await service.store.get_actions_many(
+                [prop.action_id for prop in repo_pending],
+                payload=["title", "base_sha"],
+            )
+            for prop in repo_pending:
+                rec = prop_actions.get(prop.action_id)
                 if (
                     rec is not None
                     and rec.action.kind == ActionKind.PR_FIX

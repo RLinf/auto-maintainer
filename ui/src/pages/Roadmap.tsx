@@ -111,8 +111,9 @@ export default function RoadmapPage() {
 
 function RoadmapWorkspace() {
   const t = useT();
+  const me = useMe();
   const repos = useRepos();
-  const names = (repos.data ?? []).map((r) => r.repo).sort((a, b) => a.localeCompare(b));
+  const names = (repos.data ? repos.data.map((r) => r.repo) : (me.data?.repos ?? [])).slice().sort((a, b) => a.localeCompare(b));
   const [scope, setScope] = useRepoScope(names);
   const [scrumDate, setScrumDate] = useState<string>("");
   const q = useRepoMainlines(scope);

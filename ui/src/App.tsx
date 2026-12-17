@@ -8,7 +8,7 @@ import { Link, NavLink, Route, Routes, useLocation, useNavigate } from "react-ro
 import { api, ApiError, type Me } from "./api";
 import { AgentProvider, useAgent } from "./agent";
 import { Empty, ErrorBox } from "./components";
-import { useMe, useMemoryChanges, useNewBuild, useProposals } from "./data";
+import { useMe, useMemoryChanges, useNewBuild, useProposalSummary } from "./data";
 import { ACTION_EVENT, QUESTION_EVENT, useLiveEvents, type ActionOutcome } from "./events";
 import { JobDrawer } from "./jobs";
 import { startTour, TourLayer } from "./tour";
@@ -86,7 +86,7 @@ function Shell({ me }: { me: Me }) {
   const client = useQueryClient();
   useLiveEvents(true, me.login);
   const newBuild = useNewBuild();
-  const proposals = useProposals();
+  const proposals = useProposalSummary();
   const memory = useMemoryChanges();
   const [palette, setPalette] = useState(false);
   const [help, setHelp] = useState(false);

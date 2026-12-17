@@ -97,12 +97,12 @@ function issueKey(row: IssueRow): string {
   return `${row.repo}#${row.number}`;
 }
 
-export default function IssuesPage({ me: _me }: { me: Me }) {
+export default function IssuesPage({ me }: { me: Me }) {
   const t = useT();
   const navigate = useNavigate();
   const toast = useToast();
   const repos = useRepos();
-  const names = (repos.data ?? []).map((r) => r.repo).sort((a, b) => a.localeCompare(b));
+  const names = (repos.data ? repos.data.map((r) => r.repo) : (me.repos ?? [])).slice().sort((a, b) => a.localeCompare(b));
   const [scope, setScope] = useRepoScope(names);
   const [agent, setAgent] = useAgentChoice("issue_diagnose");
   const [confirmAll, setConfirmAll] = useState(false);

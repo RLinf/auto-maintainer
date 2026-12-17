@@ -345,6 +345,14 @@ class SqliteStore:
             )
         ]
 
+    async def count_open_snapshots_by_repo(self) -> dict[str, int]:
+        rows = await self._fetch(
+            select(m.pr_snapshots.c.repo, func.count())
+            .where(m.pr_snapshots.c.state == PrState.OPEN.value)
+            .group_by(m.pr_snapshots.c.repo)
+        )
+        return {row[0]: int(row[1]) for row in rows}
+
     async def get_evaluation(self, repo: str, number: int) -> Evaluation | None:
         stmt = select(m.evaluations.c.data).where(
             m.evaluations.c.repo == repo, m.evaluations.c.number == number
@@ -842,6 +850,7 @@ class SqliteStore:
             "number": a.number,
             "kind": a.kind.value,
             "status": record.status.value,
+            "job_id": a.provenance.job_id,
             "created_at": ts(a.created_at),
             "updated_at": ts(record.updated_at),
             "data": _dump(record),
@@ -875,6 +884,23 @@ class SqliteStore:
             ),
         )
 
+    async def get_actions_many(
+        self,
+        action_ids: Sequence[str],
+        *,
+        payload: Sequence[str] | None = None,
+    ) -> dict[str, ActionRecord]:
+        unique = list(dict.fromkeys(aid for aid in action_ids if aid))
+        if not unique:
+            return {}
+        col = m.actions.c.data if payload is None else _trimmed(payload).label("data")
+        rows: list[Any] = []
+        for start in range(0, len(unique), 500):
+            batch = unique[start : start + 500]
+            rows.extend(await self._fetch(select(col).where(m.actions.c.id.in_(batch))))
+        records = await _many_async(ActionRecord, rows)
+        return {r.action.id: r for r in records}
+
     async def save_action(self, record: ActionRecord) -> None:
         values = self._action_values(record)
         values.pop("idem_key", None)
@@ -897,12 +923,10 @@ class SqliteStore:
             m.actions.c.data if payload is None else _trimmed(payload).label("data")
         )
         if job_ids is not None:
-            # Filtered by SQLite, so the rows of other jobs are never parsed.
-            stmt = stmt.where(
-                func.json_extract(m.actions.c.data, "$.action.provenance.job_id").in_(
-                    list(job_ids)
-                )
-            )
+            unique_jobs = list(dict.fromkeys(j for j in job_ids if j))
+            if not unique_jobs:
+                return []
+            stmt = stmt.where(m.actions.c.job_id.in_(unique_jobs))
         if repo:
             stmt = stmt.where(m.actions.c.repo == repo)
         if number is not None:
@@ -980,6 +1004,14 @@ class SqliteStore:
             .where(m.proposals.c.id == proposal.id)
             .values(state=proposal.state.value, data=_dump(proposal))
         )
+
+    async def count_pending_proposals_by_repo(self) -> dict[str, int]:
+        rows = await self._fetch(
+            select(m.proposals.c.repo, func.count())
+            .where(m.proposals.c.state == ProposalState.PENDING.value)
+            .group_by(m.proposals.c.repo)
+        )
+        return {row[0]: int(row[1]) for row in rows}
 
     async def list_proposals(
         self, state: ProposalState | None = None, repo: str | None = None
@@ -1609,6 +1641,20 @@ class SqliteStore:
             UserRecord,
             await self._one(select(m.users.c.data).where(m.users.c.login == login)),
         )
+
+    async def get_users_many(self, logins: Sequence[str]) -> dict[str, UserRecord]:
+        unique = list(dict.fromkeys(login for login in logins if login))
+        if not unique:
+            return {}
+        rows: list[Any] = []
+        for start in range(0, len(unique), 500):
+            batch = unique[start : start + 500]
+            rows.extend(
+                await self._fetch(
+                    select(m.users.c.data).where(m.users.c.login.in_(batch))
+                )
+            )
+        return {u.login: u for u in _many(UserRecord, rows)}
 
     async def list_users(self) -> list[UserRecord]:
         return _many(UserRecord, await self._fetch(select(m.users.c.data)))

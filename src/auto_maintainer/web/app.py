@@ -88,9 +88,9 @@ class WebhookCheck:
     event_header: str = "x-github-event"
 
 
-RECENT_SECONDS = 3.0
-"""How long the PR list and the agents' work are served again unchanged while no
-event or change came in between (``web/recent.py``)."""
+RECENT_SECONDS = 30.0
+"""How long the PR list, merge view, proposals, and the agents' work are served
+again unchanged while no event or change came in between (``web/recent.py``)."""
 
 
 def create_app(
@@ -331,9 +331,25 @@ def install_authority(app: FastAPI, ca_cert: Path | None) -> None:
         )
 
 
+_NO_RECENT_DROP_PREFIXES = (
+    "/webhooks/",
+    "/api/feishu/events",
+    "/api/feishu/card",
+    "/api/translate",
+    "/api/chat/",
+)
+_PROFILE_CHANGE_MARKERS = (
+    "/profile",
+    "/memory",
+    "/settings",
+    "/merge-schedule/",
+    "/repos",
+)
+
+
 def install_recent(app: FastAPI) -> None:
     """A request that may have changed something retires every kept answer
-    (``web/recent.py``) and the profile page's kept candidate, once it is done."""
+    (``web/recent.py``), and profile-changing writes retire the profile view."""
 
     @app.middleware("http")
     async def recent_writes(request: Request, call_next: Any) -> Response:
@@ -341,8 +357,11 @@ def install_recent(app: FastAPI) -> None:
             return await call_next(request)
         finally:
             if request.method not in ("GET", "HEAD", "OPTIONS"):
-                request.app.state.recent.wrote()
-                request.app.state.service.forget_views("profile")
+                path = request.url.path
+                if not path.startswith(_NO_RECENT_DROP_PREFIXES):
+                    request.app.state.recent.wrote()
+                    if any(marker in path for marker in _PROFILE_CHANGE_MARKERS):
+                        request.app.state.service.forget_views("profile")
 
 
 def install_csrf(app: FastAPI) -> None:

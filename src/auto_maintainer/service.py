@@ -202,6 +202,11 @@ _CODE_PR_ACTIONS = frozenset(
 WARM_DELAY_SECONDS = 10.0
 """How long after a start the service reads again what the dashboard's first pages
 would wait for (``Service.warm_views``)."""
+WARM_INTERVAL_SECONDS = 600.0
+"""How often ``_warm_views_loop`` refreshes warm views in the background so pages
+never hit the 30-minute cold-cache cliff."""
+WARM_PERM_REFRESH = timedelta(minutes=7)
+"""How old a cached user/reviewer permission must be before ``warm_views`` refreshes it."""
 WARM_USERS_SINCE = timedelta(days=1)
 """Whose views are warmed at a start: people the dashboard served this recently."""
 """How long whether an agent CLI is signed in is shown before it is asked again."""
@@ -369,9 +374,10 @@ class Service:
         self._code_watch_lock = asyncio.Lock()
         self._views: dict[tuple[str, ...], tuple[datetime, Any]] = {}
         self._views_max = 1024
-        self._views_dropped = 0
-        """How many times ``forget_views`` dropped kept views: a read that started
-        before a drop keeps nothing, so it cannot bring back what the change retired."""
+        self._views_dropped: dict[str, int] = {}
+        """Per view kind (``key[0]``), how many times ``forget_views`` dropped kept
+        views of that kind: a read of that kind that started before a drop keeps
+        nothing, without cancelling or discarding in-flight reads of other kinds."""
         self._view_reads: dict[tuple[str, ...], asyncio.Future[Any]] = {}
         self._view_read_gen: dict[tuple[str, ...], int] = {}
         self._permission_reads: dict[tuple[str, str], asyncio.Future[Any]] = {}
@@ -1135,27 +1141,83 @@ class Service:
         self._confirming = asyncio.create_task(
             self._confirm_deploy(), name="confirm-deploy"
         )
-        self._warming = asyncio.create_task(self.warm_views(), name="warm-views")
+        self._warming = asyncio.create_task(self._warm_views_loop(), name="warm-views")
         self.bus.start()
         self.engine.start()
         self.scheduler.start()
 
+    async def _warm_views_loop(self) -> None:
+        """Warm views soon after startup, then refresh gently every
+        ``WARM_INTERVAL_SECONDS`` so active dashboard views never go cold."""
+        await self.warm_views(delay=WARM_DELAY_SECONDS)
+        while not self.closing.is_set():
+            await asyncio.sleep(WARM_INTERVAL_SECONDS)
+            if self.closing.is_set():
+                break
+            try:
+                await self.warm_views(delay=0)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.debug("periodic view warming failed", exc_info=True)
+
     async def warm_views(self, delay: float = WARM_DELAY_SECONDS) -> None:
-        """Read, soon after a start, what the dashboard's first pages would otherwise
-        wait for: each repository's settings on the forge, the roles of the people it
-        served in the last ``WARM_USERS_SINCE``, and each agent's sign-in and quota
+        """Read, soon after a start (and periodically thereafter), what the
+        dashboard's pages would otherwise wait for: each repository's settings and
+        CODEOWNERS on the forge, the roles and permissions of the people it served
+        recently, open PR reviewers' permissions, and each agent's sign-in and quota
         readings. It only fills the views' caches; a read that fails is read again by
         the first page that needs it."""
-        await asyncio.sleep(delay)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        from .domain.ports import UserRecord
+
+        now = self.clock.now()
         repos = {r.repo for r in await self.store.list_repos() if r.active}
-        since = self.clock.now() - WARM_USERS_SINCE
+        since = now - WARM_USERS_SINCE
+        perm_cutoff = now - WARM_PERM_REFRESH
+
+        async def _warm_repo(repo: str) -> None:
+            info = await self.view_repo(repo)
+            profile = await self.profiles.active(repo)
+            co_path = profile.people.codeowners if profile else None
+            await self.view_codeowners(repo, co_path, info.default_branch)
+
+        user_locks: dict[str, asyncio.Lock] = {}
+
+        async def _warm_perm(repo: str, login: str) -> None:
+            perm = await self.a.forge.get_permission(repo, login)
+            async with user_locks.setdefault(login.lower(), asyncio.Lock()):
+                rec = await self.store.get_user(login) or UserRecord(login=login)
+                rec.permissions[repo] = perm.value
+                rec.permissions_checked[repo] = self.clock.now()
+                await self.store.save_user(rec)
+
         reads: list[Callable[[], Awaitable[Any]]] = [
-            functools.partial(self.view_repo, repo) for repo in sorted(repos)
+            functools.partial(_warm_repo, repo) for repo in sorted(repos)
         ]
-        for user in await self.store.list_users():
+        users = await self.store.list_users()
+        users_by_lower = {u.login.lower(): u for u in users}
+        perm_pairs: set[tuple[str, str]] = set()
+        for user in users:
             for repo, checked in user.permissions_checked.items():
                 if repo in repos and checked >= since:
                     reads.append(functools.partial(self.access_for, user.login, repo))
+                    if checked < perm_cutoff:
+                        perm_pairs.add((repo, user.login))
+        for repo in sorted(repos):
+            for pr in await self.store.list_snapshots(repo, open_only=True):
+                for rev in pr.reviews:
+                    if not rev.author:
+                        continue
+                    existing = users_by_lower.get(rev.author.lower())
+                    checked = (
+                        existing.permissions_checked.get(repo) if existing else None
+                    )
+                    if checked is None or checked < perm_cutoff:
+                        perm_pairs.add((repo, rev.author))
+        for repo, login in sorted(perm_pairs):
+            reads.append(functools.partial(_warm_perm, repo, login))
         for name in sorted(getattr(self.a.agents, "runtimes", None) or {}):
             if self.agent_ready(name):
                 reads.append(functools.partial(self.signed_in, name))
@@ -2485,7 +2547,8 @@ class Service:
     def forget_views(self, *kinds: str) -> None:
         """Drop what ``view_cached`` keeps under keys of these ``kinds`` (their first
         part), after a change the next view must show."""
-        self._views_dropped += 1
+        for kind in kinds:
+            self._views_dropped[kind] = self._views_dropped.get(kind, 0) + 1
         for key in [k for k in self._views if k and k[0] in kinds]:
             del self._views[key]
 
@@ -2504,16 +2567,17 @@ class Service:
         page does not wait on the forge for what it showed before; an older one,
         none, or ``stale_seconds=0`` / ``None`` is waited for."""
         now = self.clock.now()
+        kind = key[0] if key else ""
         hit = self._views.get(key)
         age = (now - hit[0]).total_seconds() if hit is not None else None
         if hit is not None and age is not None and age < seconds:
             return hit[1]
+        dropped = self._views_dropped.get(kind, 0)
         reading = self._view_reads.get(key)
-        if reading is None or self._view_read_gen.get(key) != self._views_dropped:
+        if reading is None or self._view_read_gen.get(key) != dropped:
             # One read for every view that asks at once; never join a read that
-            # started before ``forget_views`` retired this view.
+            # started before ``forget_views`` retired this view kind.
             reading = asyncio.ensure_future(read())
-            dropped = self._views_dropped
             self._view_reads[key] = reading
             self._view_read_gen[key] = dropped
 
@@ -2523,9 +2587,10 @@ class Service:
                     self._view_read_gen.pop(key, None)
                 if done.cancelled() or done.exception() is not None:
                     return  # the next view reads again
-                if self._views_dropped == dropped:
+                if self._views_dropped.get(kind, 0) == dropped:
+                    done_now = self.clock.now()
                     if len(self._views) >= self._views_max:
-                        cutoff = now - timedelta(seconds=VIEW_STALE_LIMIT)
+                        cutoff = done_now - timedelta(seconds=VIEW_STALE_LIMIT)
                         for stale_key in [
                             k for k, (at, _) in self._views.items() if at < cutoff
                         ]:
@@ -2536,7 +2601,7 @@ class Service:
                             )
                             for old_key, _ in oldest[: len(self._views) // 4 + 1]:
                                 del self._views[old_key]
-                    self._views[key] = (now, done.result())
+                    self._views[key] = (done_now, done.result())
 
             reading.add_done_callback(kept)
         if (

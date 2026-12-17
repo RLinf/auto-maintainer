@@ -147,7 +147,9 @@ jobs = Table(
     UniqueConstraint("playbook", "key", name="uq_jobs_playbook_key"),
 )
 Index("ix_jobs_status_pool", jobs.c.status, jobs.c.pool)
+Index("ix_jobs_status_updated", jobs.c.status, jobs.c.updated_at)
 Index("ix_jobs_updated_at", jobs.c.updated_at)
+Index("ix_jobs_repo_updated", jobs.c.repo, jobs.c.updated_at)
 Index("ix_jobs_playbook_updated_at", jobs.c.playbook, jobs.c.updated_at)
 Index("ix_jobs_repo_playbook_updated", jobs.c.repo, jobs.c.playbook, jobs.c.updated_at)
 Index("ix_jobs_repo_number_updated", jobs.c.repo, jobs.c.number, jobs.c.updated_at)
@@ -173,12 +175,15 @@ actions = Table(
     Column("number", Integer),
     Column("kind", String, nullable=False),
     Column("status", String, nullable=False),
+    Column("job_id", String),
     Column("created_at", String, nullable=False),
     Column("updated_at", String, nullable=False),
     Column("data", Text, nullable=False),
 )
 Index("ix_actions_repo_number", actions.c.repo, actions.c.number)
 Index("ix_actions_status", actions.c.status)
+Index("ix_actions_created", actions.c.created_at)
+Index("ix_actions_job_id", actions.c.job_id)
 Index(
     "ix_actions_repo_kind_created",
     actions.c.repo,

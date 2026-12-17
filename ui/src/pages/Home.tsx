@@ -80,7 +80,7 @@ export default function HomePage({ me }: { me: Me }) {
   // One repository at a time: priorities come from each repository's own rubric, so
   // PRs, counts, and tiers are never mixed across repositories.
   const repoRows = repos.data ?? [];
-  const names = repoRows.map((r) => r.repo).sort((a, b) => a.localeCompare(b));
+  const names = (repos.data ? repoRows.map((r) => r.repo) : (me.repos ?? [])).slice().sort((a, b) => a.localeCompare(b));
   const [scope, setScope] = useRepoScope(names);
   const viewParams = useRememberedView("home", scope);
   const [, setSearchParams] = useSearchParams();

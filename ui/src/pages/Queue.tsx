@@ -32,7 +32,7 @@ export default function QueuePage({ me }: { me: Me }) {
   const aliasOf = useAliasOf();
   // One repository at a time: each ranks its PRs by its own rubric.
   const repos = useRepos();
-  const names = (repos.data ?? []).map((r) => r.repo).sort((a, b) => a.localeCompare(b));
+  const names = (repos.data ? repos.data.map((r) => r.repo) : (me.repos ?? [])).slice().sort((a, b) => a.localeCompare(b));
   const [scope, setScope] = useRepoScope(names);
   const viewParams = useRememberedView("prs", scope);
   const tax = useRepoTaxonomy(scope);

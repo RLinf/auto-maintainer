@@ -461,3 +461,67 @@ async def test_a_start_warms_what_the_first_pages_would_wait_for(
         assert len(reads) == before, "the first page finds it read"
     finally:
         await h.close()
+
+
+async def test_forget_views_of_one_kind_does_not_discard_other_inflight_views(
+    tmp_path: Path,
+) -> None:
+    """Dropping ``profile`` views while a ``repo`` read is in flight must not
+    discard the finished ``repo`` result or trigger duplicate forge calls."""
+    h = await build_demo(tmp_path)
+    try:
+        h.service._views.clear()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        async def slow_repo() -> str:
+            nonlocal calls
+            calls += 1
+            started.set()
+            await release.wait()
+            return "repo-info-v1"
+
+        task = asyncio.create_task(
+            h.service.view_cached(("repo", "acme/widget"), slow_repo)
+        )
+        await asyncio.wait_for(started.wait(), 1)
+        h.service.forget_views("profile")
+        release.set()
+        assert await task == "repo-info-v1"
+        assert ("repo", "acme/widget") in h.service._views
+        assert (
+            await h.service.view_cached(("repo", "acme/widget"), slow_repo)
+            == "repo-info-v1"
+        )
+        assert calls == 1
+    finally:
+        await h.close()
+
+
+async def test_proposals_summary_mode_omits_heavy_payload_and_keeps_counts(
+    tmp_path: Path,
+) -> None:
+    """``GET /api/proposals?summary=1`` returns lightweight summary rows with the
+    same ``can_decide`` and ``waits_on_me`` flags as full ``/api/proposals``."""
+    from fastapi.testclient import TestClient
+
+    from auto_maintainer.web.app import create_app
+
+    h = await build_demo(tmp_path)
+    try:
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        with TestClient(app) as client:
+            r = client.get("/auth/dev?login=maria", follow_redirects=False)
+            assert r.status_code in (200, 302, 303, 307)
+            full = client.get("/api/proposals").json()
+            summary = client.get("/api/proposals?summary=1").json()
+            assert len(summary) == len(full)
+            assert len(summary) >= 1
+            for s_row, f_row in zip(summary, full, strict=True):
+                assert s_row["id"] == f_row["id"]
+                assert s_row["can_decide"] == f_row["can_decide"]
+                assert s_row["waits_on_me"] == f_row["waits_on_me"]
+                assert "action" not in s_row
+    finally:
+        await h.close()

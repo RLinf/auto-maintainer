@@ -31,6 +31,7 @@ via web APIs to bypass the check.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import weakref
@@ -48,10 +49,14 @@ log = logging.getLogger(__name__)
 _KNOWN_CHATS_STATE = "feishu_known_chats"
 _GROUP_MEMBERS_CACHE_STATE = "feishu_group_members_cache"
 _CACHE_TTL_SECONDS = 300.0
+_STALE_TTL_SECONDS = 6 * 3600.0
 
 # Weakly keyed by service.store so test stores are evicted automatically.
 _STORE_CACHE: weakref.WeakKeyDictionary[
     Any, dict[tuple[str, ...], tuple[float, frozenset[str]]]
+] = weakref.WeakKeyDictionary()
+_INFLIGHT: weakref.WeakKeyDictionary[
+    Any, dict[tuple[str, ...], asyncio.Task[frozenset[str]]]
 ] = weakref.WeakKeyDictionary()
 
 
@@ -59,11 +64,14 @@ def invalidate_feishu_group_cache(store: Any | None = None) -> None:
     """Clear the in-memory Feishu group member cache (all stores or one)."""
     if store is None:
         _STORE_CACHE.clear()
+        _INFLIGHT.clear()
         return
     try:
         _STORE_CACHE.pop(store, None)
+        _INFLIGHT.pop(store, None)
     except TypeError:
         _STORE_CACHE.clear()
+        _INFLIGHT.clear()
 
 
 def is_feishu_memory_path(path: str) -> bool:
@@ -126,9 +134,10 @@ async def _group_member_open_ids(
 ) -> frozenset[str]:
     """Return lowercase ``ou_...`` open_ids of all members in ``chat_ids``.
 
-    Uses a 5-minute in-memory TTL cache and persists successful fetches to SQLite
-    state so transient Feishu API hiccups fall back to the last verified list
-    while still failing closed when no verified list exists.
+    Uses a 5-minute fresh in-memory TTL with stale-while-revalidate up to
+    ``_STALE_TTL_SECONDS`` and in-flight coalescing, and persists successful fetches
+    to SQLite state so transient Feishu API hiccups fall back to the last verified
+    list while still failing closed when no verified list exists.
     """
     feishu = service.a.feishu
     if not chat_ids or feishu is None:
@@ -136,7 +145,7 @@ async def _group_member_open_ids(
 
     key = tuple(chat_ids)
     now_mono = time.monotonic()
-    store_bucket: dict[tuple[str, ...], tuple[float, frozenset[str]]] | None = None
+    cached: tuple[float, frozenset[str]] | None = None
     try:
         store_bucket = _STORE_CACHE.get(service.store)
         if store_bucket is not None:
@@ -144,62 +153,98 @@ async def _group_member_open_ids(
             if cached is not None and (now_mono - cached[0]) < _CACHE_TTL_SECONDS:
                 return cached[1]
     except TypeError:
-        store_bucket = None
+        cached = None
 
-    persisted_raw = await service.store.get_state(_GROUP_MEMBERS_CACHE_STATE)
-    persisted_chats: dict[str, Any] = (
-        dict(persisted_raw.get("chats") or {})
-        if isinstance(persisted_raw, dict)
-        and isinstance(persisted_raw.get("chats"), dict)
-        else {}
-    )
+    async def _fetch() -> frozenset[str]:
+        persisted_raw = await service.store.get_state(_GROUP_MEMBERS_CACHE_STATE)
+        persisted_chats: dict[str, Any] = (
+            dict(persisted_raw.get("chats") or {})
+            if isinstance(persisted_raw, dict)
+            and isinstance(persisted_raw.get("chats"), dict)
+            else {}
+        )
 
-    union: set[str] = set()
-    dirty = False
-    now_iso = datetime.now(UTC).isoformat()
+        union: set[str] = set()
+        dirty = False
+        now_iso = datetime.now(UTC).isoformat()
 
-    for cid in chat_ids:
+        for cid in chat_ids:
+            try:
+                members = await feishu.list_chat_members(cid)
+                oids = sorted(
+                    {
+                        str(m.get("open_id") or "").strip().lower()
+                        for m in (members or [])
+                        if isinstance(m, dict)
+                        and str(m.get("open_id") or "")
+                        .strip()
+                        .lower()
+                        .startswith("ou_")
+                    }
+                )
+                union.update(oids)
+                persisted_chats[cid] = {"open_ids": oids, "updated_at": now_iso}
+                dirty = True
+            except Exception:
+                log.warning(
+                    "feishu_access: list_chat_members failed for %s; falling back to persisted cache",
+                    cid,
+                    exc_info=True,
+                )
+                entry = persisted_chats.get(cid)
+                if isinstance(entry, dict) and isinstance(entry.get("open_ids"), list):
+                    for raw_oid in entry["open_ids"]:
+                        oid = str(raw_oid or "").strip().lower()
+                        if oid.startswith("ou_"):
+                            union.add(oid)
+
+        if dirty:
+            try:
+                await service.store.set_state(
+                    _GROUP_MEMBERS_CACHE_STATE, {"chats": persisted_chats}
+                )
+            except Exception:
+                log.debug(
+                    "feishu_access: failed to persist member cache", exc_info=True
+                )
+
+        result = frozenset(union)
         try:
-            members = await feishu.list_chat_members(cid)
-            oids = sorted(
-                {
-                    str(m.get("open_id") or "").strip().lower()
-                    for m in (members or [])
-                    if isinstance(m, dict)
-                    and str(m.get("open_id") or "").strip().lower().startswith("ou_")
-                }
-            )
-            union.update(oids)
-            persisted_chats[cid] = {"open_ids": oids, "updated_at": now_iso}
-            dirty = True
-        except Exception:
-            log.warning(
-                "feishu_access: list_chat_members failed for %s; falling back to persisted cache",
-                cid,
-                exc_info=True,
-            )
-            entry = persisted_chats.get(cid)
-            if isinstance(entry, dict) and isinstance(entry.get("open_ids"), list):
-                for raw_oid in entry["open_ids"]:
-                    oid = str(raw_oid or "").strip().lower()
-                    if oid.startswith("ou_"):
-                        union.add(oid)
+            bucket = _STORE_CACHE.setdefault(service.store, {})
+            bucket[key] = (time.monotonic(), result)
+        except TypeError:
+            pass
+        return result
 
-    if dirty:
-        try:
-            await service.store.set_state(
-                _GROUP_MEMBERS_CACHE_STATE, {"chats": persisted_chats}
-            )
-        except Exception:
-            log.debug("feishu_access: failed to persist member cache", exc_info=True)
-
-    result = frozenset(union)
+    inflight_bucket: dict[tuple[str, ...], asyncio.Task[frozenset[str]]] | None = None
+    task: asyncio.Task[frozenset[str]] | None = None
     try:
-        bucket = _STORE_CACHE.setdefault(service.store, {})
-        bucket[key] = (now_mono, result)
+        inflight_bucket = _INFLIGHT.setdefault(service.store, {})
+        task = inflight_bucket.get(key)
     except TypeError:
-        pass
-    return result
+        inflight_bucket = None
+
+    if task is None or task.done():
+        task = asyncio.create_task(_fetch())
+        if inflight_bucket is not None:
+            inflight_bucket[key] = task
+
+            def _cleanup(
+                done: asyncio.Task[frozenset[str]],
+                bucket: dict[
+                    tuple[str, ...], asyncio.Task[frozenset[str]]
+                ] = inflight_bucket,
+            ) -> None:
+                if bucket.get(key) is done:
+                    bucket.pop(key, None)
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(_cleanup)
+
+    if cached is not None and (now_mono - cached[0]) < _STALE_TTL_SECONDS:
+        return cached[1]
+    return await asyncio.shield(task)
 
 
 async def _user_bound_open_ids(

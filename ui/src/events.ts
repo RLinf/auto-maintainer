@@ -15,13 +15,15 @@ const INVALIDATES: Record<string, string[][]> = {
   "memory.changed": [["memory"], ["profile"], ["repos"], ["settings"], ["my-agents"], ["lessons"]],
   "pr.opened": [["prs"], ["repos"], ["merge-schedule"]],
   "pr.synchronized": [["prs"], ["pr"], ["merge-schedule"]],
-  "pr.updated": [["prs"], ["pr"], ["merge-schedule"]],
-  "pr.labeled": [["prs"], ["pr"], ["merge-schedule"]],
+  // High-frequency poll events refresh costly lists via ``SLOW`` (batched) instead
+  // of firing a full reload on every PR during a poll burst.
+  "pr.updated": [["pr"]],
+  "pr.labeled": [["pr"]],
   "pr.closed": [["prs"], ["repos"], ["merge-schedule"]],
   "pr.review_submitted": [["pr"], ["prs"], ["merge-schedule"]],
   "pr.comment": [["pr"], ["prs"]],
-  "pr.refreshed": [["pr"], ["prs"], ["merge-schedule"]],
-  "checks.completed": [["pr"], ["ci"], ["merge-schedule"]],
+  "pr.refreshed": [["pr"]],
+  "checks.completed": [["pr"], ["ci"]],
   "merge.armed": [["pr"], ["merge-schedule"]],
   "merge.disarmed": [["pr"], ["merge-schedule"]],
   "merge.queue": [["merge-schedule"]],
@@ -61,6 +63,10 @@ const SLOW: Record<string, string[][]> = {
   "job.progress": [["work"]],
   // A finished job may have changed a PR's priority, review state, score, or issue diagnosis.
   "job.finished": [["work"], ["prs"], ["pr"], ["issues"], ["issue"]],
+  "pr.updated": [["prs"], ["merge-schedule"]],
+  "pr.labeled": [["prs"], ["merge-schedule"]],
+  "pr.refreshed": [["prs"], ["merge-schedule"]],
+  "checks.completed": [["merge-schedule"]],
 };
 const SLOW_MS = 3000;
 

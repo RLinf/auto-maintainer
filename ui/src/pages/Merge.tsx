@@ -6,13 +6,13 @@
 // gate (a non-maintainer's change becomes a proposal).
 
 import { ResolveConflictsButton } from "../proposal";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAgent } from "../agent";
 import { api } from "../api";
 import { Empty, ErrorBox, PageHead, prPath, Section, useAct, When } from "../components";
-import { useRepos } from "../data";
+import { useMe, useRepos } from "../data";
 import { BranchCiAlertBanner } from "../branchCi";
 import { FixCiButton } from "../fixCi";
 import { useT } from "../i18n";
@@ -282,16 +282,18 @@ const FORK_APPROVAL: Record<string, string> = {
 
 export default function MergePage() {
   const t = useT();
+  const me = useMe();
   const repos = useRepos();
-  const names = (repos.data ?? []).map((r) => r.repo).sort((a, b) => a.localeCompare(b));
+  const names = (repos.data ? repos.data.map((r) => r.repo) : (me.data?.repos ?? [])).slice().sort((a, b) => a.localeCompare(b));
   const [scope, setScope] = useRepoScope(names);
   const toast = useToast();
   const q = useQuery({
     queryKey: ["merge-schedule", scope],
     queryFn: () => api.get<MergeView>(`/api/merge-schedule/${scope}/view`),
     enabled: !!scope,
-    // Faster while every PR is being read again, so the lists and the count follow along.
-    refetchInterval: (query) => (query.state.data?.checking ? 2_000 : 20_000),
+    placeholderData: keepPreviousData,
+    // Faster while every PR is being read again; SSE pushes live changes otherwise.
+    refetchInterval: (query) => (query.state.data?.checking ? 2_000 : 60_000),
   });
   const v = q.data;
   const check = useAct(() => api.post<{ started: boolean; prs: number }>(`/api/merge-schedule/${scope}/check`), [["merge-schedule"]]);
@@ -344,7 +346,7 @@ export default function MergePage() {
         }
       />
       <RepoTabs names={names} scope={scope} onPick={setScope} />
-      {repos.isLoading || (q.isLoading && !!scope) ? (
+      {(!scope && repos.isLoading) || (q.isLoading && !v && !!scope) ? (
         <Skeleton rows={6} />
       ) : !scope ? (
         <Empty icon="merge">{t("No repository here yet.")}</Empty>

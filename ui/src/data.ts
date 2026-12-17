@@ -73,6 +73,26 @@ export function useNewBuild(): boolean {
   return !!OWN_BUILD && !!build && build !== OWN_BUILD;
 }
 
+export interface ProposalSummary {
+  id: string;
+  action_id: string;
+  repo: string;
+  state: string;
+  created_at: string;
+  requester?: string | null;
+  can_decide?: boolean;
+  waits_on_me?: boolean;
+  can_edit?: boolean;
+}
+
+export function useProposalSummary(enabled = true) {
+  return useQuery({
+    queryKey: ["proposals", "pending", "summary"],
+    queryFn: () => api.get<ProposalSummary[]>("/api/proposals?summary=1"),
+    enabled,
+  });
+}
+
 export function useProposals(enabled = true) {
   return useQuery({
     queryKey: ["proposals", "pending"],
