@@ -276,7 +276,7 @@ def test_render_review_puts_only_lines_the_diff_shows_inline() -> None:
     def finding(n: int, line: int, start: int | None = None, **kw: str) -> dict:
         return {
             "id": f"F{n}",
-            "severity": "minor",
+            "severity": "major",
             "category": "correctness",
             "title": f"T{n}",
             "body": f"body {n}",
@@ -388,14 +388,14 @@ def test_a_skills_own_headings_are_not_doubled() -> None:
 
 
 def test_a_skills_own_format_lists_the_findings_its_sections_refer_to() -> None:
-    finding = {"severity": "minor", "category": "docs", "title": "t"}
+    finding = {"severity": "major", "category": "docs", "title": "t"}
     result = ReviewResult.model_validate(
         {
             "summary": "s",
             "recommendation": "Changes requested",
             "sections": {"### 9. What is your recommendation?": "Fix `F1` and `F2`."},
             "findings": [
-                {**finding, "id": "F1", "severity": "major", "body": "Push it."},
+                {**finding, "id": "F1", "body": "Push it."},
                 {
                     **finding,
                     "id": "F2",
@@ -412,7 +412,7 @@ def test_a_skills_own_format_lists_the_findings_its_sections_refer_to() -> None:
         "### 9. What is your recommendation?\n\nFix `F1` and `F2`.\n\n"
         "### Findings\n\n"
         "- **F1 · major · docs: t**\n  Push it.\n"
-        "- **F2 · minor · docs: t** (`a.py:3`)"
+        "- **F2 · major · docs: t** (`a.py:3`)"
     )
     assert out.comments[0].body == "Rename it.", "inline text keeps the skill's form"
 
@@ -424,6 +424,98 @@ def test_a_skills_own_format_lists_the_findings_its_sections_refer_to() -> None:
     clean = result.model_copy(update={"findings": []})
     out = render_review(clean, profile, set(), own_format=True)
     assert "Findings" not in out.body
+
+
+def test_minor_and_nit_findings_stay_out_of_inline_threads() -> None:
+    """Only critical/major findings create GitHub inline review threads; minor/nit
+    render in a collapsible non-blocking <details> block so they never trip
+    threads_resolved merge gates."""
+    from auto_maintainer.domain.review import (
+        FollowupResult,
+        converged_recommendation,
+        filter_review_findings,
+        render_followup,
+    )
+
+    profile = RepoProfile(repo="acme/widget")
+    result = ReviewResult.model_validate(
+        {
+            "summary": "Summary",
+            "recommendation": "Changes requested",
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "major",
+                    "category": "correctness",
+                    "title": "Real bug",
+                    "body": "Crashes on empty input.",
+                    "path": "x.py",
+                    "line": 10,
+                },
+                {
+                    "id": "F2",
+                    "severity": "minor",
+                    "category": "style",
+                    "title": "Rename helper",
+                    "body": "Prefer clearer name.",
+                    "path": "x.py",
+                    "line": 20,
+                },
+                {
+                    "id": "F3",
+                    "severity": "nit",
+                    "category": "docs",
+                    "title": "Typo in comment",
+                    "body": "Fix typo.",
+                    "path": "x.py",
+                    "line": 30,
+                },
+            ],
+        }
+    )
+    rendered = render_review(result, profile, {"x.py"})
+    assert [c.line for c in rendered.comments] == [10]
+    assert "<details>" in rendered.body
+    assert "Non-blocking suggestions (2 minor/nit" in rendered.body
+    assert "Rename helper" in rendered.body and "Typo in comment" in rendered.body
+
+    # Dropping F1 via filter_review_findings automatically converges Changes requested -> Ready.
+    filtered = filter_review_findings(result, {"F2", "F3"}, profile)
+    assert [f.id for f in filtered.findings] == ["F2", "F3"]
+    assert filtered.recommendation == "Ready"
+    assert render_review(filtered, profile, {"x.py"}).comments == []
+
+    # Same graded rule on follow-ups: only critical/major new findings go inline.
+    fu = FollowupResult.model_validate(
+        {
+            "statuses": [{"id": "F1", "status": "resolved", "fixed_in": "b" * 40}],
+            "new_findings": [
+                {
+                    "id": "F2",
+                    "severity": "nit",
+                    "category": "style",
+                    "title": "Minor polish",
+                    "body": "Optional cleanup.",
+                    "path": "x.py",
+                    "line": 12,
+                }
+            ],
+            "recommendation": "Ready",
+        }
+    )
+    fu_rendered = render_followup(fu, "b" * 40, "a" * 40, profile, diff_paths={"x.py"})
+    assert fu_rendered.comments == []
+    assert "<details>" in fu_rendered.body and "Minor polish" in fu_rendered.body
+    assert converged_recommendation(
+        "Changes requested", profile, has_blocking=False
+    ) == (
+        "Ready",
+        "ready",
+    )
+    assert converged_recommendation("Blocked", profile, has_blocking=False) == (
+        "Blocked",
+        "blocked",
+    )
 
 
 def test_dropped_inline_findings_stay_in_the_main_comment_with_own_findings_section() -> (

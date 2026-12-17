@@ -79,8 +79,17 @@ export default function PrPage({ me }: { me: Me }) {
   const row = rows.data?.find((p) => p.repo === full && String(p.number) === number);
   const keys = [["pr"], ["prs"]];
   const [reviewer, setReviewer] = useAgentChoice("review");
+  const [autoReproduceOnce, setAutoReproduceOnce] = useState(false);
   const agentOpts = useAgentOptions(reviewer, "review");
-  const review = useAct((full: boolean = false) => api.post<ReviewStart>(`${base}/review`, { agent: agentOpts.current || null, full }), [...keys, ["proposals"]]);
+  const review = useAct(
+    (opts: { full?: boolean; reproduce?: boolean } = {}) =>
+      api.post<ReviewStart>(`${base}/review`, {
+        agent: agentOpts.current || null,
+        full: !!opts.full,
+        reproduce: !!opts.reproduce,
+      }),
+    [...keys, ["proposals"]],
+  );
   const arm = useAct(() => api.post(`${base}/merge`), keys);
   const disarm = useAct(() => api.del(`${base}/merge`), keys);
   const d = detail.data;
@@ -124,26 +133,33 @@ export default function PrPage({ me }: { me: Me }) {
   // Reviewed before: the button follows up on what changed; its menu also offers a
   // full review of the whole PR again.
   const followsUp = !!d.review_state.reviewed_sha && !d.own_review;
-  const startReview = (full: boolean) =>
-    review.mutate(full, {
-      onSuccess: (o) =>
-        toast(
-          o.run === "review" || o.run === "followup"
-            ? {
-                title: full ? t("Full review requested") : t("Review requested"),
-                body: t("Watch the agent work; the draft comes back to you to edit and post."),
-                icon: "pr",
-                action: o.event ? { label: t("Watch"), onClick: () => openJob(o.event as string) } : undefined,
-              }
-            : o.run === "skip"
-              ? { title: t("Nothing to review"), body: o.reason, icon: "check" }
-              : {
-                  title: o.run === "joined" ? t("Already being reviewed") : t("Already drafted"),
-                  body: `${o.by ?? "—"} · ${agentName(o.agent) || t("Default agent")}`,
+  const startReview = (full: boolean, reproduce: boolean = autoReproduceOnce) =>
+    review.mutate(
+      { full, reproduce },
+      {
+        onSuccess: (o) => {
+          setAutoReproduceOnce(false);
+          toast(
+            o.run === "review" || o.run === "followup"
+              ? {
+                  title: full ? t("Full review requested") : t("Review requested"),
+                  body: reproduce
+                    ? t("Automatic reproduction is enabled for this run; watch the agent work.")
+                    : t("Watch the agent work; the draft comes back to you to edit and post."),
                   icon: "pr",
-                },
-        ),
-    });
+                  action: o.event ? { label: t("Watch"), onClick: () => openJob(o.event as string) } : undefined,
+                }
+              : o.run === "skip"
+                ? { title: t("Nothing to review"), body: o.reason, icon: "check" }
+                : {
+                    title: o.run === "joined" ? t("Already being reviewed") : t("Already drafted"),
+                    body: `${o.by ?? "—"} · ${agentName(o.agent) || t("Default agent")}`,
+                    icon: "pr",
+                  },
+          );
+        },
+      },
+    );
   const job = row?.review_activity.job;
   const reviewing = !!job && ["queued", "running", "waiting"].includes(job.status);
   const reviewingText = reviewing
@@ -255,9 +271,31 @@ export default function PrPage({ me }: { me: Me }) {
                         >
                           {t("Full review")}
                         </MenuItem>
-                        <div className="menu-sep" />
                       </>
                     )}
+                    <MenuItem
+                      icon="server"
+                      checked={autoReproduceOnce}
+                      disabled={review.isPending}
+                      title={t("Allow the reviewing agent to start a background end-to-end reproduction automatically on this single run")}
+                      onClick={() => {
+                        setAutoReproduceOnce(!autoReproduceOnce);
+                      }}
+                    >
+                      {t("Allow automatic reproduction (this run)")}
+                    </MenuItem>
+                    <MenuItem
+                      icon="server"
+                      disabled={review.isPending}
+                      title={t("Start review now with automatic background reproduction allowed for this run")}
+                      onClick={() => {
+                        close();
+                        startReview(false, true);
+                      }}
+                    >
+                      {followsUp ? t("Follow up + allow auto-reproduce") : t("Review + allow auto-reproduce")}
+                    </MenuItem>
+                    <div className="menu-sep" />
                     <div className="menu-label">{t("Which agent does it")}</div>
                     <MenuItem
                       checked={!agentOpts.current}

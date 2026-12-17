@@ -380,6 +380,17 @@ class ActionPipeline:
                 reason=f"draft for {action.draft_for}",
             )
         if (
+            action.kind == ActionKind.LAB_REPRODUCE
+            and action.payload.get("proposed_by_review")
+            and not self.capped(action.repo)
+            and decision.kind in (DecisionKind.SHADOW, DecisionKind.EXECUTE)
+        ):
+            decision = Decision(
+                kind=DecisionKind.PROPOSE,
+                rule="review_reproduction_proposal",
+                reason="proposed by review; approve to run on test machine",
+            )
+        if (
             self.standby
             and (
                 (action.kind in SCHEDULED and action.provenance.scheduled_by)
@@ -464,7 +475,11 @@ class ActionPipeline:
                     source="pipeline",
                 )
             )
-            if action.kind in RUN_ON_REQUEST and action.draft_for:
+            if (
+                action.kind in RUN_ON_REQUEST
+                and action.draft_for
+                and not action.payload.get("proposed_by_review")
+            ):
                 await self.approve(proposal.id, action.draft_for)
                 return await self.store.get_action(action.id) or record
             if await self._revised_on_request(action):

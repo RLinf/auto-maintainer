@@ -1077,6 +1077,10 @@ export interface ReviewGuides {
   quick_quality: boolean;
   /** Whether a ready first review proposes the repository's ci_gate label. */
   suggest_ci_gate: boolean;
+  /** How review-triggered reproductions (lab --reproduce) run: propose (default), auto, or manual. */
+  reproduce_mode: "propose" | "auto" | "manual";
+  /** Natural-language guidance on which PRs warrant full end-to-end reproduction. */
+  reproduce_guide: string | null;
   /** Minimum review quality score (0-100) for automatic review reproductions, or null. */
   reproduce_min_score: number | null;
   /** Configured labels.roles.ci_gate name, if any. */

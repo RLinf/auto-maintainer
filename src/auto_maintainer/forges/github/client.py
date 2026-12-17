@@ -120,7 +120,7 @@ class GitHubClient:
         max_rate_wait: float = 60.0,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-        etag_cache_size: int = 2048,
+        etag_cache_size: int = 512,
     ) -> None:
         self.tokens = tokens
         self.api_url = api_url.rstrip("/")
@@ -325,7 +325,7 @@ class GitHubClient:
         self._raise_for(resp, "GET", path)
         body = _body(resp)
         etag = resp.headers.get("etag")
-        if etag:
+        if etag and len(resp.content) <= 262_144:
             self._etags[key] = (etag, body)
             self._etags.move_to_end(key)
             while len(self._etags) > self._etag_size:

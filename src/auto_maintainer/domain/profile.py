@@ -241,12 +241,23 @@ class Review(_Section):
     """How the reviewing agent judges the PR's quality from 0 to 100, once its review
     is written; ``None`` uses the service's default
     (``playbooks.prompts.DEFAULT_QUALITY_GUIDE``)."""
+    reproduce_mode: Literal["propose", "auto", "manual"] = "propose"
+    """How heavy end-to-end reproductions requested by a review agent
+    (``lab --reproduce``) are handled (in-review ad-hoc testing via ``lab -- '...'``
+    always runs automatically under ``lab.review``). ``propose`` (default): the
+    review drafts a pending ``lab.reproduce`` proposal for a maintainer to approve
+    with one click; ``auto``: runs automatically in the background (gated by
+    ``reproduce_min_score`` when set); ``manual``: reviews never trigger or propose
+    ``lab --reproduce``."""
+    reproduce_guide: str | None = Field(default=None, max_length=8000)
+    """Natural-language guidance telling the reviewing agent which PRs warrant a full
+    end-to-end reproduction (``lab --reproduce``) and which should skip it."""
     reproduce_min_score: int | None = Field(default=None, ge=0, le=100)
     """Minimum review quality score (0 to 100) required before a review's automatic
-    reproduction (``lab.review``) runs. When set, ``lab --reproduce`` during a review
-    or follow-up waits for the review's quality score and skips the reproduction if
-    the score is missing or below this threshold. ``None`` imposes no threshold;
-    manual reproductions (``lab.reproduce``) are unaffected."""
+    reproduction runs (in ``reproduce_mode: auto``). When set, ``lab --reproduce``
+    during a review or follow-up waits for the review's quality score and skips the
+    reproduction if the score is missing or below this threshold. ``None`` imposes no
+    threshold; manual and proposed reproductions are unaffected."""
 
     def meaning_of(self, recommendation: str | None) -> str | None:
         """Map a recommendation label back to ``ready``, ``changes``, or ``blocked``."""

@@ -41,10 +41,12 @@ from ..domain.ports import Store
 from ..domain.profile import RepoProfile
 from ..domain.records import JobStatus
 from ..domain.review import (
+    BLOCKING_SEVERITIES,
     DismissedFinding,
     ReviewResult,
     ReviewState,
     classify_review_state,
+    converged_recommendation,
     render_review,
 )
 from ..domain.snapshot import PrSnapshot, PrState
@@ -259,6 +261,7 @@ class ReviewPlaybook(Playbook):
                             info.default_branch,
                             workdir,
                             machine,
+                            allow_auto_reproduce=bool(request and request.reproduce),
                         ),
                         workdir=workdir,
                         skill_dirs=ctx.skill_dirs(),
@@ -322,14 +325,10 @@ class ReviewPlaybook(Playbook):
         await forget_report(ctx)
 
         result.labels = accepted_labels(result.labels, choices, limit)
-        meaning = profile.review.meaning_of(result.recommendation)
-        if meaning is None:
-            meaning = (
-                "changes"
-                if any(f.severity in ("critical", "major") for f in result.findings)
-                else "ready"
-            )
-            result.recommendation = profile.review.recommendations[meaning]
+        has_blocking = any(f.severity in BLOCKING_SEVERITIES for f in result.findings)
+        result.recommendation, meaning = converged_recommendation(
+            result.recommendation, profile, has_blocking=has_blocking
+        )
         rendered = render_review(
             result,
             profile,
@@ -505,13 +504,17 @@ async def review_prompt(
     base_ref: str,
     workdir: Path,
     machine: ReviewMachine,
+    *,
+    allow_auto_reproduce: bool = False,
 ) -> str:
     """What the review agent reads: the skill to use on the PR, as a person asks for a
     review, then only what the skill cannot know: who it works for, the test machine,
     and operational lessons. Prior rejected proposals stay out of this audit turn so
     fresh full reviews remain unanchored."""
     if machine.token:
-        testing = machine.testing(ctx, reproduce=True)
+        testing = machine.testing(
+            ctx, reproduce=True, allow_auto_reproduce=allow_auto_reproduce
+        )
     else:
         testing = NOTHING_RUNS.format(
             note=machine.note or "No test machine is attached to this review."

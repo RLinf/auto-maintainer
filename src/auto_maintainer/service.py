@@ -160,9 +160,11 @@ from .playbooks.base import (
 from .playbooks.dispatch_plan import load_digest_config
 from .playbooks.feishu_notify import resolve_user_feishu_target
 from .playbooks.prompts import told_block
+from .playbooks.requests import review_request
 from .playbooks.review_session import (
     REPRODUCTION_BRIEF_CHARS,
     REVIEW_REPRODUCTION,
+    effective_reproduce_mode,
     review_reproduction_event,
 )
 from .profiles.gate import OWNER_APPROVAL, ConfigGate, GateDecision
@@ -217,7 +219,7 @@ SCOPE_REQUEST_GAP = timedelta(minutes=30)
 """How long after asking for a scope the service waits before it asks again on its
 own; the owner may ask again at any time."""
 
-JOBS_KEPT = timedelta(days=7)
+JOBS_KEPT = timedelta(days=2)
 """How long a finished bookkeeping job (the ``io`` pool: hygiene, scans, drift, the
 schedulers' ticks; thousands a day, most ending unchanged) stays in the store
 (``Service.clean_disk``). Each such job's key holds its event's id or its day, so
@@ -366,6 +368,7 @@ class Service:
         ] = {}
         self._code_watch_lock = asyncio.Lock()
         self._views: dict[tuple[str, ...], tuple[datetime, Any]] = {}
+        self._views_max = 1024
         self._views_dropped = 0
         """How many times ``forget_views`` dropped kept views: a read that started
         before a drop keeps nothing, so it cannot bring back what the change retired."""
@@ -401,7 +404,7 @@ class Service:
             settings.host_overrides,
         )
         self.gate = ConfigGate(
-            adapters.forge,
+            adapters.actuator_reader,
             settings.identities | {settings.login},
             maintainers=self.governance.maintainers_of,
         )
@@ -1047,16 +1050,25 @@ class Service:
     async def posted_as_people(self, repo: str) -> frozenset[str]:
         """Review actions of this service that a maintainer posted as themselves; their
         markers count as the service's reviews whoever's account posted them."""
-        return frozenset(
-            record.action.id
-            for record in await self.store.list_actions(
-                repo=repo,
-                kinds=[ActionKind.REVIEW_POST],
-                statuses=[ActionStatus.EXECUTED],
-                limit=1000,
-                payload=[],
+
+        async def _load() -> frozenset[str]:
+            return frozenset(
+                record.action.id
+                for record in await self.store.list_actions(
+                    repo=repo,
+                    kinds=[ActionKind.REVIEW_POST],
+                    statuses=[ActionStatus.EXECUTED],
+                    limit=1000,
+                    payload=[],
+                )
+                if record.post_as
             )
-            if record.post_as
+
+        return await self.view_cached(
+            ("posted_as_people", repo),
+            _load,
+            seconds=60,
+            stale_seconds=300,
         )
 
     # -- lifecycle -------------------------------------------------------------------
@@ -1522,6 +1534,14 @@ class Service:
         kept = await self.a.store.get_state(key)
         if isinstance(kept, dict) and (kept.get("event") or kept.get("pending")):
             if kept.get("pending"):
+                if kept.get("mode") == "propose":
+                    return {
+                        "started": False,
+                        "proposed": True,
+                        "note": "A reproduction brief is already queued as a proposal "
+                        "for this review; a maintainer can approve it once the review "
+                        "finishes.",
+                    }
                 return {
                     "started": False,
                     "deferred": True,
@@ -1537,11 +1557,45 @@ class Service:
             return {"error": "the brief is empty"}
         lab = str(owner.get("lab") or "")
         profile = await self.profiles.active(job.repo) if job.repo else None
+        allow_auto = False
+        if job.events:
+            with contextlib.suppress(Exception):
+                req = review_request(Event.model_validate(job.events[0]))
+                allow_auto = bool(req and req.reproduce)
+        mode = effective_reproduce_mode(profile, allow_auto=allow_auto)
+        if mode == "manual":
+            return {
+                "started": False,
+                "disabled": True,
+                "note": "Automatic background reproduction is disabled for this review; "
+                "finish your review using targeted `lab --` checks. Maintainers can "
+                "start a full reproduction manually from the PR page or chat.",
+            }
+        if mode == "propose":
+            await self.a.store.set_state(
+                key,
+                {
+                    "pending": True,
+                    "mode": "propose",
+                    "lab": lab,
+                    "brief": brief.strip()[:REPRODUCTION_BRIEF_CHARS],
+                    "at": self.clock.now().isoformat(),
+                },
+            )
+            return {
+                "started": False,
+                "proposed": True,
+                "note": f"The reproduction brief for {lab} is queued as a proposal for "
+                "a maintainer to approve once your review finishes. Finish your review "
+                "now without claiming the reproduction is underway; if approved and "
+                "run, an agent will revise your review with its results.",
+            }
         if profile is not None and profile.review.reproduce_min_score is not None:
             await self.a.store.set_state(
                 key,
                 {
                     "pending": True,
+                    "mode": "auto",
                     "lab": lab,
                     "brief": brief.strip()[:REPRODUCTION_BRIEF_CHARS],
                     "at": self.clock.now().isoformat(),
@@ -1949,6 +2003,11 @@ class Service:
             and event.payload.get("kind") in _CODE_PR_ACTIONS
         ):
             self.forget_views("service_prs")
+        if (
+            event.kind == EventKind.ACTION_EXECUTED
+            and event.payload.get("kind") == ActionKind.REVIEW_POST
+        ):
+            self.forget_views("posted_as_people")
         if (
             event.kind == EventKind.ACTION_EXECUTED
             and event.repo
@@ -2465,6 +2524,18 @@ class Service:
                 if done.cancelled() or done.exception() is not None:
                     return  # the next view reads again
                 if self._views_dropped == dropped:
+                    if len(self._views) >= self._views_max:
+                        cutoff = now - timedelta(seconds=VIEW_STALE_LIMIT)
+                        for stale_key in [
+                            k for k, (at, _) in self._views.items() if at < cutoff
+                        ]:
+                            del self._views[stale_key]
+                        if len(self._views) >= self._views_max:
+                            oldest = sorted(
+                                self._views.items(), key=lambda kv: kv[1][0]
+                            )
+                            for old_key, _ in oldest[: len(self._views) // 4 + 1]:
+                                del self._views[old_key]
                     self._views[key] = (now, done.result())
 
             reading.add_done_callback(kept)

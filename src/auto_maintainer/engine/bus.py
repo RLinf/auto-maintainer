@@ -100,7 +100,11 @@ class EventBus:
                         await handler(event)
                     except Exception:
                         log.exception("event handler failed on %s", event.kind)
-                self.count += 1
+                if event.kind not in (
+                    EventKind.SCHEDULE_TICK,
+                    EventKind.PR_RECONCILED,
+                ):
+                    self.count += 1
                 for listener in list(self._listeners):
                     if listener.qsize() < 1000:
                         listener.put_nowait(event)

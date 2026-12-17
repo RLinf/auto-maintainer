@@ -124,6 +124,153 @@ function str(v: unknown): string {
   return typeof v === "string" ? v : "";
 }
 
+interface DraftFinding {
+  id: string;
+  severity: string;
+  title: string;
+  path?: string | null;
+  line?: number | null;
+}
+
+function draftFindings(result: unknown): DraftFinding[] {
+  if (!result || typeof result !== "object") return [];
+  const r = result as { findings?: unknown; new_findings?: unknown };
+  const raw = Array.isArray(r.findings)
+    ? r.findings
+    : Array.isArray(r.new_findings)
+      ? r.new_findings
+      : [];
+  const out: DraftFinding[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const f = item as Record<string, unknown>;
+    const id = str(f.id).trim();
+    if (!id) continue;
+    out.push({
+      id,
+      severity: str(f.severity) || "minor",
+      title: str(f.title) || id,
+      path: typeof f.path === "string" ? f.path : null,
+      line: typeof f.line === "number" ? f.line : null,
+    });
+  }
+  return out;
+}
+
+function FindingSelector({
+  findings,
+  busy,
+  onApply,
+}: {
+  findings: DraftFinding[];
+  busy: boolean;
+  onApply: (keepIds: string[]) => void;
+}) {
+  const t = useT();
+  const idsKey = findings.map((f) => f.id).join(",");
+  const [kept, setKept] = useState<string[]>(() => findings.map((f) => f.id));
+  useEffect(() => {
+    setKept(findings.map((f) => f.id));
+  }, [idsKey]);
+  const keptSet = useMemo(() => new Set(kept), [kept]);
+  const blockingIds = useMemo(
+    () => findings.filter((f) => f.severity === "critical" || f.severity === "major").map((f) => f.id),
+    [findings],
+  );
+  const changed = kept.length !== findings.length;
+  const hasAdvisory = blockingIds.length < findings.length;
+
+  const toggle = (id: string) => {
+    setKept((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  return (
+    <div
+      className="stack"
+      style={{
+        gap: 6,
+        padding: "8px 10px",
+        border: "1px solid var(--line)",
+        borderRadius: 8,
+        background: "var(--surface-2, var(--bg-soft, transparent))",
+      }}
+    >
+      <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <span className="small muted" style={{ fontWeight: 600 }}>
+          {t("Select findings to publish")} ({kept.length}/{findings.length})
+        </span>
+        {hasAdvisory && (
+          <button
+            type="button"
+            className="ghost sm"
+            disabled={busy}
+            onClick={() => setKept(blockingIds)}
+          >
+            {t("Blocking only (Critical / Major)")}
+          </button>
+        )}
+        {changed && (
+          <button
+            type="button"
+            className="ghost sm"
+            disabled={busy}
+            onClick={() => setKept(findings.map((f) => f.id))}
+          >
+            {t("Select all")}
+          </button>
+        )}
+        {changed && (
+          <button
+            type="button"
+            className="primary sm right"
+            disabled={busy}
+            onClick={() => onApply(kept)}
+          >
+            <Icon name="check" size={12} />
+            {busy ? t("Applying…") : t("Apply selection")}
+          </button>
+        )}
+      </div>
+      <div className="stack" style={{ gap: 4 }}>
+        {findings.map((f) => {
+          const isBlocking = f.severity === "critical" || f.severity === "major";
+          const checked = keptSet.has(f.id);
+          return (
+            <label
+              key={f.id}
+              className="row small"
+              style={{
+                gap: 6,
+                alignItems: "center",
+                cursor: "pointer",
+                opacity: checked ? 1 : 0.55,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={checked}
+                disabled={busy}
+                onChange={() => toggle(f.id)}
+              />
+              <span className="mono">{f.id}</span>
+              <span className={`pill ${isBlocking ? "status-warn" : ""}`} style={{ fontSize: "0.72rem", padding: "1px 6px" }}>
+                {f.severity}
+              </span>
+              <span style={{ textDecoration: checked ? "none" : "line-through" }}>{f.title}</span>
+              {f.path && (
+                <span className="mono muted" style={{ fontSize: "0.75rem" }}>
+                  {f.path}
+                  {f.line != null ? `:${f.line}` : ""}
+                </span>
+              )}
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function list(v: unknown): string[] {
   return Array.isArray(v) ? v.map(String) : [];
 }
@@ -227,6 +374,7 @@ export function ProposalCard({
   const [title, setTitle] = useState(str(payload.title));
   const [script, setScript] = useState(str(payload.script));
   const [setup, setSetup] = useState(str(payload.setup));
+  const [brief, setBrief] = useState(str(payload.brief));
   const [steps, setSteps] = useState(list(payload.steps).join("\n"));
   const [comments, setComments] = useState<InlineComment[]>(Array.isArray(payload.comments) ? (payload.comments as InlineComment[]) : []);
   const [asMe, setAsMe] = useState(readAsMe);
@@ -301,12 +449,14 @@ export function ProposalCard({
     ...(kind === "lab.reproduce"
       ? str(payload.script)
         ? { script, setup }
-        : {
-            steps: steps
-              .split("\n")
-              .map((x) => x.trim())
-              .filter(Boolean),
-          }
+        : str(payload.brief) || brief.trim()
+          ? { brief }
+          : {
+              steps: steps
+                .split("\n")
+                .map((x) => x.trim())
+                .filter(Boolean),
+            }
       : {}),
   });
   const warningKey = proposal.warnings.join("\n");
@@ -340,6 +490,10 @@ export function ProposalCard({
   }, [approve, proposal.state, recordStamp]);
   // Keeps the edits on the draft without posting it; posting later sends what was saved.
   const save = useAct(() => api.post(`/api/proposals/${proposal.id}/edit`, { payload: editedPayload() }), PROPOSAL_KEYS);
+  const filterFindings = useAct(
+    (keepIds: string[]) => api.post(`/api/proposals/${proposal.id}/findings`, { keep_ids: keepIds }),
+    PROPOSAL_KEYS,
+  );
   const reject = useAct((reason: string) => api.post(`/api/proposals/${proposal.id}/reject`, { reason }), PROPOSAL_KEYS);
   const reopen = useAct(() => api.post(`/api/proposals/${proposal.id}/reopen`, {}), PROPOSAL_KEYS);
 
@@ -385,6 +539,7 @@ export function ProposalCard({
             setTitle(str(payload.title));
             setScript(str(payload.script));
             setSetup(str(payload.setup));
+            setBrief(str(payload.brief));
             setComments(Array.isArray(payload.comments) ? (payload.comments as InlineComment[]) : []);
           } else if (collapsed) {
             onToggleCollapse?.();
@@ -415,6 +570,10 @@ export function ProposalCard({
     </button>
   );
   const findings = fixableFindings(payload.result);
+  const selectableFindings = useMemo(
+    () => (kind === "review.post" ? draftFindings(payload.result) : []),
+    [kind, payload.result],
+  );
   const approveLabel = isEdit
     ? t("Set on the PR as me")
     : isFix
@@ -466,6 +625,8 @@ export function ProposalCard({
       setScript={setScript}
       setup={setup}
       setSetup={setSetup}
+      brief={brief}
+      setBrief={setBrief}
       steps={steps}
       setSteps={setSteps}
       comments={comments}
@@ -559,6 +720,22 @@ export function ProposalCard({
             </button>
           ) : (
             <>
+              {kind === "review.post" && !done && edits && !editing && selectableFindings.length > 0 && (
+                <FindingSelector
+                  findings={selectableFindings}
+                  busy={filterFindings.isPending}
+                  onApply={(keepIds) =>
+                    filterFindings.mutate(keepIds, {
+                      onSuccess: () =>
+                        toast({
+                          title: t("Draft findings updated"),
+                          body: `${keepIds.length}/${selectableFindings.length}`,
+                          icon: "check",
+                        }),
+                    })
+                  }
+                />
+              )}
               {isTranslatable && !editing && !raw && (
                 <TranslationBar
                   tr={tr}
@@ -744,7 +921,7 @@ export function ProposalCard({
           {discuss}
         </div>
       )}
-      <ErrorBox error={approve.error || reject.error || save.error || reopen.error} />
+      <ErrorBox error={approve.error || reject.error || save.error || filterFindings.error || reopen.error} />
     </div>
   );
 }
@@ -765,6 +942,8 @@ function KindBody({
   setScript,
   setup,
   setSetup,
+  brief,
+  setBrief,
   steps,
   setSteps,
   comments,
@@ -789,6 +968,8 @@ function KindBody({
   setScript: (v: string) => void;
   setup: string;
   setSetup: (v: string) => void;
+  brief: string;
+  setBrief: (v: string) => void;
   steps: string;
   setSteps: (v: string) => void;
   comments: InlineComment[];
@@ -983,6 +1164,21 @@ function KindBody({
               <textarea className="mono-input" rows={Math.min(24, script.split("\n").length + 2)} value={script} onChange={(e) => setScript(e.target.value)} />
             ) : (
               <pre className="md-code">{str(payload.script)}</pre>
+            )}
+          </>
+        ) : str(payload.brief) || brief.trim() ? (
+          <>
+            <span className="small muted">{t("Reproduction brief")}</span>
+            {editing ? (
+              <textarea
+                className="prose editor"
+                rows={Math.min(20, Math.max(5, brief.split("\n").length + 2))}
+                value={brief}
+                onChange={(e) => setBrief(e.target.value)}
+                aria-label={t("Reproduction brief")}
+              />
+            ) : (
+              <Markdown text={str(payload.brief)} className="posted" />
             )}
           </>
         ) : (

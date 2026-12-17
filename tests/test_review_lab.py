@@ -361,10 +361,8 @@ async def test_review_prompt_is_clean_with_and_without_test_machine(
         assert "targeted GPU unit tests" in lab_review.prompt
         assert "real git worktree" in lab_review.prompt
         assert "You do not reproduce it yourself" not in lab_review.prompt
-        assert (
-            "Do not quit a reproduction over temporary or solvable blockers"
-            in lab_review.prompt
-        )
+        assert "Reserve `lab --reproduce` strictly" in lab_review.prompt
+        assert "draft a one-click reproduction proposal" in lab_review.prompt
         assert "earlier.work" not in lab_review.prompt
         assert (lab_review.min_timeout_seconds or 0) >= 6 * 3600 + 600
         actions = await h.store.list_actions(

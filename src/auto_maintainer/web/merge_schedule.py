@@ -971,7 +971,7 @@ def build_router() -> APIRouter:
         profile = await service.profiles.active(repo)
         if profile is None or not profile.merge.enabled:
             raise HTTPException(409, "merge scheduling is off for this repository")
-        perm = await service.a.forge.get_permission(repo, user.login)
+        perm = await service.a.actuator_reader.get_permission(repo, user.login)
         who = profile.merge.arming.who
         if who != "codeowners" and not perm.at_least(Permission(who)):
             raise HTTPException(

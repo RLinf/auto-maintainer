@@ -349,14 +349,25 @@ async def test_a_recorded_review_makes_the_next_push_a_follow_up(
     tmp_path: Path,
 ) -> None:
     """A review nobody posted (recorded in shadow) still counts: the next commit
-    gets a follow-up of its findings, not another full review."""
+    gets a follow-up — blind full review in turn 1, then reconciling the recorded
+    findings in turn 2 — not another first review."""
     from auto_maintainer.playbooks.requests import SETTLE_SECONDS
+    from auto_maintainer.testing.fakes import report
 
     h = await Harness.create(
         tmp_path, layer={"extends": ["dco"], "review": {"trigger": "events"}}
     )
     try:
         _answers(h)
+        h.runner.on("followup", lambda t: report("# Independent review\n\nLooks good."))
+        h.runner.on(
+            "form",
+            lambda t: {
+                "statuses": [{"id": "F1", "status": "resolved"}],
+                "new_findings": [],
+                "recommendation": "Ready",
+            },
+        )
         h.forge.put_pr(_pr(42, "a" * 40))
         await h.poll()
         assert len(_kinds(h, "review")) == 1
@@ -368,7 +379,11 @@ async def test_a_recorded_review_makes_the_next_push_a_follow_up(
         await h.settle()
         assert len(_kinds(h, "review")) == 1, "no second full review"
         [followup] = _kinds(h, "followup")
-        assert "Missing case" in followup.prompt, "it follows up the recorded findings"
+        assert "Missing case" not in followup.prompt, "turn 1 is a blind full review"
+        [form] = _kinds(h, "form")
+        assert "Missing case" in form.prompt, (
+            "turn 2 reconciles the recorded findings against the blind review"
+        )
     finally:
         await h.close()
 

@@ -31,7 +31,7 @@ from ..domain.actions import (
 )
 from ..domain.agents import AgentTask, TaskKind
 from ..domain.codeowners import codeowners_locations
-from ..domain.events import Event
+from ..domain.events import Event, EventKind
 from ..domain.profile import CheckSpec, RepoProfile
 from ..domain.snapshot import PrSnapshot
 from ..profiles.checks import (
@@ -63,7 +63,14 @@ class Hygiene(Playbook):
     triggers = PR_EVENTS
 
     def key(self, event: Event) -> str:
-        return f"hygiene:{event.repo}#{event.number}@{(event.sha or '-')[:12]}:{event.kind}:{event.id[-6:]}"
+        head = (event.sha or "-")[:12]
+        if event.kind == EventKind.PR_RECONCILED:
+            # Reconcile runs every ~15 minutes for every open PR; key once per
+            # (repo, number, head) instead of creating hundreds of skipped jobs/hour.
+            return f"hygiene:{event.repo}#{event.number}@{head}:reconciled"
+        return (
+            f"hygiene:{event.repo}#{event.number}@{head}:{event.kind}:{event.id[-6:]}"
+        )
 
     async def run(self, ctx: PlaybookContext, event: Event) -> PlaybookResult:
         profile = ctx.require_profile()

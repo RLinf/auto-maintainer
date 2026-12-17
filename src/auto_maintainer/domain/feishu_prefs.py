@@ -504,6 +504,18 @@ def proposal_action_buttons(
                 kind="primary",
             )
         )
+    elif kind == "lab.reproduce":
+        btns.append(
+            feishu_button(
+                "🧪 批准并复现" if zh else "🧪 Approve & reproduce",
+                {
+                    "am_action": "approve_proposal",
+                    "proposal_id": pid,
+                    "as_me": False,
+                },
+                kind="primary",
+            )
+        )
     elif kind in (
         "pr.approve",
         "pr.edit",

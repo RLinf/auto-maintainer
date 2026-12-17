@@ -696,9 +696,8 @@ async def test_a_review_tests_its_pr_in_its_own_session(demo) -> None:
     assert "Test machine gpu-01 is yours while you work" in review.prompt
     assert "lab --gpus N" in review.prompt, "it takes the GPUs it needs"
     assert "Use the machine to test what you read" in review.prompt
-    assert (
-        "start the skill's reproduction agent with `lab --reproduce`" in review.prompt
-    )
+    assert "lab --reproduce" in review.prompt
+    assert "draft a one-click reproduction proposal" in review.prompt
     assert "Do not run the PR's code here" not in review.prompt
     assert not [t for t in h.runner.tasks if t.kind == "reproduce"], (
         "a review whose agent starts none runs none"
@@ -718,6 +717,7 @@ async def test_the_reviewer_starts_the_reproduction_and_revises_draft_later(
     agent revises the whole review draft freely with its results and any newly found
     problems."""
     h, app = demo
+    await _set_reproduce_settings(h, mode="auto")
     runner = h.service.a.lab_runner
     told = _starts_reproduction(h)
     async with _as(app, "maria") as maria:
@@ -757,6 +757,7 @@ async def test_a_review_nobody_asked_for_tests_and_reproduces_team_work(demo) ->
     from auto_maintainer.domain.events import Event, EventKind
 
     h, _ = demo
+    await _set_reproduce_settings(h, mode="auto")
     told = _starts_reproduction(h)
     await h.emit(
         Event(
@@ -798,6 +799,7 @@ async def test_outside_code_runs_only_for_someone_who_may_run_it(demo) -> None:
 
 async def test_a_reproduction_the_pr_needs_not_is_said_in_the_review(demo) -> None:
     h, app = demo
+    await _set_reproduce_settings(h, mode="auto")
     h.runner.on(
         "reproduce",
         lambda t: {"conclusion": "not_needed", "comment": "Nothing user-facing."},
@@ -815,6 +817,7 @@ async def test_a_reproduction_that_does_not_run_is_said_in_the_review(demo) -> N
     """When the machine cannot take the reproduction, the review still finishes, and
     the revision turn updates the draft with why no run happened."""
     h, app = demo
+    await _set_reproduce_settings(h, mode="auto")
     runner = h.service.a.lab_runner
     answer = h.runner.handlers["review"]
 
@@ -1510,6 +1513,7 @@ async def test_a_follow_up_starts_the_reproduction_and_revises_later(demo) -> No
     skill's reproduction without blocking, and once the reproduction finishes it
     revises the follow-up draft."""
     h, app = demo
+    await _set_reproduce_settings(h, mode="auto")
     answer = h.runner.handlers["followup"]
     told: list[dict[str, Any]] = []
 
@@ -1810,6 +1814,7 @@ async def test_review_started_reproduction_follows_the_reviews_chosen_agent(
     alongside it via ``lab --reproduce`` runs on that same agent (and revises
     the review draft on it) instead of falling back to the default agent."""
     h, app = demo
+    await _set_reproduce_settings(h, mode="auto")
     told = _starts_reproduction(h)
     async with _as(app, "maria") as maria:
         res = await maria.post(
@@ -1849,6 +1854,7 @@ async def test_review_started_reproduction_keeps_default_routing_when_review_cho
     """A review without an explicit agent selection leaves its reproduction on
     normal routing with fallbacks intact."""
     h, app = demo
+    await _set_reproduce_settings(h, mode="auto")
     told = _starts_reproduction(h)
     async with _as(app, "maria") as maria:
         await _review(h, maria, 42)
@@ -1866,24 +1872,44 @@ async def test_review_started_reproduction_keeps_default_routing_when_review_cho
     assert repro_route.fallback, "default routing keeps fallbacks"
 
 
-async def _set_reproduce_min_score(h: Any, threshold: int | None) -> None:
-    """Set ``review.reproduce_min_score`` in the repository's approved profile."""
+async def _set_reproduce_settings(
+    h: Any,
+    *,
+    mode: str | None = None,
+    guide: str | None = None,
+    min_score: int | None | object = ...,
+) -> None:
+    """Update ``review.reproduce_*`` settings in the repository's approved profile."""
     from auto_maintainer.domain.memory import profile_path
     from auto_maintainer.profiles.layers import dump_yaml, parse_yaml
 
     path = profile_path(REPO)
     layer = parse_yaml(h.memory.files[path], path)
     review = dict(layer.get("review") or {})
-    if threshold is None:
-        review.pop("reproduce_min_score", None)
-    else:
-        review["reproduce_min_score"] = threshold
+    if mode is not None:
+        review["reproduce_mode"] = mode
+    if guide is not None:
+        if guide:
+            review["reproduce_guide"] = guide
+        else:
+            review.pop("reproduce_guide", None)
+    if min_score is not ...:
+        if min_score is None:
+            review.pop("reproduce_min_score", None)
+        else:
+            review["reproduce_min_score"] = min_score
     if review:
         layer["review"] = review
     else:
         layer.pop("review", None)
     h.memory.files[path] = dump_yaml(layer)
     await h.approve_directly(REPO, "maria")
+
+
+async def _set_reproduce_min_score(h: Any, threshold: int | None) -> None:
+    """Set ``review.reproduce_min_score`` (with ``reproduce_mode: auto``) in the
+    repository's approved profile."""
+    await _set_reproduce_settings(h, mode="auto", min_score=threshold)
 
 
 async def test_reproduce_min_score_skips_automatic_reproduction_below_threshold(
@@ -2123,3 +2149,86 @@ async def test_reproduce_playbook_skips_alongside_event_below_min_score(demo) ->
     assert "below minimum 80" in repro_job.result["skipped"]
     assert not [t for t in h.runner.tasks if t.kind == "reproduce"]
     assert not _revisions(h)
+
+
+async def test_default_propose_mode_creates_pending_proposal_and_approving_runs_it(
+    demo,
+) -> None:
+    """Default ``reproduce_mode='propose'`` keeps in-review ad-hoc lab testing active
+    while turning ``lab --reproduce`` into a pending ``lab.reproduce`` proposal (even
+    when the review requests changes). Approving the proposal runs the reproduction
+    and revises the review."""
+    h, app = demo
+    told = _starts_reproduction(h)
+    async with _as(app, "maria") as maria:
+        await _review(h, maria, 42)
+        props = (await maria.get("/api/proposals")).json()
+        repro_props = [
+            p for p in props if p["action"]["action"]["kind"] == "lab.reproduce"
+        ]
+        assert len(repro_props) == 1, "review drafted a pending reproduction proposal"
+        repro_prop = repro_props[0]
+        assert repro_prop["action"]["action"]["payload"]["brief"] == BRIEF
+        assert repro_prop["action"]["action"]["payload"]["proposed_by_review"] is True
+        assert told and told[0]["started"] is False and told[0]["proposed"] is True
+        assert not [t for t in h.runner.tasks if t.kind == "reproduce"], (
+            "reproduction waits for explicit approval instead of auto-running"
+        )
+
+        # Approving the proposal starts the reproduction and revises the review draft.
+        res = await maria.post(f"/api/proposals/{repro_prop['id']}/approve", json={})
+        assert res.status_code == 200, res.text
+        await h.settle()
+
+    [worker] = [t for t in h.runner.tasks if t.kind == "reproduce"]
+    assert BRIEF in worker.prompt
+    [rev] = _revisions(h)
+    assert "python check.py" in rev.prompt
+
+
+async def test_manual_mode_disables_auto_reproduction_but_keeps_review_testing(
+    demo,
+) -> None:
+    """In ``reproduce_mode='manual'``, reviews keep their test machine session for
+    ``lab --`` checks, instruct the agent not to call ``lab --reproduce``, and refuse
+    if called anyway without creating any reproduction job or proposal."""
+    h, app = demo
+    await _set_reproduce_settings(h, mode="manual")
+    told = _starts_reproduction(h)
+    async with _as(app, "maria") as maria:
+        await _review(h, maria, 42)
+        props = (await maria.get("/api/proposals")).json()
+    [review] = _reviews(h)
+    assert review.lab_session, "in-review ad-hoc testing session remains active"
+    assert "Use the machine to test what you read" in review.prompt
+    assert "Do NOT call `lab --reproduce`" in review.prompt
+    assert told and told[0]["started"] is False and told[0]["disabled"] is True
+    assert not [p for p in props if p["action"]["action"]["kind"] == "lab.reproduce"]
+    assert not [j for j in await h.store.list_jobs() if j.playbook == "reproduce"]
+
+
+async def test_single_run_reproduce_override_runs_automatically_under_propose_and_manual(
+    demo,
+) -> None:
+    """Passing ``reproduce: true`` on a single review request overrides ``manual`` or
+    ``propose`` mode for that run alone and lets ``lab --reproduce`` start immediately."""
+    h, app = demo
+    await _set_reproduce_settings(h, mode="manual")
+    told = _starts_reproduction(h)
+    async with _as(app, "maria") as maria:
+        res = await maria.post(f"/api/prs/{REPO}/42/review", json={"reproduce": True})
+        assert res.status_code == 200, res.text
+        await h.settle()
+    assert told and told[0]["started"] is True
+    assert [t for t in h.runner.tasks if t.kind == "reproduce"]
+    assert _revisions(h)
+
+
+async def test_reproduce_guide_injected_into_review_prompt(demo) -> None:
+    h, app = demo
+    guide = "Only propose reproduction for new RL algorithms or training loop changes."
+    await _set_reproduce_settings(h, mode="propose", guide=guide)
+    async with _as(app, "maria") as maria:
+        await _review(h, maria, 42)
+    [review] = _reviews(h)
+    assert guide in review.prompt

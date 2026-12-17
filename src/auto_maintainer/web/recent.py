@@ -36,7 +36,7 @@ from typing import Any
 from fastapi import Response
 from fastapi.encoders import jsonable_encoder
 
-MAX_KEYS = 256
+MAX_KEYS = 64
 
 
 class Recent:
@@ -78,13 +78,16 @@ class Recent:
         if done.cancelled() or done.exception() is not None:
             return
         now = time.monotonic()
+        current = self.version()
+        for old in [
+            k
+            for k, (at, _) in self._done.items()
+            if (isinstance(k, tuple) and len(k) == 2 and k[1] != current)
+            or now - at >= self.seconds
+        ]:
+            del self._done[old]
         if len(self._done) >= MAX_KEYS:
-            for old in [
-                k for k, (at, _) in self._done.items() if now - at >= self.seconds
-            ]:
-                del self._done[old]
-            if len(self._done) >= MAX_KEYS:
-                self._done.clear()
+            self._done.clear()
         self._done[full] = (now, done.result())
 
     async def shared(
@@ -117,24 +120,34 @@ class Recent:
         if done.cancelled() or done.exception() is not None:
             return
         now = time.monotonic()
+        current = self.version()
+        for old in [
+            k
+            for k, (at, _, w) in self._values.items()
+            if (isinstance(k, tuple) and len(k) == 2 and k[1] != current)
+            or now - at >= w
+        ]:
+            del self._values[old]
         if len(self._values) >= MAX_KEYS:
-            # A watched job adds a key a step; values still in their window stay.
-            for old in [k for k, (at, _, w) in self._values.items() if now - at >= w]:
-                del self._values[old]
-            if len(self._values) >= MAX_KEYS:
-                self._values.clear()
+            self._values.clear()
         self._values[full] = (now, done.result(), window)
 
 
-async def _encode(compute: Callable[[], Awaitable[Any]]) -> bytes:
-    # As FastAPI's JSONResponse writes it.
+def _encode_sync(data: Any) -> bytes:
     return json.dumps(
-        jsonable_encoder(await compute()),
+        jsonable_encoder(data),
         ensure_ascii=False,
         allow_nan=False,
         indent=None,
         separators=(",", ":"),
     ).encode("utf-8")
+
+
+async def _encode(compute: Callable[[], Awaitable[Any]]) -> bytes:
+    # As FastAPI's JSONResponse writes it, encoded off the event loop so large
+    # responses (hundreds of KB of PRs/jobs/scrum rows) do not stall other requests.
+    data = await compute()
+    return await asyncio.to_thread(_encode_sync, data)
 
 
 def _response(body: bytes) -> Response:

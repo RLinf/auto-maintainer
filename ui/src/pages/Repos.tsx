@@ -553,6 +553,8 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
   const [quality, setQuality] = useState("");
   const [quick, setQuick] = useState(true);
   const [suggestCiGate, setSuggestCiGate] = useState(false);
+  const [reproduceMode, setReproduceMode] = useState<"propose" | "auto" | "manual">("propose");
+  const [reproduceGuide, setReproduceGuide] = useState("");
   const [reproduceMinScore, setReproduceMinScore] = useState("");
   useEffect(() => {
     if (!d) return;
@@ -562,6 +564,8 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
     setQuality(d.quality_guide ?? d.default_quality_guide);
     setQuick(d.quick_quality);
     setSuggestCiGate(d.suggest_ci_gate);
+    setReproduceMode(d.reproduce_mode ?? "propose");
+    setReproduceGuide(d.reproduce_guide ?? "");
     setReproduceMinScore(d.reproduce_min_score == null ? "" : String(d.reproduce_min_score));
   }, [d]);
   const parsedMinScore = (() => {
@@ -580,6 +584,8 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
         quality_guide: quality,
         quick_quality: quick,
         suggest_ci_gate: suggestCiGate,
+        reproduce_mode: reproduceMode,
+        reproduce_guide: reproduceGuide,
         reproduce_min_score: parsedMinScore.value,
       }),
     [["profile"], ["memory"]],
@@ -593,6 +599,8 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
       quality.trim() !== (d.quality_guide ?? d.default_quality_guide).trim() ||
       quick !== d.quick_quality ||
       suggestCiGate !== d.suggest_ci_gate ||
+      reproduceMode !== (d.reproduce_mode ?? "propose") ||
+      reproduceGuide.trim() !== (d.reproduce_guide ?? "").trim() ||
       parsedMinScore.value !== d.reproduce_min_score);
   return (
     <Section title={t("How PRs are reviewed")} hint={t("every review, follow-up, and revision")}>
@@ -664,34 +672,81 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
               </span>
             </span>
           </label>
-          <label className="stack" style={{ gap: 6 }}>
-            <span className="row" style={{ gap: 8 }}>
-              <strong>{t("Minimum quality score for automatic reproduction")}</strong>
-              <span className={`pill ${reproduceMinScore.trim() ? "status-warn" : "status-ok"}`}>
-                {reproduceMinScore.trim() ? `>= ${reproduceMinScore.trim()}` : t("no limit")}
-              </span>
-            </span>
-            <span className="small muted">
-              {t("When set (0-100), automatic reproductions requested during a review only run after the review finishes if its quality score reaches this threshold. Leave blank to run them without a score threshold; manual Reproduce requests are unaffected.")}
-            </span>
-            <div className="row" style={{ gap: 8, alignItems: "center" }}>
-              <input
-                type="number"
-                min={0}
-                max={100}
-                step={1}
-                value={reproduceMinScore}
-                onChange={(e) => setReproduceMinScore(e.target.value)}
-                placeholder={t("e.g. 75 or 80 (blank for none)")}
-                style={{ maxWidth: 220 }}
-              />
-              {!parsedMinScore.valid && (
-                <span className="small" style={{ color: "var(--danger)" }}>
-                  {t("Enter a whole number from 0 to 100, or leave blank.")}
+          <div className="stack" style={{ gap: 10 }}>
+            <label className="stack" style={{ gap: 6 }}>
+              <span className="row" style={{ gap: 8 }}>
+                <strong>{t("Full end-to-end reproduction during reviews")}</strong>
+                <span className={`pill ${reproduceMode === "auto" ? "status-warn" : "status-ok"}`}>
+                  {reproduceMode === "propose"
+                    ? t("Propose for approval")
+                    : reproduceMode === "auto"
+                      ? t("Automatic")
+                      : t("Manual only")}
                 </span>
-              )}
-            </div>
-          </label>
+              </span>
+              <span className="small muted">
+                {t("Controls heavy background reproductions (`lab --reproduce`). In-review ad-hoc testing, unit tests, and GPU verification via `lab --` always remain enabled without interference.")}
+              </span>
+              <select
+                value={reproduceMode}
+                onChange={(e) => setReproduceMode(e.target.value as "propose" | "auto" | "manual")}
+                style={{ maxWidth: 320 }}
+              >
+                <option value="propose">{t("Propose for approval (recommended)")}</option>
+                <option value="auto">{t("Automatic in background")}</option>
+                <option value="manual">{t("Manual only (never auto-trigger)")}</option>
+              </select>
+            </label>
+            {reproduceMode !== "manual" && (
+              <label className="stack" style={{ gap: 6 }}>
+                <span className="row" style={{ gap: 8 }}>
+                  <strong>{t("Guidance for full reproduction")}</strong>
+                  <span className={`pill ${reproduceGuide.trim() ? "status-warn" : "status-ok"}`}>
+                    {reproduceGuide.trim() ? t("this repository's own") : t("default")}
+                  </span>
+                </span>
+                <span className="small muted">
+                  {t("In plain words: which PRs genuinely warrant a full end-to-end reproduction and which should rely on fast targeted tests in the review session.")}
+                </span>
+                <textarea
+                  value={reproduceGuide}
+                  onChange={(e) => setReproduceGuide(e.target.value)}
+                  rows={Math.min(10, Math.max(3, reproduceGuide.split("\n").length + 1))}
+                  placeholder={t("For example: Only propose full reproduction for PRs adding a new algorithm/environment or changing the main training/inference workflow. Skip refactors, small bugfixes, docs, and changes already verified by unit tests.")}
+                />
+              </label>
+            )}
+            {reproduceMode === "auto" && (
+              <label className="stack" style={{ gap: 6 }}>
+                <span className="row" style={{ gap: 8 }}>
+                  <strong>{t("Minimum quality score for automatic reproduction")}</strong>
+                  <span className={`pill ${reproduceMinScore.trim() ? "status-warn" : "status-ok"}`}>
+                    {reproduceMinScore.trim() ? `>= ${reproduceMinScore.trim()}` : t("no limit")}
+                  </span>
+                </span>
+                <span className="small muted">
+                  {t("When set (0-100), automatic reproductions requested during a review only run after the review finishes if its quality score reaches this threshold. Leave blank to run them without a score threshold; manual Reproduce requests are unaffected.")}
+                </span>
+                <div className="row" style={{ gap: 8, alignItems: "center" }}>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={reproduceMinScore}
+                    onChange={(e) => setReproduceMinScore(e.target.value)}
+                    placeholder={t("e.g. 75 or 80 (blank for none)")}
+                    style={{ maxWidth: 220 }}
+                  />
+                  {!parsedMinScore.valid && (
+                    <span className="small" style={{ color: "var(--danger)" }}>
+                      {t("Enter a whole number from 0 to 100, or leave blank.")}
+                    </span>
+                  )}
+                </div>
+              </label>
+            )}
+          </div>
           {(d.ci_gate_label || suggestCiGate) && (
             <label className="row" style={{ gap: 8, alignItems: "flex-start" }}>
               <input type="checkbox" checked={suggestCiGate} onChange={(e) => setSuggestCiGate(e.target.checked)} style={{ marginTop: 3 }} />

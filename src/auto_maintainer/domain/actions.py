@@ -517,6 +517,9 @@ class LabReproducePayload(_Payload):
     """What result would confirm what the PR claims, on each side."""
     needs_gpu: bool = False
     wants_gpu: bool = False
+    proposed_by_review: bool = False
+    """True when a review drafted this reproduction as a proposal awaiting explicit
+    maintainer approval instead of auto-running on request."""
     """Lease idle GPUs when there are; without one the session opens with the GPUs
     hidden (``CUDA_VISIBLE_DEVICES`` empty), so it never takes a busy one."""
     gpus: int = Field(default=1, ge=0, le=64)

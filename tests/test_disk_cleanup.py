@@ -137,10 +137,10 @@ async def test_old_finished_bookkeeping_jobs_leave_the_store(
         )
         return saved.id
 
-    old_hygiene = await job("hygiene", "io", JobStatus.DONE, 8)
+    old_hygiene = await job("hygiene", "io", JobStatus.DONE, 3)
     old_scan = await job("comment_scan", "io", JobStatus.FAILED, 30)
     kept = {
-        await job("hygiene", "io", JobStatus.DONE, 6),
+        await job("hygiene", "io", JobStatus.DONE, 1),
         # Still to run, however old.
         await job("hygiene", "io", JobStatus.WAITING, 30),
         # A slash command's job is keyed by its comment: it stays.

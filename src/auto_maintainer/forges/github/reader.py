@@ -51,6 +51,7 @@ import hashlib
 import math
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -524,13 +525,20 @@ def _light_fingerprint(node: dict[str, Any]) -> str:
     )
 
 
+_META_CACHE_SECONDS = 60.0
+_PERM_CACHE_MAX = 2048
+
+
 class GitHubReader:
     """``ForgeReader`` backed by the GitHub REST and GraphQL APIs.
 
     Args:
         client: The API client.
         snapshot_cache_seconds: Refetch a PR's full snapshot at least this often even
-            when its light fingerprint is unchanged.
+            when its light fingerprint is unchanged. When positive, ``get_repo`` and
+            ``get_permission`` also share a short in-memory TTL cache with in-flight
+            coalescing; ``0`` (``fresh_reader`` / ``actuator_reader``) disables all
+            caches so live checks always hit GitHub.
         clock: Returns the current Unix time; for tests.
     """
 
@@ -545,12 +553,21 @@ class GitHubReader:
         self._cache_seconds = snapshot_cache_seconds
         self._clock = clock
         self._snapshots: dict[str, dict[int, tuple[str, float, PrSnapshot]]] = {}
+        self._repo_cache: dict[str, tuple[float, RepoInfo]] = {}
+        self._repo_inflight: dict[str, asyncio.Future[RepoInfo]] = {}
+        self._perm_cache: OrderedDict[tuple[str, str], tuple[float, Permission]] = (
+            OrderedDict()
+        )
+        self._perm_inflight: dict[tuple[str, str], asyncio.Future[Permission]] = {}
         self._login: str | None = None
 
     def invalidate(self, repo: str, number: int | None = None) -> None:
         """Forget cached snapshots for a PR, or for every PR of ``repo``."""
         if number is None:
             self._snapshots.pop(repo, None)
+            self._repo_cache.pop(repo, None)
+            for k in [k for k in self._perm_cache if k[0] == repo]:
+                self._perm_cache.pop(k, None)
         else:
             self._snapshots.get(repo, {}).pop(number, None)
 
@@ -564,6 +581,28 @@ class GitHubReader:
     # ------------------------------------------------------------------ repository
 
     async def get_repo(self, repo: str) -> RepoInfo:
+        if self._cache_seconds <= 0:
+            return await self._fetch_repo(repo)
+        ttl = min(self._cache_seconds, _META_CACHE_SECONDS)
+        now = self._clock()
+        hit = self._repo_cache.get(repo)
+        if hit is not None and now - hit[0] < ttl:
+            return hit[1]
+        inflight = self._repo_inflight.get(repo)
+        if inflight is None:
+
+            async def _load() -> RepoInfo:
+                info = await self._fetch_repo(repo)
+                self._repo_cache[repo] = (self._clock(), info)
+                return info
+
+            inflight = asyncio.ensure_future(_load())
+            self._repo_inflight[repo] = inflight
+            inflight.add_done_callback(lambda _: self._repo_inflight.pop(repo, None))
+            inflight.add_done_callback(lambda f: f.cancelled() or f.exception())
+        return await asyncio.shield(inflight)
+
+    async def _fetch_repo(self, repo: str) -> RepoInfo:
         data = await self._client.get(f"/repos/{repo}", repo=repo)
         branch = data.get("default_branch") or "main"
         branch_data = (
@@ -1354,6 +1393,33 @@ class GitHubReader:
     # ------------------------------------------------------------------ people
 
     async def get_permission(self, repo: str, login: str) -> Permission:
+        if self._cache_seconds <= 0:
+            return await self._fetch_permission(repo, login)
+        ttl = min(self._cache_seconds, _META_CACHE_SECONDS)
+        key = (repo, login.lower())
+        now = self._clock()
+        hit = self._perm_cache.get(key)
+        if hit is not None and now - hit[0] < ttl:
+            self._perm_cache.move_to_end(key)
+            return hit[1]
+        inflight = self._perm_inflight.get(key)
+        if inflight is None:
+
+            async def _load() -> Permission:
+                perm = await self._fetch_permission(repo, login)
+                self._perm_cache[key] = (self._clock(), perm)
+                self._perm_cache.move_to_end(key)
+                while len(self._perm_cache) > _PERM_CACHE_MAX:
+                    self._perm_cache.popitem(last=False)
+                return perm
+
+            inflight = asyncio.ensure_future(_load())
+            self._perm_inflight[key] = inflight
+            inflight.add_done_callback(lambda _: self._perm_inflight.pop(key, None))
+            inflight.add_done_callback(lambda f: f.cancelled() or f.exception())
+        return await asyncio.shield(inflight)
+
+    async def _fetch_permission(self, repo: str, login: str) -> Permission:
         data = await self._client.get(
             f"/repos/{repo}/collaborators/{quote(login, safe='')}/permission",
             repo=repo,

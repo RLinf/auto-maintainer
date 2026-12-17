@@ -149,6 +149,8 @@ jobs = Table(
 Index("ix_jobs_status_pool", jobs.c.status, jobs.c.pool)
 Index("ix_jobs_updated_at", jobs.c.updated_at)
 Index("ix_jobs_playbook_updated_at", jobs.c.playbook, jobs.c.updated_at)
+Index("ix_jobs_repo_playbook_updated", jobs.c.repo, jobs.c.playbook, jobs.c.updated_at)
+Index("ix_jobs_repo_number_updated", jobs.c.repo, jobs.c.number, jobs.c.updated_at)
 
 agent_runs = Table(
     "agent_runs",
@@ -177,6 +179,19 @@ actions = Table(
 )
 Index("ix_actions_repo_number", actions.c.repo, actions.c.number)
 Index("ix_actions_status", actions.c.status)
+Index(
+    "ix_actions_repo_kind_created",
+    actions.c.repo,
+    actions.c.kind,
+    actions.c.created_at,
+)
+Index(
+    "ix_actions_repo_kind_status_created",
+    actions.c.repo,
+    actions.c.kind,
+    actions.c.status,
+    actions.c.created_at,
+)
 
 proposals = Table(
     "proposals",

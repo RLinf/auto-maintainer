@@ -250,8 +250,9 @@ class ReproducePlaybook(Playbook):
         if pr is None or pr.state != PrState.OPEN:
             return PlaybookResult(result={"skipped": "the PR is not open"})
         alongside = str(request.payload.get("alongside") or "")
+        propose = bool(request.payload.get("propose"))
         min_score = profile.review.reproduce_min_score
-        if alongside and min_score is not None:
+        if alongside and not propose and min_score is not None:
             target = await self._review_of_job(ctx, pr, alongside)
             if target is not None:
                 quality = review_quality(
@@ -302,6 +303,7 @@ class ReproducePlaybook(Playbook):
             by=by,
             brief=str(request.payload.get("brief") or "").strip(),
             alongside=bool(request.payload.get("alongside")),
+            propose=propose,
             note=str(request.payload.get("note") or "").strip(),
             discriminator=discriminator,
             team=ctx.trusted_input,
@@ -1032,15 +1034,18 @@ def _session_action(
     discriminator: str,
     team: bool,
     alongside: bool = False,
+    propose: bool = False,
 ) -> Action:
-    """The session the reproduction agent works in. A review's (started with it,
-    ``alongside``, or from its ``brief``) is a ``lab.review``, under the rule the
-    review's own session runs by; a person's is a ``lab.reproduce`` drafted for them,
-    which their request approves (``pipeline.RUN_ON_REQUEST``)."""
-    review = bool(brief) or alongside
+    """The session the reproduction agent works in. A review's automatic run
+    (``alongside`` or ``brief`` without ``propose``) is a ``lab.review`` under the
+    review session's rule; a review-proposed reproduction (``propose=True``) is a
+    ``lab.reproduce`` proposal waiting for explicit maintainer approval; a person's
+    direct request is a ``lab.reproduce`` drafted for them that runs on request
+    (``pipeline.RUN_ON_REQUEST``)."""
+    review = (bool(brief) or alongside) and not propose
     summary = (
         (brief or note or f"Reproduce #{pr.number}").strip().splitlines()[0]
-        if not alongside
+        if not alongside or propose
         else f"Reproduce #{pr.number} alongside its review"
     )
     return make_action(
@@ -1051,6 +1056,7 @@ def _session_action(
             summary=summary[:300],
             brief=brief,
             wants_gpu=True,
+            proposed_by_review=propose,
             timeout_seconds=limit,
             hard_timeout_seconds=hard_limit,
             sides=["base", "head"],
@@ -1059,7 +1065,9 @@ def _session_action(
         number=pr.number,
         head_sha=pr.head_sha,
         discriminator=discriminator,
-        rationale=f"a reproduction on {lab}"
+        rationale=f"proposed reproduction on {lab} from review"
+        if propose
+        else f"a reproduction on {lab}"
         + (
             ", alongside its review"
             if alongside

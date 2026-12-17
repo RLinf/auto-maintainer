@@ -137,6 +137,10 @@ def classify_review_state(
 # ---------------------------------------------------------------------------
 
 Severity = Literal["critical", "major", "minor", "nit"]
+BLOCKING_SEVERITIES: frozenset[str] = frozenset({"critical", "major"})
+"""Severities that justify blocking merge and posting a GitHub inline review thread;
+``minor`` and ``nit`` render in a collapsible non-blocking section of the main comment
+so they never trigger ``threads_resolved`` merge gates."""
 
 
 class Finding(BaseModel):
@@ -334,6 +338,105 @@ def _inline_body(f: Finding, own_format: bool = False) -> str:
     return "\n".join(parts)
 
 
+def _place_finding(
+    f: Finding, diff_paths: set[str] | None, ranges: Ranges | None
+) -> tuple[int, int | None] | None:
+    """The lines an inline comment on ``f`` covers, or ``None`` for the body."""
+    if not f.path or f.line is None:
+        return None
+    if diff_paths is not None and f.path not in diff_paths:
+        return None
+    start = f.start_line if f.start_line and f.start_line < f.line else None
+    if ranges is None or fits(ranges, f.path, f.line, start) is not False:
+        return f.line, start
+    hunk = hunk_of(ranges, f.path, f.line)
+    if hunk is None or f.suggestion:  # a suggestion replaces exactly its lines
+        return None
+    return f.line, (hunk[0] if hunk[0] < f.line else None)
+
+
+def _advisory_block(items: list[Finding]) -> str:
+    """Render non-blocking ``minor``/``nit`` findings in a collapsible details block."""
+    if not items:
+        return ""
+    count = len(items)
+    noun = "suggestion" if count == 1 else "suggestions"
+    lines = [
+        "<details>",
+        f"<summary>Non-blocking {noun} ({count} minor/nit — do not block merge)</summary>",
+        "",
+    ]
+    for f in items:
+        where = f" (`{f.path}:{f.line}`)" if f.path and f.line else ""
+        lines.append(f"- {_finding_heading(f)}{where}")
+        if text := f.body.strip():
+            lines.append(
+                "\n".join(f"  {line}" if line else "" for line in text.splitlines())
+            )
+        if f.suggestion:
+            lines.append("  ```suggestion")
+            lines.extend(f"  {line}" for line in f.suggestion.rstrip("\n").splitlines())
+            lines.append("  ```")
+    lines += ["", "</details>"]
+    return "\n".join(lines)
+
+
+def converged_recommendation(
+    recommendation: str,
+    profile: RepoProfile,
+    *,
+    has_blocking: bool,
+) -> tuple[str, str]:
+    """Resolve ``recommendation`` against ``profile`` and enforce convergence:
+    when no blocking (``critical``/``major``) issue remains open, a ``changes``
+    verdict converges to ``ready`` (``blocked`` is preserved)."""
+    meaning = profile.review.meaning_of(recommendation)
+    if meaning is None:
+        meaning = "changes" if has_blocking else "ready"
+        return profile.review.recommendations[meaning], meaning
+    if meaning == "changes" and not has_blocking:
+        return profile.review.recommendations["ready"], "ready"
+    return recommendation, meaning
+
+
+def filter_review_findings(
+    result: ReviewResult, keep_ids: set[str], profile: RepoProfile
+) -> ReviewResult:
+    """Keep only findings in ``keep_ids`` and recalculate recommendation if no
+    blocking findings remain."""
+    kept = [f for f in result.findings if f.id in keep_ids]
+    has_blocking = any(f.severity in BLOCKING_SEVERITIES for f in kept)
+    rec, _ = converged_recommendation(
+        result.recommendation, profile, has_blocking=has_blocking
+    )
+    return result.model_copy(update={"findings": kept, "recommendation": rec})
+
+
+def filter_followup_findings(
+    result: FollowupResult,
+    keep_ids: set[str],
+    profile: RepoProfile,
+    *,
+    blocking_prior_ids: set[str] | None = None,
+) -> FollowupResult:
+    """Keep only ``new_findings`` in ``keep_ids`` and recalculate recommendation
+    when no blocking prior or new findings remain."""
+    kept_new = [f for f in result.new_findings if f.id in keep_ids]
+    open_prior = [s for s in result.statuses if s.status in ("open", "partial")]
+    has_blocking_prior = (
+        any(s.id in blocking_prior_ids for s in open_prior)
+        if blocking_prior_ids is not None
+        else bool(open_prior)
+    )
+    has_blocking = has_blocking_prior or any(
+        f.severity in BLOCKING_SEVERITIES for f in kept_new
+    )
+    rec, _ = converged_recommendation(
+        result.recommendation, profile, has_blocking=has_blocking
+    )
+    return result.model_copy(update={"new_findings": kept_new, "recommendation": rec})
+
+
 def render_review(
     result: ReviewResult,
     profile: RepoProfile,
@@ -358,24 +461,18 @@ def render_review(
     ``max_inline_comments`` is appended to it instead of being discarded.
     """
 
-    def place(f: Finding) -> tuple[int, int | None] | None:
-        """The lines an inline comment on ``f`` covers, or ``None`` for the body."""
-        if f.path not in diff_paths or f.line is None:
-            return None
-        start = f.start_line if f.start_line and f.start_line < f.line else None
-        if ranges is None or fits(ranges, f.path, f.line, start) is not False:
-            return f.line, start
-        hunk = hunk_of(ranges, f.path, f.line)
-        if hunk is None or f.suggestion:  # a suggestion replaces exactly its lines
-            return None
-        return f.line, (hunk[0] if hunk[0] < f.line else None)
-
-    placed = [(f, where) for f in result.findings if (where := place(f)) is not None]
+    blocking = [f for f in result.findings if f.severity in BLOCKING_SEVERITIES]
+    advisory = [f for f in result.findings if f.severity not in BLOCKING_SEVERITIES]
+    placed = [
+        (f, where)
+        for f in blocking
+        if (where := _place_finding(f, diff_paths, ranges)) is not None
+    ]
     placed = placed[: profile.review.max_inline_comments]
     placed_keys = {id(f) for f, _ in placed}
     dropped = [
         f
-        for f in result.findings
+        for f in blocking
         if f.path and f.line is not None and id(f) not in placed_keys
     ]
     comments = [
@@ -391,13 +488,20 @@ def render_review(
     def findings_text() -> str:
         if not result.findings:
             return "- No issues found."
-        lines = []
-        for f in result.findings:
-            where = f" (`{f.path}:{f.line}`)" if f.path and f.line else ""
-            lines.append(f"- {_finding_heading(f)}{where}")
-            if id(f) not in placed_keys:
-                lines.append(f"  {f.body.strip()}")
-        return "\n".join(lines)
+        parts: list[str] = []
+        if blocking:
+            lines = []
+            for f in blocking:
+                where = f" (`{f.path}:{f.line}`)" if f.path and f.line else ""
+                lines.append(f"- {_finding_heading(f)}{where}")
+                if id(f) not in placed_keys:
+                    lines.append(f"  {f.body.strip()}")
+            parts.append("\n".join(lines))
+        else:
+            parts.append("- No blocking issues found.")
+        if advisory:
+            parts.append(_advisory_block(advisory))
+        return "\n\n".join(parts)
 
     def dropped_text() -> str:
         blocks = []
@@ -466,17 +570,35 @@ def render_review(
         )
         if result.findings and findings_idx is None:
             headings.append((listed, findings_text()))
-        elif dropped and findings_idx is not None:
+        elif findings_idx is not None:
             heading, text = headings[findings_idx]
-            headings[findings_idx] = (heading, f"{text}\n\n{dropped_text()}")
+            extra_parts: list[str] = []
+            if dropped:
+                extra_parts.append(dropped_text())
+            if advisory:
+                extra_parts.append(_advisory_block(advisory))
+            if extra_parts:
+                headings[findings_idx] = (
+                    heading,
+                    "\n\n".join([text, *extra_parts]),
+                )
         body = "\n\n".join(f"### {heading}\n\n{text}" for heading, text in headings)
         return RenderedReview(body=body, comments=comments)
     blocks = []
     for section in profile.review.template:
         if section in result.sections:
             text = result.sections[section].strip()
-            if section.lower() == "findings" and dropped:
-                text = f"{text}\n\n{dropped_text()}" if text else dropped_text()
+            if section.lower() == "findings":
+                extra_parts = [
+                    p
+                    for p in (
+                        dropped_text() if dropped else "",
+                        _advisory_block(advisory) if advisory else "",
+                    )
+                    if p
+                ]
+                if extra_parts:
+                    text = "\n\n".join([p for p in (text, *extra_parts) if p])
         elif section.lower() in builtin:
             text = builtin[section.lower()]()
         else:
@@ -500,6 +622,9 @@ def render_followup(
     head_sha: str,
     previous_sha: str | None,
     profile: RepoProfile,
+    *,
+    diff_paths: set[str] | None = None,
+    ranges: Ranges | None = None,
 ) -> RenderedReview:
     """Render a follow-up: a status per earlier finding, then new findings."""
     head7 = short_sha(head_sha)
@@ -527,15 +652,29 @@ def render_followup(
         else:
             lines.append(f"- ⚠️ Still open: {label}. {s.note}".rstrip())
     comments: list[InlineComment] = []
-    if result.new_findings:
-        lines += ["", f"### New findings since `{short_sha(previous_sha)}`", ""]
-        for f in result.new_findings:
-            lines.append(f"- {_finding_heading(f)}")
+    blocking_new = [f for f in result.new_findings if f.severity in BLOCKING_SEVERITIES]
+    advisory_new = [
+        f for f in result.new_findings if f.severity not in BLOCKING_SEVERITIES
+    ]
+    if blocking_new:
+        lines += ["", "### New findings", ""]
+        for f in blocking_new:
+            where = f" (`{f.path}:{f.line}`)" if f.path and f.line else ""
+            lines.append(f"- {_finding_heading(f)}{where}")
             lines.append(f"  {f.body.strip()}")
-            if f.path and f.line:
+            placed = _place_finding(f, diff_paths, ranges)
+            if placed is not None:
+                line, start = placed
                 comments.append(
-                    InlineComment(path=f.path, line=f.line, body=_inline_body(f))
+                    InlineComment(
+                        path=f.path or "",
+                        line=line,
+                        start_line=start,
+                        body=_inline_body(f),
+                    )
                 )
+    if advisory_new:
+        lines += ["", _advisory_block(advisory_new)]
     lines += ["", "### Recommendation", "", f"**{result.recommendation}**"]
     return RenderedReview(
         body="\n".join(lines).strip(),

@@ -126,7 +126,10 @@ async def test_only_the_owners_work_runs_on_their_machine(demo) -> None:
 
     h.runner.on("review", reviewing)
     async with _as(app, "maria") as maria:
-        await maria.post("/api/reviews", json={"prs": [{"repo": REPO, "number": 42}]})
+        await maria.post(
+            "/api/reviews",
+            json={"prs": [{"repo": REPO, "number": 42}], "reproduce": True},
+        )
         await h.settle()
     opened = runner.reproduced
     assert len(opened) == 2, (

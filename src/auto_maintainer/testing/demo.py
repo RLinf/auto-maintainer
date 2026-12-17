@@ -344,7 +344,7 @@ def _with_reproduction(kind: str) -> dict[str, Any]:
             "findings": [
                 {
                     "id": "F1",
-                    "severity": "minor",
+                    "severity": "major",
                     "category": "tests",
                     "title": "Test does not cover a batch size of one",
                     "body": "The new test checks zero items but not the boundary at one item.",
@@ -536,7 +536,7 @@ def _answer(task: AgentTask) -> dict[str, Any]:
             "findings": [
                 {
                     "id": "F1",
-                    "severity": "minor",
+                    "severity": "major",
                     "category": "tests",
                     "title": "Test does not cover a batch size of one",
                     "body": "The new test checks zero items but not the boundary at one item.",

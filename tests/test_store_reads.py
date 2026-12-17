@@ -148,3 +148,44 @@ async def test_fresh_stores_reuse_cached_migrated_template_and_existing_dbs_stil
     assignees = await upgraded.list_assignees("acme/widget", 9)
     assert [a.login for a in assignees] == ["maria"]
     await upgraded.close()
+
+
+async def test_set_state_none_deletes_row_and_hygiene_reconciled_dedupes(
+    tmp_path: Path,
+) -> None:
+    """``set_state(key, None)`` removes the row instead of leaving a JSON ``null``
+    tombstone, and ``Hygiene.key`` keys ``PR_RECONCILED`` per head SHA rather than
+    per event id."""
+    import sqlite3
+
+    from auto_maintainer.domain.events import Event, EventKind
+    from auto_maintainer.playbooks.hygiene import Hygiene
+
+    db = tmp_path / "state.db"
+    store = await SqliteStore.open(db)
+    try:
+        await store.set_state("job-instructions:job_1", [{"id": "1", "text": "hi"}])
+        assert await store.get_state("job-instructions:job_1") is not None
+        await store.set_state("job-instructions:job_1", None)
+        assert await store.get_state("job-instructions:job_1") is None
+        assert await store.get_states(prefix="job-instructions:") == {}
+        with sqlite3.connect(db) as conn:
+            cnt = conn.execute(
+                "SELECT count(*) FROM service_state WHERE key = 'job-instructions:job_1'"
+            ).fetchone()[0]
+            assert cnt == 0
+    finally:
+        await store.close()
+
+    hygiene = Hygiene()
+    e1 = Event(
+        kind=EventKind.PR_RECONCILED, repo="acme/widget", number=42, sha="a" * 40
+    )
+    e2 = Event(
+        kind=EventKind.PR_RECONCILED, repo="acme/widget", number=42, sha="a" * 40
+    )
+    e3 = Event(
+        kind=EventKind.PR_RECONCILED, repo="acme/widget", number=42, sha="b" * 40
+    )
+    assert hygiene.key(e1) == hygiene.key(e2), "repeated reconciles on same SHA dedupe"
+    assert hygiene.key(e1) != hygiene.key(e3), "new commit SHA re-checks hygiene"

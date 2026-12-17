@@ -2121,12 +2121,19 @@ async def _page_block(
                 "above>, instructions: <how its maintainers want PRs reviewed, in their "
                 "words>, suggest_ci_gate: true | false (whether ready first reviews "
                 "propose the ci_gate label; false by default, without affecting Run CI "
-                "or merge scheduling), reproduce_min_score: 0..100 | null (minimum "
+                "or merge scheduling), reproduce_mode: propose (default: draft a "
+                "one-click reproduction proposal for a maintainer to approve) | auto "
+                "(run in background automatically) | manual (never auto-trigger "
+                "lab --reproduce during reviews), reproduce_guide: <plain-language "
+                "guidance on which PRs warrant full end-to-end reproduction>, "
+                "reproduce_min_score: 0..100 | null (minimum "
                 "review quality score required before automatic review reproductions "
-                "run; null disables the threshold without affecting manual "
-                "reproductions)} in its settings layer. Instructions now: "
+                "run in auto mode; null disables the threshold without affecting "
+                "manual or proposed reproductions)} in its settings layer. Instructions now: "
                 + (repr(setup["instructions"]) if setup["instructions"] else "none")
                 + f"; suggest_ci_gate: {active.review.suggest_ci_gate}"
+                + f"; reproduce_mode: {active.review.reproduce_mode}"
+                + f"; reproduce_guide: {repr(active.review.reproduce_guide) if active.review.reproduce_guide else 'none'}"
                 + f"; reproduce_min_score: {active.review.reproduce_min_score}."
             )
         offered = [

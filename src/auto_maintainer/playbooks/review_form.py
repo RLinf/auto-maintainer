@@ -27,6 +27,7 @@ from typing import TypeVar
 from pydantic import BaseModel, ValidationError
 
 from ..domain.agents import AgentResult, AgentTask, TaskKind
+from ..domain.review import FollowupResult
 from .base import PlaybookContext
 
 REPORT_STATE = "review_report:{job}"
@@ -71,6 +72,14 @@ def answered(answer: AgentResult, model: type[M]) -> M | None:
             data = json.loads(text)
         except ValueError:
             return None
+    if (
+        isinstance(data, dict)
+        and issubclass(model, FollowupResult)
+        and ("findings" in data or not ("statuses" in data or "new_findings" in data))
+    ):
+        # A blind review turn may return a ReviewResult-shaped JSON (with ``findings``)
+        # or minimal summary JSON; never treat that as an already-reconciled follow-up.
+        return None
     try:
         return model.model_validate(data)
     except ValidationError:

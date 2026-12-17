@@ -74,6 +74,10 @@ class ReviewRequest:
     """A review of the whole PR asked for by name (the dashboard's Full review,
     ``/am review full``, chat), whatever reviews it already has: it runs as a new
     review, and the follow-up leaves it alone."""
+    reproduce: bool = False
+    """Single-run override allowing automatic background reproduction (``lab --reproduce``)
+    for this review even when the repository's ``review.reproduce_mode`` is ``propose``
+    or ``manual``."""
 
     @property
     def manual(self) -> bool:
@@ -98,6 +102,7 @@ def review_request(event: Event) -> ReviewRequest | None:
                 agent=str(agent) if agent else None,
                 own=bool(event.payload.get("own")),
                 full=bool(event.payload.get("full")),
+                reproduce=bool(event.payload.get("reproduce")),
             )
             if by
             else None
@@ -109,8 +114,12 @@ def review_request(event: Event) -> ReviewRequest | None:
         author = event.payload.get("author")
         if not asked or not author:
             return None
-        full = any(str(a).lower() == "full" for c in asked for a in c.get("args") or [])
-        return ReviewRequest(source="comment", by=str(author), full=full)
+        args = [str(a).lower() for c in asked for a in c.get("args") or []]
+        full = "full" in args
+        reproduce = "reproduce" in args or "repro" in args
+        return ReviewRequest(
+            source="comment", by=str(author), full=full, reproduce=reproduce
+        )
     return None
 
 

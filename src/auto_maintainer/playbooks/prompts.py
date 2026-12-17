@@ -328,16 +328,21 @@ def skills_note(workdir: Path) -> str:
 
 REVIEW_FORM = """Now give the review you just wrote as the JSON your task returns, for the service to post. Copy your report's text; do not review again or run anything.
 - `sections`: {sections}
-- `findings`: each confirmed or unresolved finding, with its id from your report. `body` is its comment exactly as it is to be posted; `path` and `line` name the line of the PR's diff that carries it, when one does, and `suggestion` holds replacement code for exactly those lines.
+- `findings`: each confirmed or unresolved finding, with its id from your report. Calibrate severity strictly: `critical` or `major` ONLY for real, reachable bugs, crashes, data/security/concurrency flaws, or contract-breaking design defects that genuinely block merge; speculative edge cases, defensive checks, style/naming, or minor cleanup are at most `minor` or `nit` (and may be omitted). An empty findings list (`Ready`) is an ideal outcome — do not invent findings to appear thorough. `body` is its comment exactly as it is to be posted; `path` and `line` name the line of the PR's diff that carries it, when one does, and `suggestion` holds replacement code for exactly those lines.
 - `dismissed`: the candidates you dismissed, one line each on why.
 - `summary`: what the PR does and whether it is ready, in two or three sentences.
-- `recommendation`: the closest of: {recommendations}."""
+- `recommendation`: the closest of: {recommendations}. Use ready whenever no `critical` or `major` finding is open."""
 
-FOLLOWUP_FORM = """Now give the follow-up review you just wrote as the JSON your task returns, for the service to post. Copy your report's text; do not review again or run anything.
-- `statuses`: one per earlier finding, by its id: `resolved` (with the commit that fixed it in `fixed_in`), `partial`, or `open`, and a short note.
-- `new_findings`: the problems the new commits bring, each with an id after the earlier ones. `body` is its comment exactly as it is to be posted; `path` and `line` name the line of the PR's diff that carries it, when one does.
-- `summary`: what changed and whether the PR is ready now, in two or three sentences.
-- `recommendation`: the closest of: {recommendations}."""
+FOLLOWUP_FORM = """Now reconcile your independent full review above with the earlier open findings (listed below, if any) and return the follow-up review as the JSON your task expects, for the service to post.
+{since_line}You may inspect the checkout and `git diff` / `git log` read-only to verify whether each earlier finding is fixed and identify `fixed_in` commits; do not edit files or run heavy commands.
+- `statuses`: one entry per open earlier finding below, keeping its exact `id`: `resolved` (confirmed fixed at HEAD, with the fixing commit SHA in `fixed_in`), `partial` (partly addressed; say what remains in `note`), or `open` (still present at HEAD; say why in `note`). Even if an earlier finding was not mentioned in your independent review, check the code at HEAD before marking it `resolved`. If there are no open earlier findings below, return `[]`.
+- `new_findings`: every confirmed non-duplicate finding from your independent full review, applying follow-up convergence discipline:
+  - Keep every confirmed `critical` or `major` issue (whether introduced by new commits or a real bug missed in earlier reviews) and any real issue newly introduced since the last reviewed commit.
+  - Drop pre-existing `minor`/`nit`, stylistic, naming, or optional refactor suggestions from unchanged areas — do not pile fresh nits onto every follow-up push.
+  - Calibrate severity strictly: `major` requires a reachable trigger and concrete failure/contract break; speculative edges and defensive checks are at most `minor`/`nit`. If an independent finding matches an open/partial earlier finding, fold updated details into its `statuses` entry instead of duplicating it here.
+  - Number `new_findings` sequentially starting at `F{next_id}`. For each finding, `body` is its comment exactly as it is to be posted; `path` and `line` (and optional `start_line` / `suggestion`) name the line of the PR's diff that carries it, when one does.
+- `summary`: what changed since the last reviewed commit (if applicable) and whether the PR is ready now, in two or three sentences.
+- `recommendation`: the closest of: {recommendations}. Use ready whenever no blocking (`critical`/`major`) earlier or new finding remains open; an empty `new_findings` list with `Ready` is an ideal outcome."""
 
 
 def recommendations_line(profile: RepoProfile) -> str:

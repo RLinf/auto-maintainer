@@ -124,8 +124,14 @@ from ..domain.records import (
     PrRole,
 )
 from ..domain.review import (
+    FollowupResult,
     ReviewQuality,
+    ReviewResult,
     classify_review_state,
+    filter_followup_findings,
+    filter_review_findings,
+    render_followup,
+    render_review,
     review_chain,
     review_quality,
 )
@@ -963,7 +969,7 @@ def _read_permission(
     if reading is None:
 
         async def _load() -> Permission:
-            perm = await service.a.forge.get_permission(repo, user.login)
+            perm = await service.a.actuator_reader.get_permission(repo, user.login)
             # Reads for several repositories end at once: each saves onto the
             # newest record, or one would drop what another just kept.
             async with _SAVES.setdefault(user.login.lower(), asyncio.Lock()):
@@ -1141,6 +1147,10 @@ class RejectBody(BaseModel):
 
 class EditBody(BaseModel):
     payload: dict[str, Any]
+
+
+class FilterFindingsBody(BaseModel):
+    keep_ids: list[str]
 
 
 class RepoBody(BaseModel):
@@ -1601,6 +1611,11 @@ class ReviewGuidesBody(BaseModel):
     quick_quality: bool = True
     suggest_ci_gate: bool | None = None
     """Whether a ready first review suggests the ``ci_gate`` label; None leaves it as it is."""
+    reproduce_mode: Literal["propose", "auto", "manual"] | None = None
+    """How review-triggered reproductions (``lab --reproduce``) run: ``propose``
+    (default), ``auto``, or ``manual``; omitted leaves it as it is."""
+    reproduce_guide: str | None = Field(default=None, max_length=8000)
+    """Natural-language guidance on which PRs warrant a full reproduction; empty removes it."""
     reproduce_min_score: int | None = Field(default=None, ge=0, le=100)
     """Minimum review quality score (0-100) required before automatic review
     reproductions run; omitted leaves it as it is, explicit null clears it."""
@@ -1635,12 +1650,16 @@ class ReviewsBody(BaseModel):
     prs: list[PrTarget]
     agent: str | None = None
     """The runtime to review with; empty follows each repository's route."""
+    reproduce: bool = False
+    """Single-run override allowing automatic background reproduction for these reviews."""
 
 
 class ReviewBody(BaseModel):
     agent: str | None = None
     full: bool = False
     """Review the whole PR again, not only what changed since its last review."""
+    reproduce: bool = False
+    """Single-run override allowing automatic background reproduction for this review."""
 
 
 MAX_EVALUATIONS = 500
@@ -2203,6 +2222,8 @@ def build_router() -> APIRouter:
             "quality_guide": profile.review.quality_guide,
             "quick_quality": profile.review.quick_quality,
             "suggest_ci_gate": profile.review.suggest_ci_gate,
+            "reproduce_mode": profile.review.reproduce_mode,
+            "reproduce_guide": profile.review.reproduce_guide,
             "reproduce_min_score": profile.review.reproduce_min_score,
             "ci_gate_label": profile.label_for("ci_gate"),
             "quick_lessons": await quick_lessons(service.store, repo),
@@ -2269,6 +2290,20 @@ def build_router() -> APIRouter:
                 review["suggest_ci_gate"] = True
             else:
                 review.pop("suggest_ci_gate", None)
+        if (
+            "reproduce_mode" in body.model_fields_set
+            and body.reproduce_mode is not None
+        ):
+            if body.reproduce_mode == Review.model_fields["reproduce_mode"].default:
+                review.pop("reproduce_mode", None)
+            else:
+                review["reproduce_mode"] = body.reproduce_mode
+        if "reproduce_guide" in body.model_fields_set:
+            told_repro = (body.reproduce_guide or "").strip()
+            if told_repro:
+                review["reproduce_guide"] = told_repro + "\n"
+            else:
+                review.pop("reproduce_guide", None)
         if "reproduce_min_score" in body.model_fields_set:
             if body.reproduce_min_score is not None:
                 review["reproduce_min_score"] = body.reproduce_min_score
@@ -2487,7 +2522,12 @@ def build_router() -> APIRouter:
             await require_view(service, user, target.repo)
             out.append(
                 await _request_review(
-                    service, user, target.repo, target.number, body.agent
+                    service,
+                    user,
+                    target.repo,
+                    target.number,
+                    body.agent,
+                    reproduce=body.reproduce,
                 )
             )
         return out
@@ -3968,7 +4008,7 @@ def build_router() -> APIRouter:
         await require_grant(
             service, user, repo, Grant.MERGE_SCHEDULE, "schedule merges"
         )
-        perm = await service.a.forge.get_permission(repo, user.login)
+        perm = await service.a.actuator_reader.get_permission(repo, user.login)
         who = profile.merge.arming.who
         if who != "codeowners" and not perm.at_least(Permission(who)):
             raise HTTPException(
@@ -4043,6 +4083,7 @@ def build_router() -> APIRouter:
             number,
             body.agent if body else None,
             full=bool(body and body.full),
+            reproduce=bool(body and body.reproduce),
         )
 
     @r.post("/prs/{repo:path}/{number:int}/fix")
@@ -4437,6 +4478,86 @@ def build_router() -> APIRouter:
         return {
             **proposal.model_dump(mode="json"),
             "action": record.model_dump(mode="json") if record else None,
+        }
+
+    @r.post("/proposals/{proposal_id}/findings")
+    async def filter_proposal_findings(
+        request: Request,
+        proposal_id: str,
+        body: FilterFindingsBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Filter structured findings on a pending ``review.post`` draft and
+        re-render its body, inline comments, and recommendation."""
+        service = service_of(request)
+        proposal = await service.store.get_proposal(proposal_id)
+        if proposal is None:
+            raise HTTPException(404, "unknown proposal")
+        await require_edit(service, user, proposal)
+        record = await service.store.get_action(proposal.action_id)
+        if record is None or record.action.kind != ActionKind.REVIEW_POST:
+            raise HTTPException(409, "finding filtering applies only to review drafts")
+        payload = dict(record.action.payload)
+        raw_result = payload.get("result")
+        if not isinstance(raw_result, dict):
+            raise HTTPException(409, "this draft has no structured findings to filter")
+        profile = await service.profiles.active(record.action.repo)
+        if profile is None:
+            raise HTTPException(409, "repository has no active profile")
+        pr = (
+            await service.store.get_snapshot(record.action.repo, record.action.number)
+            if record.action.number is not None
+            else None
+        )
+        diff_paths = set(pr.paths) if pr is not None else set()
+        keep_ids = {str(fid).strip() for fid in body.keep_ids if str(fid).strip()}
+        if payload.get("kind") == "followup":
+            parsed_fu = FollowupResult.model_validate(raw_result)
+            filtered_fu = filter_followup_findings(parsed_fu, keep_ids, profile)
+            previous_sha = raw_result.get("previous_sha")
+            rendered = render_followup(
+                filtered_fu,
+                record.action.head_sha or "",
+                str(previous_sha) if previous_sha else None,
+                profile,
+                diff_paths=diff_paths if pr is not None else None,
+            )
+            new_result = {
+                **filtered_fu.model_dump(mode="json"),
+                **({"previous_sha": previous_sha} if previous_sha else {}),
+            }
+            rec_label = filtered_fu.recommendation
+        else:
+            parsed_rev = ReviewResult.model_validate(raw_result)
+            filtered_rev = filter_review_findings(parsed_rev, keep_ids, profile)
+            own_format = bool(filtered_rev.sections) and not set(
+                filtered_rev.sections
+            ).issubset(set(profile.review.template))
+            rendered = render_review(
+                filtered_rev,
+                profile,
+                diff_paths,
+                own_format=own_format,
+            )
+            new_result = filtered_rev.model_dump(mode="json")
+            rec_label = filtered_rev.recommendation
+        new_payload = {
+            **payload,
+            "body": rendered.body,
+            "comments": [c.model_dump(mode="json") for c in rendered.comments],
+            "recommendation": rec_label,
+            "result": new_result,
+        }
+        try:
+            proposal = await service.pipeline.save_edits(
+                proposal_id, user.login, new_payload
+            )
+        except ValueError as e:
+            raise HTTPException(409, str(e)) from e
+        updated = await service.store.get_action(proposal.action_id)
+        return {
+            **proposal.model_dump(mode="json"),
+            "action": updated.model_dump(mode="json") if updated else None,
         }
 
     @r.post("/proposals/{proposal_id}/reject")
@@ -5510,6 +5631,7 @@ async def _request_review(
     agent: str | None = None,
     *,
     full: bool = False,
+    reproduce: bool = False,
 ) -> dict[str, Any]:
     """Publish a review request for one PR and say what it will run.
 
@@ -5584,8 +5706,19 @@ async def _request_review(
                 "agent": chosen,
                 "state": state,
             }
+    pending_reviews = {
+        r.action.id: r
+        for r in await service.store.list_actions(
+            repo=repo,
+            number=number,
+            kinds=[ActionKind.REVIEW_POST],
+            statuses=[ActionStatus.PROPOSED],
+            limit=100,
+            payload=["runtime", "kind"],
+        )
+    }
     for proposal in await service.store.list_proposals(ProposalState.PENDING, repo):
-        record = await service.store.get_action(proposal.action_id)
+        record = pending_reviews.get(proposal.action_id)
         if (
             record is not None
             and record.action.kind == ActionKind.REVIEW_POST
@@ -5615,6 +5748,7 @@ async def _request_review(
             **({"agent": agent} if agent else {}),
             **({"own": True} if own else {}),
             **({"full": True} if full else {}),
+            **({"reproduce": True} if reproduce else {}),
         },
         source="dashboard",
     )
@@ -5629,6 +5763,7 @@ async def _request_review(
         "agent": chosen,
         **({"own": True} if own else {}),
         **({"full": True} if full else {}),
+        **({"reproduce": True} if reproduce else {}),
     }
 
 
@@ -5671,13 +5806,27 @@ async def review_activity(service: Service, repo: str) -> dict[int, dict[str, An
                 "by": payload.get("by"),
                 "agent": payload.get("agent"),
             }
-    for proposal in await service.store.list_proposals(ProposalState.PENDING, repo):
-        record = await service.store.get_action(proposal.action_id)
-        if (
-            record is None
-            or record.action.kind != ActionKind.REVIEW_POST
-            or record.action.number is None
-        ):
+    pending_proposals, pending_review_actions, executed_reviews = await asyncio.gather(
+        service.store.list_proposals(ProposalState.PENDING, repo),
+        service.store.list_actions(
+            repo=repo,
+            kinds=[ActionKind.REVIEW_POST],
+            statuses=[ActionStatus.PROPOSED],
+            limit=500,
+            payload=[],
+        ),
+        service.store.list_actions(
+            repo=repo,
+            kinds=[ActionKind.REVIEW_POST],
+            statuses=[ActionStatus.EXECUTED],
+            limit=500,
+            payload=[],
+        ),
+    )
+    pending_by_id = {r.action.id: r for r in pending_review_actions}
+    for proposal in pending_proposals:
+        record = pending_by_id.get(proposal.action_id)
+        if record is None or record.action.number is None:
             continue
         out.setdefault(record.action.number, {}).setdefault(
             "draft",
@@ -5687,13 +5836,7 @@ async def review_activity(service: Service, repo: str) -> dict[int, dict[str, An
                 "sha": (record.action.head_sha or "")[:7],
             },
         )
-    for record in await service.store.list_actions(
-        repo=repo,
-        kinds=[ActionKind.REVIEW_POST],
-        statuses=[ActionStatus.EXECUTED],
-        limit=500,
-        payload=[],
-    ):
+    for record in executed_reviews:
         if record.action.number is not None:
             out.setdefault(record.action.number, {}).setdefault(
                 "posted",

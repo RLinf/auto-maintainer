@@ -20,6 +20,7 @@ import asyncio
 import json
 import re
 import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -84,6 +85,13 @@ PRUNE_BATCH = 500
 """Jobs deleted per write in ``prune_jobs``: the store has one writer, which others
 wait for meanwhile."""
 
+MAX_PARSED_SNAPSHOTS = 1500
+"""LRU cap on parsed ``PrSnapshot`` cache so closed PRs do not stay in memory forever."""
+
+MANY_THREAD_THRESHOLD = 40
+"""Offload Pydantic batch JSON decoding to a worker thread above this row count so
+large queries do not stall the asyncio event loop."""
+
 
 def ts(value: datetime) -> str:
     """A sortable UTC timestamp string."""
@@ -114,6 +122,14 @@ def _load(cls: type[M], row: Row | None, column: str = "data") -> M | None:
 
 def _many(cls: type[M], rows: list[Row]) -> list[M]:
     return [cls.model_validate_json(r.data) for r in rows]
+
+
+async def _many_async(cls: type[M], rows: list[Row]) -> list[M]:
+    """Parse ``rows`` into ``cls``, offloading larger batches off the event loop."""
+    if len(rows) < MANY_THREAD_THRESHOLD:
+        return _many(cls, rows)
+    raw = [r.data for r in rows]
+    return await asyncio.to_thread(lambda: [cls.model_validate_json(d) for d in raw])
 
 
 def _trimmed(paths: Sequence[str]) -> Any:
@@ -185,7 +201,9 @@ class SqliteStore:
     def __init__(self, engine: AsyncEngine) -> None:
         self._engine = engine
         self._write = asyncio.Lock()
-        self._parsed: dict[tuple[str, int], tuple[str, PrSnapshot]] = {}
+        self._parsed: OrderedDict[tuple[str, int], tuple[str, PrSnapshot]] = (
+            OrderedDict()
+        )
         """Each PR snapshot as last parsed, with the JSON it was parsed from: the
         lists read every open PR's snapshot on each change anywhere, and a snapshot
         (a hundred CI checks, every review and thread) costs more to parse than to
@@ -203,6 +221,8 @@ class SqliteStore:
             cur.execute("PRAGMA journal_mode=WAL")
             cur.execute("PRAGMA synchronous=NORMAL")
             cur.execute("PRAGMA busy_timeout=5000")
+            cur.execute("PRAGMA cache_size=-32000")
+            cur.execute("PRAGMA temp_store=MEMORY")
             cur.close()
 
         return cls(engine)
@@ -275,14 +295,21 @@ class SqliteStore:
         row = await self._one(stmt)
         return self._snapshot(row) if row is not None else None
 
+    def _put_parsed(self, key: tuple[str, int], data: str, pr: PrSnapshot) -> None:
+        self._parsed[key] = (data, pr)
+        self._parsed.move_to_end(key)
+        while len(self._parsed) > MAX_PARSED_SNAPSHOTS:
+            self._parsed.popitem(last=False)
+
     def _snapshot(self, row: Row) -> PrSnapshot:
         """``row``'s snapshot, parsed again only when its JSON changed."""
         key = (row.repo, row.number)
         kept = self._parsed.get(key)
         if kept is not None and kept[0] == row.data:
+            self._parsed.move_to_end(key)
             return kept[1]
         parsed = PrSnapshot.model_validate_json(row.data)
-        self._parsed[key] = (row.data, parsed)
+        self._put_parsed(key, row.data, parsed)
         return parsed
 
     async def save_snapshot(self, pr: PrSnapshot) -> None:
@@ -296,7 +323,10 @@ class SqliteStore:
                 "data": (data := _dump(pr)),
             },
         )
-        self._parsed[(pr.repo, pr.number)] = (data, pr)
+        if pr.state == PrState.OPEN:
+            self._put_parsed((pr.repo, pr.number), data, pr)
+        else:
+            self._parsed.pop((pr.repo, pr.number), None)
 
     async def list_snapshots(
         self, repo: str | None = None, open_only: bool = True
@@ -657,7 +687,7 @@ class SqliteStore:
             stmt = stmt.where(m.jobs.c.number == number)
         if updated_since is not None:
             stmt = stmt.where(m.jobs.c.updated_at >= ts(updated_since))
-        return _many(
+        return await _many_async(
             Job,
             await self._fetch(
                 stmt.order_by(
@@ -883,7 +913,7 @@ class SqliteStore:
             stmt = stmt.where(m.actions.c.status.in_([str(s) for s in statuses]))
         if since:
             stmt = stmt.where(m.actions.c.updated_at >= ts(since))
-        return _many(
+        return await _many_async(
             ActionRecord,
             await self._fetch(
                 stmt.order_by(m.actions.c.created_at.desc()).limit(limit)
@@ -1634,6 +1664,11 @@ class SqliteStore:
         return {row.key: json.loads(row.value) for row in await self._fetch(stmt)}
 
     async def set_state(self, key: str, value: Any) -> None:
+        if value is None:
+            await self._exec(
+                delete(m.service_state).where(m.service_state.c.key == key)
+            )
+            return
         await self._upsert(
             m.service_state, {"key": key}, {"value": json.dumps(value, default=str)}
         )

@@ -418,6 +418,7 @@ class FeishuProactiveNotify(Playbook):
     name = "feishu_notify"
     triggers: ClassVar = (
         EventKind.JOB_FINISHED,
+        EventKind.PROPOSAL_CREATED,
         EventKind.ACTION_EXECUTED,
         EventKind.ACTION_FAILED,
         EventKind.QUESTION_ASKED,
@@ -431,6 +432,8 @@ class FeishuProactiveNotify(Playbook):
         if event.kind == EventKind.JOB_FINISHED:
             pb = str(event.payload.get("playbook") or "")
             return pb in _REVIEW_WORK_PLAYBOOKS or pb == "self_improve"
+        if event.kind == EventKind.PROPOSAL_CREATED:
+            return str(event.payload.get("kind") or "") == str(ActionKind.LAB_REPRODUCE)
         if event.kind == EventKind.ACTION_EXECUTED:
             kind = str(event.payload.get("kind") or "")
             return kind in (
@@ -458,6 +461,8 @@ class FeishuProactiveNotify(Playbook):
 
         if event.kind == EventKind.JOB_FINISHED:
             return await self._on_job_finished(ctx, event, base_url)
+        if event.kind == EventKind.PROPOSAL_CREATED:
+            return await self._on_proposal_created(ctx, event, base_url)
         if event.kind == EventKind.ACTION_EXECUTED:
             return await self._on_action_executed(ctx, event, base_url)
         if event.kind == EventKind.ACTION_FAILED:
@@ -467,6 +472,91 @@ class FeishuProactiveNotify(Playbook):
         if event.kind == EventKind.SCOPE_NEEDED:
             return await self._on_scope_needed(ctx, event, base_url)
         return PlaybookResult(result={"skipped": "unhandled"})
+
+    async def _on_proposal_created(
+        self, ctx: PlaybookContext, event: Event, base_url: str
+    ) -> PlaybookResult:
+        """Notify the requester (or repository maintainers) when a review proposes a
+        full end-to-end reproduction (``lab.reproduce`` with ``proposed_by_review``),
+        offering a one-click Approve & Reproduce button in Feishu."""
+        action_id = str(event.payload.get("action_id") or "").strip()
+        if not action_id:
+            return PlaybookResult(result={"skipped": "no action id"})
+        rec = await ctx.store.get_action(action_id)
+        if rec is None or rec.action.kind != ActionKind.LAB_REPRODUCE:
+            return PlaybookResult(result={"skipped": "not a reproduction action"})
+        payload = rec.action.payload or {}
+        if not payload.get("proposed_by_review"):
+            return PlaybookResult(result={"skipped": "not proposed by review"})
+        proposals = await ctx.store.list_proposals(
+            state=ProposalState.PENDING, repo=rec.action.repo
+        )
+        prop = next((p for p in proposals if p.action_id == action_id), None)
+        if prop is None:
+            return PlaybookResult(result={"skipped": "no pending proposal"})
+        requester = prop.requested_by or rec.action.provenance.requested_by
+        targets = (
+            [requester]
+            if requester
+            else (
+                sorted(await ctx.governance.maintainers_of(rec.action.repo))
+                if ctx.governance
+                else []
+            )
+        )
+        if not targets:
+            return PlaybookResult(result={"skipped": "no targets"})
+        pr_num = rec.action.number
+        pr_link = (
+            feishu_pr_url(base_url, rec.action.repo, pr_num)
+            if (base_url and pr_num is not None)
+            else base_url
+        )
+        inbox_link = f"{base_url}/inbox" if base_url else ""
+        lab = str(payload.get("lab") or "").strip()
+        brief, _ = redact_secrets(
+            str(payload.get("brief") or payload.get("summary") or "").strip()
+        )
+        excerpt = brief[:360] + ("…" if len(brief) > 360 else "")
+
+        def _build(_lg: str, zh: bool) -> dict[str, Any]:
+            ref = (
+                f"{rec.action.repo}#{pr_num}" if pr_num is not None else rec.action.repo
+            )
+            ref_md = f"[{ref}]({pr_link})" if pr_link else f"**{ref}**"
+            lines = [
+                f"{ref_md} · {'测试机' if zh else 'Machine'} `{lab or 'auto'}`",
+                f"**{'建议复现内容' if zh else 'Proposed reproduction'}：**\n{excerpt}"
+                if excerpt
+                else "",
+                f"💬 提案 `{prop.id}` · 点击下方按钮一键开始复现，或回复 `批准 {prop.id}` / `拒绝 {prop.id}`"
+                if zh
+                else f"💬 Proposal `{prop.id}` · Click below to start reproduction, or reply `approve {prop.id}` / `reject {prop.id}`",
+            ]
+            buttons = proposal_action_buttons(
+                prop.id, str(ActionKind.LAB_REPRODUCE), payload, zh=zh
+            )
+            return build_proactive_card(
+                title="🧪 评审建议复现（待确认）"
+                if zh
+                else "🧪 Review Proposed Reproduction",
+                markdown="\n\n".join(line for line in lines if line),
+                template="indigo",
+                link_url=pr_link or inbox_link or "",
+                link_label="查看 PR 与提案" if zh else "Open PR & Proposal",
+                secondary_url=inbox_link,
+                secondary_label="前往审批页" if zh else "Open Approvals",
+                actions=buttons or None,
+            )
+
+        sent = await _send_to_users(
+            ctx,
+            targets,
+            "review_completed",
+            _build,
+            repo_hint=rec.action.repo,
+        )
+        return PlaybookResult(result={"sent": sent, "proposal": prop.id})
 
     async def _on_job_finished(
         self, ctx: PlaybookContext, event: Event, base_url: str

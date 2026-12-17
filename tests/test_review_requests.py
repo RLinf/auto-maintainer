@@ -569,7 +569,7 @@ async def test_a_fix_works_from_the_newest_follow_up(demo) -> None:
         await h.settle()
         [prompt] = prompts
         # The earlier finding it marks partly addressed keeps its full text.
-        assert "F1 [minor] Test does not cover a batch size of one" in prompt
+        assert "F1 [major] Test does not cover a batch size of one" in prompt
         assert "only the empty case" in prompt
         assert "F8 [major] Reset drops the seed (env.py:119)" in prompt
         assert "Old typo" not in prompt, "a resolved finding is not fixed again"

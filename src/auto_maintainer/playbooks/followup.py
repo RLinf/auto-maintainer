@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Follow-up review (design 5.6): the review skill on the PR again, for the status of
-every earlier finding and the new ones, in two turns like a first review
-(``review_form``)."""
+"""Follow-up review (design 5.6): a fresh, independent full review of the PR in
+turn 1 (unanchored by earlier findings), followed in the same session by turn 2
+(``review_form``) which reconciles the independent report against still-open
+earlier findings and returns ``FollowupResult``."""
 
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..domain.actions import (
@@ -29,14 +32,17 @@ from ..domain.actions import (
     make_action,
 )
 from ..domain.agents import AgentTask, TaskKind
+from ..domain.diffs import commentable
 from ..domain.events import Event, EventKind
 from ..domain.ids import same_commit, short_sha
 from ..domain.markers import parse_markers
 from ..domain.profile import RepoProfile
 from ..domain.review import (
+    BLOCKING_SEVERITIES,
     FollowupResult,
     ReviewState,
     classify_review_state,
+    converged_recommendation,
     render_followup,
 )
 from ..domain.snapshot import (
@@ -55,7 +61,7 @@ from .base import (
     in_scope,
     keeps_session,
 )
-from .feedback import Rejection, declined_labels, rejections_block, rejections_on
+from .feedback import declined_labels, rejections_block, rejections_on
 from .person_notes import load_notes, notes_block
 from .prompts import (
     FOLLOWUP_FORM,
@@ -73,6 +79,7 @@ from .prompts import (
     review_instructions_block,
     review_rules,
     untrusted,
+    without_generated,
     work_lessons_block,
     writing_block,
 )
@@ -100,6 +107,20 @@ from .review_session import (
     testing_block,
 )
 from .translate import pretranslate_action
+
+_FINDING_ID_RE = re.compile(r"^F(\d+)$", re.IGNORECASE)
+_MARKER_ID_RE = re.compile(r"\*\*F(\d+)\s*·", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class _PriorFindings:
+    """Open earlier findings to reconcile in Stage 2, plus the next unused ``F<n>`` id
+    and known severities by finding id (for convergence checks)."""
+
+    text: str
+    next_id: int
+    structured: bool
+    severities: dict[str, str]
 
 
 class Followup(Playbook):
@@ -220,6 +241,11 @@ class Followup(Playbook):
             pr.repo, pr.number, pr.head_sha, info.default_branch
         )
         try:
+            diff = without_generated(
+                await ctx.workspace.diff(
+                    workdir, f"origin/{info.default_branch}", pr.head_sha
+                )
+            )
             if answer is None:
                 answer = await ctx.ask(
                     AgentTask(
@@ -231,10 +257,7 @@ class Followup(Playbook):
                             info.default_branch,
                             workdir,
                             machine,
-                            previous_sha,
-                            prior,
-                            spot=cls.state == ReviewState.APPROVED_NEW_COMMITS,
-                            turned_down=turned_down,
+                            allow_auto_reproduce=bool(request and request.reproduce),
                         ),
                         workdir=workdir,
                         skill_dirs=ctx.skill_dirs(),
@@ -249,19 +272,58 @@ class Followup(Playbook):
             await close(ctx, machine)
             await ctx.keep_work_session(answer, workdir)
             lessons = await ctx.knowledge.review_lessons(pr.repo, profile)
+            review_kinds = {
+                str(ActionKind.REVIEW_POST),
+                str(ActionKind.REVIEW_UPDATE),
+            }
+            form_rejections = [
+                r
+                for r in turned_down
+                if r.kind not in review_kinds or bool(r.reason.strip())
+            ]
+            since_line = (
+                f"The PR was last reviewed at `{short_sha(previous_sha)}`; "
+                f"`git diff {previous_sha}..HEAD` shows what changed since then.\n"
+                if previous_sha
+                else ""
+            )
+            if prior.text:
+                prior_block = "Earlier open findings to reconcile:\n" + untrusted(
+                    "earlier.findings", prior.text, 30_000
+                )
+            elif prior.structured:
+                prior_block = (
+                    "Earlier open findings to reconcile:\n"
+                    "(none — no earlier findings remain open; leave `statuses` empty "
+                    "and put every confirmed finding from your independent review into "
+                    "`new_findings`.)"
+                )
+            else:
+                prior_block = (
+                    "Earlier open findings to reconcile:\n"
+                    "(no structured findings recorded; if earlier review comments on "
+                    "the PR have open findings, include their statuses, otherwise "
+                    "leave `statuses` empty.)"
+                )
             result = await fill_form(
                 ctx,
                 answer,
                 FollowupResult,
                 form_prompt(
-                    FOLLOWUP_FORM.format(recommendations=recommendations_line(profile)),
+                    FOLLOWUP_FORM.format(
+                        since_line=since_line,
+                        next_id=prior.next_id,
+                        recommendations=recommendations_line(profile),
+                    ),
                     answer.text,
                     [
+                        prior_block,
                         label_block(choices, limit),
                         quality_block(profile, followup=True),
                         f"The maintainers' lessons for writing reviews of this repository:\n{lessons}"
                         if lessons
                         else "",
+                        rejections_block(form_rejections),
                     ],
                 ),
                 workdir,
@@ -279,8 +341,25 @@ class Followup(Playbook):
         await forget_report(ctx)
 
         result.labels = accepted_labels(result.labels, choices, limit)
-        meaning = profile.review.meaning_of(result.recommendation)
-        rendered = render_followup(result, pr.head_sha, previous_sha, profile)
+        open_prior = [s for s in result.statuses if s.status in ("open", "partial")]
+        has_blocking_prior = any(
+            prior.severities.get(s.id, "major") in BLOCKING_SEVERITIES
+            for s in open_prior
+        )
+        has_blocking = has_blocking_prior or any(
+            f.severity in BLOCKING_SEVERITIES for f in result.new_findings
+        )
+        result.recommendation, meaning = converged_recommendation(
+            result.recommendation, profile, has_blocking=has_blocking
+        )
+        rendered = render_followup(
+            result,
+            pr.head_sha,
+            previous_sha,
+            profile,
+            diff_paths=set(pr.paths),
+            ranges=commentable(diff),
+        )
         team = ctx.trusted_input
         hints = ActionHints(
             author_is_team=team, recommendation=meaning, changed_paths=pr.paths
@@ -396,28 +475,26 @@ class Followup(Playbook):
         base_ref: str,
         workdir: Path,
         machine: ReviewMachine,
-        previous_sha: str | None,
-        prior: str,
         *,
-        spot: bool,
-        turned_down: list[Rejection],
+        allow_auto_reproduce: bool = False,
     ) -> str:
-        """What the follow-up agent reads: the skill to use on the PR again, the
-        commit it was last reviewed at with the findings then, and only what the
-        skill cannot know."""
-        since = f"`{short_sha(previous_sha)}`" if previous_sha else "an earlier commit"
-        what = (
-            f"It was approved at {since}, and new commits came since: check only "
-            "whether they bring a regression or a new problem."
-            if spot
-            else f"It was reviewed at {since}, and new commits came since: say for "
-            "each earlier finding below whether they resolved it, partly addressed "
-            "it, or left it open, then review what changed for new problems."
+        """Stage 1 of a follow-up review: a blind, independent full review of the
+        entire PR diff against ``origin/{base_ref}``. Earlier findings and prior
+        rejected proposals stay out of this turn so the agent does not anchor on
+        them; reconciling earlier findings happens in Stage 2 (``FOLLOWUP_FORM``)."""
+        blind_scope = (
+            f"Perform a fresh, independent full review of the entire PR diff "
+            f"(`origin/{base_ref}...HEAD`), not only the latest commits. Audit every "
+            "changed area thoroughly from scratch for bugs, regressions, "
+            "contract/invariant violations, and design issues without reading or "
+            "anchoring on earlier review comments or findings — even if earlier "
+            "reviews exist on the PR. Reconciling earlier findings against your "
+            "review happens in a separate step after you finish this report."
         )
-        if previous_sha:
-            what += f" `git diff {previous_sha}..HEAD` shows what changed."
         if machine.token:
-            testing = machine.testing(ctx, reproduce=True)
+            testing = machine.testing(
+                ctx, reproduce=True, allow_auto_reproduce=allow_auto_reproduce
+            )
             earlier = await earlier_work(ctx, pr)
             testing = f"{testing}\n\n{earlier}" if earlier else testing
         else:
@@ -427,21 +504,12 @@ class Followup(Playbook):
         return "\n\n".join(
             part
             for part in [
-                review_call(
-                    profile, ctx.service.skills_dir, workdir, pr, "review again"
-                ),
-                what,
+                review_call(profile, ctx.service.skills_dir, workdir, pr, "review"),
                 checkout_line(pr.head_sha, base_ref),
+                blind_scope,
                 review_rules(profile, ctx.requested_by),
                 testing,
                 testing_block(await reproduction_record(ctx.store, pr.repo, pr.number)),
-                "The earlier findings:\n"
-                + untrusted(
-                    "earlier.findings",
-                    prior
-                    or "(no structured findings; read the earlier review comments)",
-                    30_000,
-                ),
                 review_instructions_block(profile),
                 writing_block(profile, own_review_skill(profile, workdir) is not None),
                 notes_block(await load_notes(ctx.store, ctx.requested_by), "reviews")
@@ -452,25 +520,19 @@ class Followup(Playbook):
                         pr.repo, [machine.lab] if machine.lab else []
                     )
                 ),
-                rejections_block(turned_down),
                 forge_note(pr),
             ]
             if part
         )
 
-    async def _prior_findings(self, ctx: PlaybookContext, pr: PrSnapshot) -> str:
+    async def _prior_findings(
+        self, ctx: PlaybookContext, pr: PrSnapshot
+    ) -> _PriorFindings:
+        """Still-open findings from earlier rounds (excluding findings already marked
+        ``resolved`` in a later follow-up) and the next unused ``F<n>`` number."""
         records = await ctx.store.list_review_records(pr.repo, pr.number)
-        lines: list[str] = []
-        for record in records:
-            for f in record.result.get("findings", []) or []:
-                lines.append(
-                    f"{f.get('id')} [{f.get('severity')}] {f.get('title')} ({f.get('path')}:{f.get('line')}): {f.get('body', '')[:400]}"
-                )
-            for f in record.result.get("new_findings", []) or []:
-                lines.append(
-                    f"{f.get('id')} [{f.get('severity')}] {f.get('title')}: {f.get('body', '')[:400]}"
-                )
-        if not lines:
+        results: list[dict] = [r.result for r in records if isinstance(r.result, dict)]
+        if not results:
             # Reviews the service only recorded, oldest first, when none was posted.
             drafts = await ctx.store.list_actions(
                 repo=pr.repo,
@@ -479,18 +541,90 @@ class Followup(Playbook):
                 statuses=list(RECORDED),
                 limit=20,
             )
-            for draft in reversed(drafts):
-                result = draft.action.payload.get("result") or {}
-                for f in result.get("findings", []) or []:
-                    lines.append(
-                        f"{f.get('id')} [{f.get('severity')}] {f.get('title')} ({f.get('path')}:{f.get('line')}): {f.get('body', '')[:400]}"
-                    )
-                for f in result.get("new_findings", []) or []:
-                    lines.append(
-                        f"{f.get('id')} [{f.get('severity')}] {f.get('title')}: {f.get('body', '')[:400]}"
-                    )
-        if lines:
-            return "\n".join(dict.fromkeys(lines))
+            results = [
+                res
+                for draft in reversed(drafts)
+                if isinstance((res := draft.action.payload.get("result")), dict)
+            ]
+
+        if results:
+            active: dict[str, str] = {}
+            severities: dict[str, str] = {}
+            unkeyed: list[str] = []
+            resolved: set[str] = set()
+            max_num = 0
+
+            def _bump(fid: str) -> None:
+                nonlocal max_num
+                m = _FINDING_ID_RE.match(fid)
+                if m:
+                    max_num = max(max_num, int(m.group(1)))
+
+            def _fmt(f: dict) -> str:
+                fid = str(f.get("id") or "").strip()
+                path = f.get("path")
+                line = f.get("line")
+                loc = (
+                    f" ({path}:{line})"
+                    if path and line
+                    else (f" ({path})" if path else "")
+                )
+                return f"{fid} [{f.get('severity')}] {f.get('title')}{loc}: {str(f.get('body', ''))[:400]}"
+
+            for res in results:
+                for f in res.get("findings") or []:
+                    if not isinstance(f, dict):
+                        continue
+                    fid = str(f.get("id") or "").strip()
+                    _bump(fid)
+                    line = _fmt(f)
+                    if fid:
+                        active[fid] = line
+                        if f.get("severity"):
+                            severities[fid] = str(f["severity"])
+                        resolved.discard(fid)
+                    else:
+                        unkeyed.append(line)
+                for s in res.get("statuses") or []:
+                    if not isinstance(s, dict):
+                        continue
+                    sid = str(s.get("id") or "").strip()
+                    _bump(sid)
+                    status = s.get("status")
+                    if status == "resolved" and sid:
+                        resolved.add(sid)
+                    elif status in ("open", "partial") and sid:
+                        resolved.discard(sid)
+                        note = str(s.get("note") or "").strip()
+                        if sid in active and note:
+                            base = active[sid].split(" [last status:", 1)[0]
+                            active[sid] = (
+                                f"{base} [last status: {status} — {note[:200]}]"
+                            )
+                for f in res.get("new_findings") or []:
+                    if not isinstance(f, dict):
+                        continue
+                    fid = str(f.get("id") or "").strip()
+                    _bump(fid)
+                    line = _fmt(f)
+                    if fid:
+                        active[fid] = line
+                        if f.get("severity"):
+                            severities[fid] = str(f["severity"])
+                        resolved.discard(fid)
+                    else:
+                        unkeyed.append(line)
+
+            open_lines = [
+                line for fid, line in active.items() if fid not in resolved
+            ] + list(dict.fromkeys(unkeyed))
+            return _PriorFindings(
+                text="\n".join(open_lines),
+                next_id=max_num + 1,
+                structured=True,
+                severities=severities,
+            )
+
         ids = {i.lower() for i in ctx.identities()}
         legacy = ctx.require_profile().comments.legacy_markers
         texts = [
@@ -502,7 +636,14 @@ class Followup(Playbook):
             )
         ]
         texts += [r.body for r in pr.reviews if r.author.lower() in ids and r.body]
-        return "\n\n---\n\n".join(texts)
+        joined = "\n\n---\n\n".join(texts)
+        max_num = max(
+            (int(m.group(1)) for m in _MARKER_ID_RE.finditer(joined)),
+            default=0,
+        )
+        return _PriorFindings(
+            text=joined, next_id=max_num + 1, structured=False, severities={}
+        )
 
     def _thread_for(
         self, ctx: PlaybookContext, pr: PrSnapshot, finding_id: str
