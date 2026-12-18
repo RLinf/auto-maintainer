@@ -345,20 +345,36 @@ async def review_machine(
     by: str | None,
     *,
     timed_out: bool = False,
+    resume_count: int = 0,
 ) -> ReviewMachine:
     """Ask for the review's session, or find it: wait while it opens, then hand over
-    its token; or say why the review tests nothing."""
-    discriminator = f"{REVIEW_SESSION}{request_id}"
-    mine = next(
-        (
-            r
-            for r in await ctx.store.list_actions(
-                repo=pr.repo, number=pr.number, kinds=[ActionKind.LAB_REVIEW], limit=50
-            )
-            if r.action.discriminator == discriminator
-        ),
-        None,
+    its token; or say why the review tests nothing. When ``resume_count`` is set, an
+    earlier still-open session is reused, while a closed/expired one opens a fresh
+    session (reusing ``$AM_LAB_KEEP``) under a new discriminator."""
+    base_disc = f"{REVIEW_SESSION}{request_id}"
+    actions = await ctx.store.list_actions(
+        repo=pr.repo, number=pr.number, kinds=[ActionKind.LAB_REVIEW], limit=50
     )
+    if resume_count > 0:
+        resume_disc = f"{base_disc}:r{resume_count}"
+        mine = next((r for r in actions if r.action.discriminator == resume_disc), None)
+        if mine is None:
+            for r in actions:
+                disc = r.action.discriminator or ""
+                if disc != base_disc and not disc.startswith(f"{base_disc}:r"):
+                    continue
+                if r.status != ActionStatus.EXECUTED:
+                    continue
+                sid = str((r.external_ref or {}).get("session") or "")
+                if sid and ctx.lab_sessions is not None and ctx.lab_sessions.token(sid):
+                    mine = r
+                    break
+        discriminator = resume_disc
+    else:
+        discriminator = base_disc
+        mine = next(
+            (r for r in actions if r.action.discriminator == discriminator), None
+        )
     if mine is None:
         lab = await machine_for(ctx, pr, profile, by)
         if lab is None:

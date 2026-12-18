@@ -57,6 +57,7 @@ from .base import (
     PlaybookResult,
     in_scope,
     keeps_session,
+    keeps_workdir_on_failure,
 )
 from .feedback import (
     declined_labels,
@@ -143,8 +144,19 @@ class ReviewPlaybook(Playbook):
         if request is not None and request.manual:
             ctx.requested_by = request.by
             ctx.agent = request.agent
+        resume_count = int(event.payload.get("resume_count") or 0)
+        resumed_by = str(event.payload.get("resumed_by") or "") or None
+        if event.payload.get("agent"):
+            ctx.agent = str(event.payload["agent"])
+        if resumed_by and (
+            not ctx.requested_by or resumed_by.lower() != ctx.requested_by.lower()
+        ):
+            # A maintainer resuming someone else's or an automatic review never
+            # spends the original requester's personal agent account.
+            ctx.requested_by = resumed_by
+        ctx.service_account = event.payload.get("resume_account") == "service"
         manual = request is not None and request.manual
-        if not manual:
+        if not manual and resume_count == 0:
             delay = settle_delay(event, ctx.job.created_at, ctx.clock.now())
             if delay is not None:
                 return PlaybookResult(
@@ -236,6 +248,7 @@ class ReviewPlaybook(Playbook):
                 event.id,
                 ctx.requested_by,
                 timed_out=wake.kind == EventKind.JOB_TIMEOUT,
+                resume_count=resume_count,
             )
         )
         if machine.wait is not None:
@@ -243,6 +256,7 @@ class ReviewPlaybook(Playbook):
         workdir = await ctx.prepare_workdir(
             pr.repo, pr.number, pr.head_sha, info.default_branch
         )
+        succeeded = False
         try:
             diff = without_generated(
                 await ctx.workspace.diff(
@@ -312,12 +326,15 @@ class ReviewPlaybook(Playbook):
             runtime = answer.runtime
             if profile.review.verify and result.findings:
                 result = await self._verify(ctx, result, pr_block(pr, diff), workdir)
+            succeeded = True
         finally:
             # A run the job's next try (or the next start) picks up keeps its
             # worktree and session folder, while stopping any processes left running
-            # on the test machine.
+            # on the test machine. A failing review closes its lab session so GPUs
+            # are freed, but keeps its local worktree for manual resume.
             keep = keeps_session(ctx, answer)
-            await ctx.release_workdir(workdir, keep=keep)
+            keep_wd = keep or (not succeeded and keeps_workdir_on_failure(ctx))
+            await ctx.release_workdir(workdir, keep=keep_wd)
             if keep:
                 await stop_processes(ctx, machine)
             else:

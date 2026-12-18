@@ -49,6 +49,11 @@ NOTIFY_SECONDS = 1.0
 OUTPUT_LINES = 40
 """Newest lines of a test machine's output kept on its step."""
 _INDEX = "job-steps:index"
+_INTERRUPTED_ERROR_KINDS = frozenset(
+    {"quota", "transient", "timeout", "crash", "auth", "limit"}
+)
+"""Failure kinds where an interrupted agent session is preserved so a retry or manual
+resume can continue from it instead of discarding the session id."""
 
 
 def _key(job_id: str) -> str:
@@ -104,7 +109,55 @@ class JobProgress:
             )
             return
         if event.type == AgentEventType.FINAL:
-            await self.store.set_state(key, None)
+            res = event.result
+            if (
+                res is not None
+                and not res.ok
+                and res.error_kind in _INTERRUPTED_ERROR_KINDS
+            ):
+                saved = await self.store.get_state(key)
+                saved_dict = saved if isinstance(saved, dict) else {}
+                sess_id = str(
+                    res.session
+                    or (
+                        saved_dict.get("session")
+                        if saved_dict.get("runtime") == runtime
+                        else ""
+                    )
+                    or ""
+                )
+                err_text, _ = redact_secrets((res.error or "")[:500])
+                if sess_id:
+                    await self.store.set_state(
+                        key,
+                        {
+                            **saved_dict,
+                            "runtime": runtime,
+                            "session": sess_id,
+                            "account": res.account,
+                            "run": task.id,
+                            "workdir": str(task.workdir),
+                            "lab_session": bool(task.lab_session),
+                            "at": self.clock.now().isoformat(),
+                            "interrupted": True,
+                            "error_kind": res.error_kind,
+                            "error": err_text,
+                        },
+                    )
+                elif saved_dict.get("session"):
+                    await self.store.set_state(
+                        key,
+                        {
+                            **saved_dict,
+                            "interrupted": True,
+                            "error_kind": res.error_kind,
+                            "error": err_text,
+                        },
+                    )
+                else:
+                    await self.store.set_state(key, None)
+            else:
+                await self.store.set_state(key, None)
         step = step_from_event(event, runtime, str(task.kind))
         if step is None:
             return

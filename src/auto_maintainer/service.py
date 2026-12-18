@@ -101,6 +101,7 @@ from .domain.profile import Route
 from .domain.progress import (
     AGENT_SESSION_PREFIX,
     JOB_WORKDIR_PREFIX,
+    RESUMABLE_PLAYBOOKS,
     JobInstruction,
     job_instructions_key,
     job_workdir_key,
@@ -837,11 +838,14 @@ class Service:
                 "deploy_notified_sha": deploy_notified_sha,
             }
 
-    async def _on_job_ended(self, job_id: str) -> None:
-        """Close any lab sessions and release any kept checkout worktree and resume
-        state belonging to ``job_id`` once the job reaches a terminal state."""
+    async def _on_job_ended(self, job_id: str, *, keep_resume: bool = False) -> None:
+        """Close any lab sessions belonging to ``job_id`` once it reaches a
+        terminal state, and release its kept checkout worktree and resume state
+        unless ``keep_resume`` preserves them for manual resume."""
         if self.a.lab_runner is not None:
             await self.a.lab_runner.close_job_sessions(job_id)
+        if keep_resume:
+            return
         key = job_workdir_key(job_id)
         saved = await self.store.get_state(key)
         if isinstance(saved, dict) and saved.get("path"):
@@ -1370,11 +1374,21 @@ class Service:
                     JobStatus.WAITING,
                 )
                 or (job.status == JobStatus.PAUSED and job.updated_at >= cutoff)
+                or (
+                    job.status == JobStatus.FAILED
+                    and job.playbook in RESUMABLE_PLAYBOOKS
+                    and job.updated_at >= cutoff
+                )
             ):
                 keep.add(Path(str(saved["path"])))
                 continue
             await self.a.workspace.release(saved["path"])
             await self.store.set_state(key, None)
+            await self.store.set_state(job_instructions_key(job_id), None)
+            for sess_key in await self.store.get_states(
+                prefix=f"{AGENT_SESSION_PREFIX}{job_id}:"
+            ):
+                await self.store.set_state(sess_key, None)
         if self.a.cleanup is not None:
             await self.a.cleanup(frozenset(keep))
         bookkeeping = [
