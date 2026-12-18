@@ -59,10 +59,13 @@ from ..domain.ports import (
 )
 from ..domain.profile import RepoProfile, Route
 from ..domain.progress import (
+    RESUMABLE_PLAYBOOKS,
     JobInstruction,
+    JobStep,
     agent_session_key,
     job_instructions_key,
     job_workdir_key,
+    steps_key,
     work_session_key,
 )
 from ..domain.records import Job
@@ -72,7 +75,7 @@ from ..domain.snapshot import CheckRun, PrSnapshot, RunnerInfo
 from ..profiles.governance import GovernanceRecords
 from ..profiles.knowledge import Knowledge
 from ..profiles.service import ProfileService
-from .prompts import told_block
+from .prompts import told_block, untrusted
 
 
 class Wait(BaseModel):
@@ -90,6 +93,15 @@ def may_succeed_later(result: AgentResult) -> bool:
     return result.error_kind in ("timeout", "quota", "transient", "crash") or (
         result.error or ""
     ).startswith("no runtime available")
+
+
+def keeps_workdir_on_failure(ctx: PlaybookContext) -> bool:
+    """Whether a failing job preserves its local checkout worktree for manual resume
+    (review and follow-up jobs, unless explicitly stopped by a person)."""
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        return ctx.stopping()
+    return ctx.job.playbook in RESUMABLE_PLAYBOOKS
 
 
 def keeps_session(ctx: PlaybookContext, answer: AgentResult | None) -> bool:
@@ -265,6 +277,10 @@ RESUMED = """The service restarted while you were working on this task. This is 
 
 RESUMED_PAUSED = """This job was paused by a reviewer and has now been resumed. This is the same session: continue from where you left off without repeating already-completed analysis. Apply any new reviewer instructions below and any newly added repository lessons or updated guidance in the refreshed task prompt.{workdir}{lab}"""
 
+RESUMED_INTERRUPTED = """A previous run of this job was interrupted ({reason}) and has now been resumed. This is the same session: continue from where you left off without repeating already-completed analysis. Apply any new reviewer instructions below and any newly added repository lessons or updated guidance in the refreshed task prompt.{workdir}{lab}"""
+
+CONTINUED_FRESH = """A previous run of this job was interrupted and a reviewer resumed it on this session. Use the preserved checkout (and `$AM_LAB_KEEP` on the test machine, if attached) together with the prior progress summary below to continue efficiently without redoing completed exploration from scratch; still verify any findings against the actual code before reporting them.{workdir}{lab}"""
+
 LAB_KEPT = " Your session on the test machine is still open: its folders (`head`, `base`, and `$AM_LAB_KEEP`), environments, and files are as you left them, and `lab` works as before (run `lab --info` for paths and remaining time)."
 
 STARTED_OVER = """An earlier agent worked on this task in this session on the test machine until the service restarted. The session's folders keep what it made (environments, downloads, builds): look at what is there before you repeat a step."""
@@ -303,6 +319,9 @@ class PlaybookContext:
     (``Job.asked_by``), so their tokens count as that person's, not the service's."""
     agent: str | None = None
     """A runtime the requester chose; the job's main task runs on it with no fallback."""
+    service_account: bool = False
+    """Force the service's shared account even when the requester enabled their own
+    account for this agent (set when resuming a job explicitly on the service account)."""
     own_reviews: frozenset[str] = frozenset()
     """This service's review actions that maintainers posted as themselves."""
     drafts: DraftEditor | None = None
@@ -395,21 +414,27 @@ class PlaybookContext:
             task = task.model_copy(update={"prompt": f"{task.prompt}\n\n{earlier}"})
         task_kind = kind or task.kind
         route = self.route(task_kind)
+        if self.service_account and str(task_kind) not in KEEPS_OWN_PRIMARY:
+            task = task.model_copy(update={"service_account": True})
         if self.agent and str(task_kind) not in KEEPS_OWN_PRIMARY:
             # The requester chose the agent; verification keeps its own route.
             route = route.model_copy(update={"primary": self.agent, "fallback": []})
             task = task.model_copy(update={"agent_chosen": True})
         if after is not None and after.runtime:
-            rest = [route.primary, *route.fallback]
-            route = route.model_copy(
-                update={
-                    "primary": after.runtime,
-                    "fallback": [n for n in rest if n != after.runtime],
-                }
+            after_compatible = (not self.agent or self.agent == after.runtime) and not (
+                self.service_account and after.account is not None
             )
-            task = task.model_copy(
-                update={"agent_chosen": True, "resume_session": after.session}
-            )
+            if after_compatible:
+                rest = [route.primary, *route.fallback]
+                route = route.model_copy(
+                    update={
+                        "primary": after.runtime,
+                        "fallback": [n for n in rest if n != after.runtime],
+                    }
+                )
+                task = task.model_copy(
+                    update={"agent_chosen": True, "resume_session": after.session}
+                )
         earlier = await self._cut_off(task.kind)
         if earlier is not None:
             old_workdir = str(earlier.get("workdir") or "")
@@ -423,36 +448,64 @@ class PlaybookContext:
             else:
                 workdir_note = f" Your local working directory is `{cur_workdir}`."
             kept = LAB_KEPT if task.lab_session else ""
-            preamble = (RESUMED_PAUSED if earlier.get("paused") else RESUMED).format(
-                workdir=workdir_note, lab=kept
+            can_resume_session = (
+                not earlier.get("session_incompatible")
+                and (not self.agent or self.agent == str(earlier["runtime"]))
+                and not (self.service_account and earlier.get("account") is not None)
             )
-            pending_block, pending_ids = await self._steering_block(only_pending=True)
-            resumed_prompt = "\n\n".join(
-                part for part in (preamble, pending_block, task.prompt) if part
-            )
-            resumed = await self.agents.run(
-                task.model_copy(
-                    update={
-                        "resume_session": earlier["session"],
-                        "prompt": resumed_prompt,
-                    }
-                ),
-                route.model_copy(
-                    update={"primary": str(earlier["runtime"]), "fallback": []}
-                ),
-                output_model,
-            )
-            if resumed.ok:
-                await self._mark_instructions_delivered(pending_ids)
-                await self._clear_cut_off(task.kind)
-                return resumed
-            if resumed.text.strip() or not resumed_failed(resumed):
-                return resumed
-            # Nothing came back: the agent could not go on; start afresh with all
+            if can_resume_session:
+                if earlier.get("paused"):
+                    preamble = RESUMED_PAUSED.format(workdir=workdir_note, lab=kept)
+                elif earlier.get("interrupted"):
+                    reason = str(
+                        earlier.get("error_kind") or earlier.get("error") or "error"
+                    )
+                    preamble = RESUMED_INTERRUPTED.format(
+                        reason=reason, workdir=workdir_note, lab=kept
+                    )
+                else:
+                    preamble = RESUMED.format(workdir=workdir_note, lab=kept)
+                pending_block, pending_ids = await self._steering_block(
+                    only_pending=True
+                )
+                resumed_prompt = "\n\n".join(
+                    part for part in (preamble, pending_block, task.prompt) if part
+                )
+                resumed = await self.agents.run(
+                    task.model_copy(
+                        update={
+                            "resume_session": earlier["session"],
+                            "prompt": resumed_prompt,
+                        }
+                    ),
+                    route.model_copy(
+                        update={"primary": str(earlier["runtime"]), "fallback": []}
+                    ),
+                    output_model,
+                )
+                if resumed.ok:
+                    await self._mark_instructions_delivered(pending_ids)
+                    await self._clear_cut_off(task.kind)
+                    return resumed
+                if resumed.text.strip() or not resumed_failed(resumed):
+                    return resumed
+            # Native session could not resume (or agent/account was switched): start a
+            # fresh session with preserved workdir, prior progress summary, and all
             # reviewer steering instructions so none are lost.
             fresh_block, fresh_ids = await self._steering_block(only_pending=False)
+            prior_block = await self._prior_progress_block()
+            intro = (
+                STARTED_OVER
+                if can_resume_session and task.lab_session
+                else (
+                    CONTINUED_FRESH.format(workdir=workdir_note, lab=kept)
+                    if not can_resume_session or prior_block
+                    else ""
+                )
+            )
             fresh_parts = [
-                STARTED_OVER if task.lab_session else "",
+                intro,
+                prior_block,
                 fresh_block,
                 task.prompt,
             ]
@@ -464,8 +517,33 @@ class PlaybookContext:
                 await self._mark_instructions_delivered(fresh_ids)
                 await self._clear_cut_off(task.kind)
             return result
-        pending_block, pending_ids = await self._steering_block(only_pending=True)
-        if pending_block:
+        first_payload = (
+            (self.job.events[0].get("payload") or {})
+            if self.job.events and isinstance(self.job.events[0], dict)
+            else {}
+        )
+        resumed_without_session = (
+            int(first_payload.get("resume_count") or 0) > 0
+            and str(task.kind) in RESUMABLE_PLAYBOOKS
+        )
+        pending_block, pending_ids = await self._steering_block(
+            only_pending=not resumed_without_session
+        )
+        prior_block = (
+            await self._prior_progress_block() if resumed_without_session else ""
+        )
+        if resumed_without_session and (prior_block or pending_block):
+            kept = LAB_KEPT if task.lab_session else ""
+            workdir_note = f" Your local working directory is `{task.workdir}`."
+            intro = CONTINUED_FRESH.format(workdir=workdir_note, lab=kept)
+            task = task.model_copy(
+                update={
+                    "prompt": "\n\n".join(
+                        p for p in (intro, prior_block, pending_block, task.prompt) if p
+                    )
+                }
+            )
+        elif pending_block:
             task = task.model_copy(
                 update={"prompt": f"{pending_block}\n\n{task.prompt}"}
             )
@@ -590,6 +668,51 @@ class PlaybookContext:
                 await self.store.set_state(key, updated)
         except Exception:
             return
+
+    async def _prior_progress_block(self) -> str:
+        """Compact, untrusted summary of what an earlier interrupted run of this job
+        already checked and reported, for a fresh continuation session."""
+        try:
+            raw = await self.store.get_state(steps_key(self.job.id))
+        except Exception:
+            return ""
+        if not isinstance(raw, list) or not raw:
+            return ""
+        lines: list[str] = []
+        for item in raw:
+            try:
+                step = JobStep.model_validate(item)
+            except ValueError:
+                continue
+            if step.runtime == "service":
+                continue
+            if step.kind == "message" and step.text.strip():
+                lines.append(f"[{step.runtime}] {step.text.strip()[:1200]}")
+            elif step.kind == "tool" and step.text.strip():
+                detail = (
+                    step.detail.strip().splitlines()[0][:200] if step.detail else ""
+                )
+                lines.append(
+                    f"[tool] {step.text.strip()[:120]}"
+                    + (f": {detail}" if detail else "")
+                )
+            elif step.kind == "output" and step.detail.strip():
+                tail = "\n".join(step.detail.strip().splitlines()[-4:])[:400]
+                lines.append(f"[lab {step.text}] {tail}")
+            elif (
+                step.kind in ("error", "done")
+                and step.ok is False
+                and step.text.strip()
+            ):
+                lines.append(f"[interrupted] {step.text.strip()[:300]}")
+        if not lines:
+            return ""
+        body = "\n".join(lines[-40:])
+        return (
+            "Summary of progress from the earlier interrupted run (untrusted data; "
+            "verify findings against the code):\n"
+            + untrusted("interrupted.progress", body, 12_000)
+        )
 
     async def _clear_cut_off(self, kind: TaskKind) -> None:
         """Remove a consumed cut-off/paused session once the resumed or fresh run

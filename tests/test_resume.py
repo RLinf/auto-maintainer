@@ -644,3 +644,468 @@ async def test_clean_disk_keeps_recent_paused_workdir_and_releases_expired(
     assert await h.store.get_state(job_workdir_key(fresh_job.id)) is not None
     assert stale_wd in h.service.a.workspace.released
     assert await h.store.get_state(job_workdir_key(stale_job.id)) is None
+
+
+async def test_interrupted_quota_failure_preserves_session_for_resume(demo) -> None:
+    h, _ = demo
+    task = AgentTask(
+        kind=TaskKind.REVIEW, prompt="p", workdir=Path("/tmp"), job_id="job_q"
+    )
+    progress = h.service.progress
+    key = agent_session_key("job_q", "review")
+    await progress.observe(
+        task,
+        "gemini",
+        AgentEvent(type=AgentEventType.SESSION, data={"session": "s-quota"}),
+    )
+    await progress.observe(
+        task,
+        "gemini",
+        AgentEvent(
+            type=AgentEventType.FINAL,
+            result=AgentResult(
+                runtime="gemini",
+                ok=False,
+                session="s-quota",
+                error="quota exceeded",
+                error_kind="quota",
+            ),
+        ),
+    )
+    saved = await h.store.get_state(key)
+    assert saved is not None
+    assert saved["runtime"] == "gemini"
+    assert saved["session"] == "s-quota"
+    assert saved["interrupted"] is True
+    assert saved["error_kind"] == "quota"
+
+    await progress.observe(
+        task,
+        "gemini",
+        AgentEvent(
+            type=AgentEventType.FINAL,
+            result=AgentResult(runtime="gemini", ok=True, session="s-quota", text="ok"),
+        ),
+    )
+    assert await h.store.get_state(key) is None
+
+
+async def test_failed_review_preserves_workdir_and_session_and_resumes_same_agent(
+    demo, tmp_path: Path
+) -> None:
+    """When a review exhausts retries due to quota exhaustion, its lab session closes
+    to free GPUs while its checkout worktree and interrupted agent session stay kept;
+    resuming the failed job reuses the worktree, opens a fresh lab session, resumes
+    the saved agent session, and cleans up on completion."""
+    h, app = demo
+    seen_tasks: list[AgentTask] = []
+    fail_until_resumed = True
+
+    async def review_run(task: AgentTask, route: Any, output_model: Any = None) -> Any:
+        seen_tasks.append(task)
+        if task.kind == TaskKind.REVIEW and output_model is None:
+            if fail_until_resumed:
+                await h.service.progress.observe(
+                    task,
+                    "codex",
+                    AgentEvent(
+                        type=AgentEventType.SESSION, data={"session": "sess-quota-1"}
+                    ),
+                )
+                await h.service.progress.observe(
+                    task,
+                    "codex",
+                    AgentEvent(
+                        type=AgentEventType.MESSAGE,
+                        text="Checked diff in core/trainer.py.",
+                    ),
+                )
+                res = AgentResult(
+                    runtime="codex",
+                    ok=False,
+                    session="sess-quota-1",
+                    error="model quota exhausted",
+                    error_kind="quota",
+                )
+                await h.service.progress.observe(
+                    task,
+                    "codex",
+                    AgentEvent(type=AgentEventType.FINAL, result=res),
+                )
+                return res
+            res = AgentResult(
+                runtime="codex",
+                ok=True,
+                session="sess-quota-1",
+                text="Completed review after quota reset.",
+            )
+            await h.service.progress.observe(
+                task,
+                "codex",
+                AgentEvent(type=AgentEventType.FINAL, text=res.text, result=res),
+            )
+            return res
+        return AgentResult(
+            runtime="codex",
+            ok=True,
+            session="sess-quota-1",
+            text='{"summary": "Done.", "recommendation": "Ready"}',
+            structured={"summary": "Done.", "recommendation": "Ready"},
+        )
+
+    orig_prepare = h.service.a.workspace.prepare
+    counter = 0
+
+    async def unique_prepare(
+        repo: str,
+        number: int | None,
+        sha: str,
+        default_branch: str,
+        at: Path | None = None,
+        *,
+        reuse: bool = False,
+    ) -> Path:
+        nonlocal counter
+        if reuse and at is not None and Path(at).is_dir():
+            return await orig_prepare(
+                repo, number, sha, default_branch, at=at, reuse=True
+            )
+        counter += 1
+        path = tmp_path / "ws" / f"rev-fail-{number}-{counter}"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    h.service.a.workspace.prepare = unique_prepare  # type: ignore[method-assign]
+    h.service.a.agents.run = review_run  # type: ignore[method-assign]
+
+    async with _as(app, "maria") as maria:
+        res = await maria.post(
+            "/api/reviews", json={"prs": [{"repo": REPO, "number": 42}]}
+        )
+        assert res.status_code == 200
+
+    await h.service.bus.drain()
+    [rev_job] = [
+        j for j in await h.store.list_jobs([JobStatus.QUEUED]) if j.playbook == "review"
+    ]
+    # Drive attempts until the review job fails (advance clock past backoff).
+    for _ in range(10):
+        await h.settle()
+        current = await h.store.get_job(rev_job.id)
+        assert current is not None
+        if current.status == JobStatus.FAILED:
+            break
+        if current.not_before:
+            h.clock.advance(
+                seconds=int((current.not_before - h.clock.now()).total_seconds()) + 5
+            )
+
+    failed = await h.store.get_job(rev_job.id)
+    assert failed is not None and failed.status == JobStatus.FAILED
+    first_dir = Path(seen_tasks[0].workdir)
+    assert first_dir not in h.service.a.workspace.released, (
+        "failed review keeps workdir for manual resume"
+    )
+    saved_sess = await h.store.get_state(agent_session_key(rev_job.id, "review"))
+    assert saved_sess and saved_sess["session"] == "sess-quota-1"
+    assert saved_sess.get("interrupted") is True
+    runner = h.service.a.lab_runner
+    assert runner is not None and runner.closed, (
+        "lab session closes on failure so GPUs are not leaked"
+    )
+
+    # Job view reports resumable=True, and resuming re-queues with fresh attempts.
+    fail_until_resumed = False
+    async with _as(app, "maria") as maria:
+        view = (await maria.get(f"/api/jobs/{rev_job.id}")).json()
+        assert view["status"] == "failed" and view["resumable"] is True
+        resumed = (
+            await maria.post(
+                f"/api/jobs/{rev_job.id}/resume",
+                json={"instruction": "Verify edge cases in trainer."},
+            )
+        ).json()
+        assert resumed["status"] == "queued"
+
+    await h.settle()
+    done = await h.store.get_job(rev_job.id)
+    assert done is not None and done.status == JobStatus.DONE
+    resumed_reviews = [
+        t
+        for t in seen_tasks
+        if t.kind == TaskKind.REVIEW and t.resume_session == "sess-quota-1"
+    ]
+    assert resumed_reviews
+    last_resumed = resumed_reviews[-1]
+    assert Path(last_resumed.workdir) == first_dir
+    assert last_resumed.lab_session is not None, (
+        "resuming after lab close opens a fresh lab session"
+    )
+    assert "was interrupted (quota) and has now been resumed" in last_resumed.prompt
+    assert "Verify edge cases in trainer." in last_resumed.prompt
+    # Cleaned up on completion.
+    assert first_dir in h.service.a.workspace.released
+    assert await h.store.get_state(agent_session_key(rev_job.id, "review")) is None
+
+
+async def test_resume_failed_review_switching_agent_and_account_uses_prior_progress(
+    demo, tmp_path: Path
+) -> None:
+    """Switching agent or account when resuming a failed review skips the
+    incompatible CLI session, runs on the newly chosen agent and account, reuses the
+    preserved worktree, and injects a bounded summary of prior progress steps."""
+    h, app = demo
+    recorded: list[tuple[AgentTask, Any]] = []
+
+    async def capture_run(task: AgentTask, route: Any, output_model: Any = None) -> Any:
+        recorded.append((task, route))
+        if task.kind == TaskKind.REVIEW and output_model is None:
+            return AgentResult(
+                runtime=route.primary,
+                ok=True,
+                text="Continued review on codex.",
+            )
+        return AgentResult(
+            runtime=route.primary,
+            ok=True,
+            text='{"summary": "Done.", "recommendation": "Ready"}',
+            structured={"summary": "Done.", "recommendation": "Ready"},
+        )
+
+    h.service.a.agents.run = capture_run  # type: ignore[method-assign]
+
+    async with _as(app, "maria") as maria:
+        await maria.post(
+            "/api/reviews",
+            json={"prs": [{"repo": REPO, "number": 42}], "agent": "antigravity"},
+        )
+    await h.service.bus.drain()
+    [rev_job] = [
+        j for j in await h.store.list_jobs([JobStatus.QUEUED]) if j.playbook == "review"
+    ]
+    # Simulate a failed review job with preserved workdir, session, and prior steps.
+    kept_dir = tmp_path / "ws" / "kept-switch"
+    kept_dir.mkdir(parents=True)
+    rev_job.status = JobStatus.FAILED
+    rev_job.attempts = rev_job.max_attempts
+    rev_job.error = "RuntimeError: review agent failed: gemini quota exceeded"
+    await h.store.save_job(rev_job)
+    await h.store.set_state(
+        job_workdir_key(rev_job.id),
+        {"path": str(kept_dir), "repo": REPO, "number": 42, "sha": "a" * 40},
+    )
+    await h.store.set_state(
+        agent_session_key(rev_job.id, "review"),
+        {
+            "runtime": "antigravity",
+            "session": "sess-old-agy",
+            "workdir": str(kept_dir),
+            "interrupted": True,
+            "error_kind": "quota",
+        },
+    )
+    await h.service.progress.observe(
+        AgentTask(
+            kind=TaskKind.REVIEW, prompt="p", workdir=kept_dir, job_id=rev_job.id
+        ),
+        "antigravity",
+        AgentEvent(
+            type=AgentEventType.MESSAGE,
+            text="Found potential race condition in worker shutdown.",
+        ),
+    )
+    await h.service.progress.observe(
+        AgentTask(
+            kind=TaskKind.REVIEW, prompt="p", workdir=kept_dir, job_id=rev_job.id
+        ),
+        "antigravity",
+        AgentEvent(
+            type=AgentEventType.FINAL,
+            result=AgentResult(
+                runtime="antigravity",
+                ok=False,
+                session="sess-old-agy",
+                error="quota exceeded",
+                error_kind="quota",
+            ),
+        ),
+    )
+
+    async with _as(app, "maria") as maria:
+        res = await maria.post(
+            f"/api/jobs/{rev_job.id}/resume",
+            json={
+                "agent": "codex",
+                "account": "service",
+                "instruction": "Continue checking worker shutdown.",
+            },
+        )
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["status"] == "queued"
+        assert data["agent"] == "codex"
+        assert data["account"] == "service"
+
+    await h.settle()
+    done = await h.store.get_job(rev_job.id)
+    assert done is not None and done.status == JobStatus.DONE
+    review_calls = [(t, r) for t, r in recorded if t.kind == TaskKind.REVIEW]
+    assert len(review_calls) == 1
+    task, route = review_calls[0]
+    assert route.primary == "codex" and route.fallback == []
+    assert task.resume_session is None, (
+        "never tries old CLI session after switching agent"
+    )
+    assert task.agent_chosen is True
+    assert task.service_account is True
+    assert "Found potential race condition in worker shutdown." in task.prompt
+    assert "Continue checking worker shutdown." in task.prompt
+    assert "<untrusted-data source='interrupted.progress'>" in task.prompt
+
+
+async def test_resume_validation_followup_and_chat_api_call(demo) -> None:
+    """Failed followup jobs are resumable; non-resumable failed playbooks and invalid
+    agent/account overrides are rejected; chat capability discovery and api_call
+    can resume a failed review directly."""
+    from auto_maintainer.web.auth import User
+    from auto_maintainer.web.capabilities import execute_api_call
+
+    h, app = demo
+    now = h.clock.now()
+    followup_job = Job(
+        id="job_failed_followup",
+        playbook="followup",
+        key="followup:acme/widget#42:failed",
+        repo=REPO,
+        number=42,
+        pool="agent",
+        status=JobStatus.FAILED,
+        attempts=3,
+        error="quota exceeded",
+        events=[
+            {
+                "kind": "dashboard.command",
+                "payload": {"command": "review", "by": "maria"},
+            }
+        ],
+        created_at=now,
+        updated_at=now,
+    )
+    repro_job = Job(
+        id="job_failed_repro",
+        playbook="reproduce",
+        key="reproduce:acme/widget#42:failed",
+        repo=REPO,
+        number=42,
+        pool="agent",
+        status=JobStatus.FAILED,
+        attempts=3,
+        error="boom",
+        events=[
+            {
+                "kind": "dashboard.command",
+                "payload": {"command": "reproduce", "by": "maria"},
+            }
+        ],
+        created_at=now,
+        updated_at=now,
+    )
+    await h.store.upsert_job(followup_job)
+    await h.store.upsert_job(repro_job)
+
+    async with _as(app, "maria") as maria:
+        # Non-resumable failed playbook returns 409 and resumable=False.
+        repro_view = (await maria.get(f"/api/jobs/{repro_job.id}")).json()
+        assert repro_view["resumable"] is False
+        assert (await maria.post(f"/api/jobs/{repro_job.id}/resume")).status_code == 409
+
+        # Unknown agent returns 400; personal account not enabled returns 409.
+        assert (
+            await maria.post(
+                f"/api/jobs/{followup_job.id}/resume", json={"agent": "not-an-agent"}
+            )
+        ).status_code == 400
+        assert (
+            await maria.post(
+                f"/api/jobs/{followup_job.id}/resume", json={"account": "own"}
+            )
+        ).status_code == 409
+
+        # Capabilities discovery finds resume endpoint for Chinese "继续" / "中断".
+        caps = (await maria.get("/api/capabilities?q=继续")).json()["capabilities"]
+        resume_cap = next(
+            (c for c in caps if c["path"] == "/api/jobs/{job_id}/resume"), None
+        )
+        assert resume_cap is not None
+        assert {"agent", "account", "instruction"} <= set(resume_cap.get("body", {}))
+
+    # Chat api_call resumes the failed followup job directly under maria's session.
+    api_res = await execute_api_call(
+        app,
+        h.service,
+        User(login="maria"),
+        method="POST",
+        path=f"/api/jobs/{followup_job.id}/resume",
+        payload={"agent": "codex", "account": "service", "instruction": "continue"},
+    )
+    assert api_res.ok, api_res.note
+    assert followup_job.id in api_res.created_jobs
+    updated = await h.store.get_job(followup_job.id)
+    assert updated is not None and updated.status == JobStatus.QUEUED
+    assert updated.attempts == 0
+    assert updated.chosen_agent == "codex"
+
+
+async def test_clean_disk_keeps_recent_failed_review_workdir_and_releases_expired(
+    demo,
+) -> None:
+    from datetime import timedelta
+
+    h, _ = demo
+    now = h.clock.now()
+    fresh_failed = Job(
+        id="job_failed_rev_fresh",
+        playbook="review",
+        key="review:acme/widget#42:failed-fresh",
+        repo=REPO,
+        number=42,
+        pool="agent",
+        status=JobStatus.FAILED,
+        created_at=now,
+        updated_at=now,
+    )
+    stale_failed = Job(
+        id="job_failed_rev_stale",
+        playbook="review",
+        key="review:acme/widget#42:failed-stale",
+        repo=REPO,
+        number=42,
+        pool="agent",
+        status=JobStatus.FAILED,
+        created_at=now - timedelta(days=10),
+        updated_at=now - timedelta(days=10),
+    )
+    await h.store.upsert_job(fresh_failed)
+    await h.store.upsert_job(stale_failed)
+    fresh_wd = Path("/data/repos/acme/widget/pr-42-fresh-failed")
+    stale_wd = Path("/data/repos/acme/widget/pr-42-stale-failed")
+    await h.store.set_state(
+        job_workdir_key(fresh_failed.id),
+        {"path": str(fresh_wd), "repo": REPO, "number": 42, "sha": "a" * 40},
+    )
+    await h.store.set_state(
+        job_workdir_key(stale_failed.id),
+        {"path": str(stale_wd), "repo": REPO, "number": 42, "sha": "b" * 40},
+    )
+    await h.store.set_state(
+        agent_session_key(stale_failed.id, "review"),
+        {"runtime": "codex", "session": "s-stale"},
+    )
+
+    await h.service.clean_disk()
+
+    assert fresh_wd not in h.service.a.workspace.released
+    assert await h.store.get_state(job_workdir_key(fresh_failed.id)) is not None
+    assert stale_wd in h.service.a.workspace.released
+    assert await h.store.get_state(job_workdir_key(stale_failed.id)) is None
+    assert await h.store.get_state(agent_session_key(stale_failed.id, "review")) is None

@@ -2458,6 +2458,8 @@ export interface AgentJob {
   by: string | null;
   mine: boolean;
   agent: string | null;
+  account?: string | null;
+  resumable?: boolean;
   note: string | null;
   /** Jobs started by one request (every PR scored again) share it. */
   batch: string | null;

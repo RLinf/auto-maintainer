@@ -111,6 +111,10 @@ AGENT_SESSION_PREFIX = "agent-session:"
 JOB_INSTRUCTIONS_PREFIX = "job-instructions:"
 """Prefix for steering instructions reviewers appended to active or paused jobs."""
 
+RESUMABLE_PLAYBOOKS = frozenset({"review", "followup"})
+"""Playbooks whose failed jobs keep their worktree, session, and steering state so a
+reviewer can resume them (optionally switching agent or account) without starting over."""
+
 
 class JobInstruction(BaseModel):
     """A steering instruction a reviewer appended to a running, queued, or paused job."""

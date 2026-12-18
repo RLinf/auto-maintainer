@@ -119,7 +119,9 @@ _QUERY_ALIASES: dict[str, tuple[str, ...]] = {
     "语言": ("language", "translate"),
     "翻译": ("translate", "language"),
     "暂停": ("pause",),
-    "恢复": ("resume",),
+    "恢复": ("resume", "job"),
+    "继续": ("resume", "job"),
+    "中断": ("resume", "job", "pause"),
     "停止": ("stop", "cancel", "job"),
     "取消": ("cancel", "delete"),
     "分类": ("classify", "taxonomy", "topic"),
@@ -687,7 +689,7 @@ def capabilities_prompt_block(*, can_see_feishu_flag: bool) -> str:
         "  - **Issues**: sync/evaluate (`POST /api/issues/sync|evaluate`), diagnose/draft reply/override/triage or resolve comments (`POST /api/issues/{repo}/{n}/...`).\n"
         f"{feishu_line}"
         "  - **Taxonomy & Topics**: classify PRs, manage categories & topics (`POST/PUT/PATCH/DELETE /api/repos/{repo}/taxonomy|classify|topics`, `PUT /api/prs/{repo}/{n}/classification`).\n"
-        '  - **Repo, Team, Personal & Service Controls**: pause/resume repo or service (`POST /api/repos/{repo}/pause|resume`, `POST /api/pause|resume`), stop running job (`POST /api/jobs/{id}/stop`), update repo policy/settings/automation (`PUT /api/repos/{repo}/policy/{kind}|settings|review-automation|review-guides`), edit lessons/governance, update personal language prefs (`PUT /api/me/language-prefs`), alias (`PUT /api/me/alias`), review capacity/OOO (`PUT /api/access/people/{login}/profile`), service agent/model/routing settings (`PUT /api/settings/...`), self-improve/merge/deploy (`kind="improve"`, `kind="code_merge"`, `kind="service_deploy"`).\n'
+        '  - **Repo, Team, Personal & Service Controls**: pause/resume repo or service (`POST /api/repos/{repo}/pause|resume`, `POST /api/pause|resume`), pause/steer/resume/stop job (`POST /api/jobs/{id}/pause|steer|resume|stop` — resume works for paused jobs and failed review/follow-up jobs with optional `{agent, account: "service"|"own"|"default", instruction}`), update repo policy/settings/automation (`PUT /api/repos/{repo}/policy/{kind}|settings|review-automation|review-guides`), edit lessons/governance, update personal language prefs (`PUT /api/me/language-prefs`), alias (`PUT /api/me/alias`), review capacity/OOO (`PUT /api/access/people/{login}/profile`), service agent/model/routing settings (`PUT /api/settings/...`), self-improve/merge/deploy (`kind="improve"`, `kind="code_merge"`, `kind="service_deploy"`).\n'
         "- Only emit state-changing proposals when the user asks to perform that action (never mutate unasked on pure read/analysis questions)."
     )
 

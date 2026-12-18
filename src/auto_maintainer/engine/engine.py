@@ -28,7 +28,7 @@ from ..domain.clock import Clock
 from ..domain.events import Event, EventKind
 from ..domain.ids import same_commit
 from ..domain.ports import EventSink, Store
-from ..domain.progress import AGENT_SESSION_PREFIX
+from ..domain.progress import AGENT_SESSION_PREFIX, RESUMABLE_PLAYBOOKS
 from ..domain.records import Job, JobStatus, WaitSpec
 from ..playbooks.base import Playbook, PlaybookContext, PlaybookResult
 from ..playbooks.requests import SUPERSEDED_ON_PUSH, automatic
@@ -59,7 +59,7 @@ class Engine:
         pools: dict[str, int] | None = None,
         lease_seconds: int = 3900,
         serves: Callable[[str], bool] | None = None,
-        on_job_ended: Callable[[str], Awaitable[object]] | None = None,
+        on_job_ended: Callable[..., Awaitable[object]] | None = None,
         can_start: Callable[[Playbook, Event], Awaitable[bool]] | None = None,
     ) -> None:
         self.serves = serves or (lambda repo: True)
@@ -384,18 +384,88 @@ class Engine:
         self._changed(job)
         return job
 
-    async def resume_job(self, job_id: str, by: str) -> Job | None:
-        """Queue a paused job to run again, keeping its saved worktree, agent
-        session, and any appended steering instructions."""
+    async def resume_job(
+        self,
+        job_id: str,
+        by: str,
+        *,
+        agent: str | None = None,
+        account: str | None = None,
+    ) -> Job | None:
+        """Queue a paused job—or a failed review/follow-up job—to run again,
+        keeping its saved worktree, agent session, and any appended steering
+        instructions, and optionally switching its agent or account."""
         job = await self.store.get_job(job_id)
-        if job is None or job.status != JobStatus.PAUSED:
+        if job is None:
+            return None
+        resumable = job.status == JobStatus.PAUSED or (
+            job.status == JobStatus.FAILED and job.playbook in RESUMABLE_PLAYBOOKS
+        )
+        if not resumable:
             return job
+        prev_status = job.status
+        if job.events and isinstance(job.events[0], dict):
+            first = dict(job.events[0])
+            payload = dict(first.get("payload") or {})
+        else:
+            first = {"kind": EventKind.DASHBOARD_COMMAND.value, "payload": {}}
+            payload = {}
+        old_agent = payload.get("agent")
+        old_account = payload.get("resume_account")
+        payload["resume_count"] = int(payload.get("resume_count") or 0) + 1
+        payload["resumed_by"] = by
+        payload["resumed_from"] = prev_status.value
+        switched_agent = False
+        if agent is not None:
+            if agent == "":
+                payload.pop("agent", None)
+                switched_agent = bool(old_agent)
+            else:
+                payload["agent"] = agent
+                switched_agent = old_agent != agent
+            if account is None and switched_agent:
+                payload.pop("resume_account", None)
+        switched_account = False
+        if account is not None:
+            if account == "default":
+                payload.pop("resume_account", None)
+                switched_account = old_account is not None
+            else:
+                payload["resume_account"] = account
+                switched_account = old_account != account
+        first["payload"] = payload
+        job.events = [first, *job.events[1:]] if job.events else [first]
+
+        for key, saved in (
+            await self.store.get_states(prefix=f"{AGENT_SESSION_PREFIX}{job.id}:")
+        ).items():
+            if not isinstance(saved, dict):
+                continue
+            saved_runtime = str(saved.get("runtime") or "")
+            saved_account = saved.get("account")
+            incompatible = bool(
+                (agent and saved_runtime and saved_runtime != agent)
+                or (account == "service" and saved_account is not None)
+                or (account == "own" and str(saved_account or "").lower() != by.lower())
+                or (switched_account and account in ("service", "own"))
+                or (
+                    saved_account is not None
+                    and str(saved_account).lower() != by.lower()
+                )
+            )
+            if incompatible and not saved.get("session_incompatible"):
+                await self.store.set_state(key, {**saved, "session_incompatible": True})
+
         job.status = JobStatus.QUEUED
         job.error = None
         job.lease_until = None
         job.wait = None
         job.not_before = None
-        job.attempts = min(job.attempts, max(0, job.max_attempts - 1))
+        job.attempts = (
+            0
+            if prev_status == JobStatus.FAILED
+            else min(job.attempts, max(0, job.max_attempts - 1))
+        )
         job.updated_at = self.clock.now()
         await self.store.save_job(job)
         self._wake.setdefault(job.pool, asyncio.Event()).set()
@@ -430,21 +500,27 @@ class Engine:
         self._changed(job)
         return job
 
-    async def _release_job(self, job_id: str) -> None:
-        """Close any lab sessions still open for a job that ended."""
+    async def _release_job(self, job_id: str, *, keep_resume: bool = False) -> None:
+        """Close any lab sessions still open for a job that ended, and release
+        its kept worktree and resume state unless ``keep_resume`` preserves them."""
         if self._on_job_ended is None:
             return
         try:
-            await self._on_job_ended(job_id)
+            await self._on_job_ended(job_id, keep_resume=keep_resume)
         except Exception:
             log.exception("releasing lab sessions for ended job %s failed", job_id)
 
     async def _finish_terminal(self, job: Job) -> None:
         """Release a terminal job's resources before saving its terminal status,
-        completing both even if ``Engine.stop`` cancels the worker task."""
+        completing both even if ``Engine.stop`` cancels the worker task. Failed
+        review and follow-up jobs close lab sessions immediately but preserve their
+        worktree, agent session, and steering instructions for manual resume."""
+        keep_resume = (
+            job.status == JobStatus.FAILED and job.playbook in RESUMABLE_PLAYBOOKS
+        )
 
         async def _work() -> None:
-            await self._release_job(job.id)
+            await self._release_job(job.id, keep_resume=keep_resume)
             await self.store.save_job(job)
 
         work = asyncio.ensure_future(_work())
