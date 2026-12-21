@@ -72,9 +72,14 @@ class Job(BaseModel):
     @property
     def asked_by(self) -> str | None:
         """The person who asked for this job on the dashboard or in a conversation
-        (an event's ``by``); ``None`` for work the service started on its own."""
+        (an event's ``by``), or who resumed an automatic job (``resumed_by``);
+        ``None`` for work the service started on its own."""
         for event in self.events:
             by = (event.get("payload") or {}).get("by")
+            if by:
+                return str(by)
+        for event in self.events:
+            by = (event.get("payload") or {}).get("resumed_by")
             if by:
                 return str(by)
         return None

@@ -7,7 +7,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { ApiError, api, type AgentJob, type JobSlot, type JobStep } from "./api";
-import { agentName } from "./agentPicker";
+import { agentName, useAgentOptions } from "./agentPicker";
 import { ErrorBox, FinalText, GrowingTextarea, issuePath, prPath, useAct, When } from "./components";
 import { useFailedFixProposals, useMe, useProposals, useQuestions } from "./data";
 import { FlatButton, ResizeEdge, usePanelLayout } from "./panelLayout";
@@ -384,8 +384,8 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
   const failedFixes = useFailedFixProposals();
   const pause = useAct(() => api.post<AgentJob>(`/api/jobs/${job.data?.id ?? id}/pause`), [["job"], ["work"], ["prs"]]);
   const resume = useAct(
-    (instruction: string) =>
-      api.post<AgentJob>(`/api/jobs/${job.data?.id ?? id}/resume`, instruction.trim() ? { instruction: instruction.trim() } : {}),
+    (payload: { instruction?: string; agent?: string; account?: string }) =>
+      api.post<AgentJob>(`/api/jobs/${job.data?.id ?? id}/resume`, payload),
     [["job"], ["work"], ["prs"]],
   );
   const steer = useAct(
@@ -395,19 +395,46 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
   const stop = useAct(() => api.post<AgentJob>(`/api/jobs/${job.data?.id ?? id}/stop`), [["job"], ["work"], ["prs"]]);
   const [steerText, setSteerText] = useState("");
   const [resumeNote, setResumeNote] = useState("");
+  const [resumeAgent, setResumeAgent] = useState("");
+  const [resumeAccount, setResumeAccount] = useState<"" | "service" | "own">("");
   const body = useRef<HTMLDivElement>(null);
   const steps = job.data?.steps ?? [];
   useFollowBottom(body);
 
   const d = job.data;
+  const resumeTask =
+    d?.playbook === "followup"
+      ? "followup"
+      : d?.playbook === "fix" || d?.playbook === "fix_ci" || d?.playbook === "merge_base"
+        ? "fix"
+        : "review";
+  const { agents: resumeAgents, label: resumeAgentLabel } = useAgentOptions("", resumeTask);
   const pb = d ? (PLAYBOOK[d.playbook] ?? { label: d.playbook, icon: "activity" as IconName }) : null;
   const waiting = (questions.data ?? []).filter((q) => d && q.job_id === d.id);
   const produced = (proposals.data ?? []).filter((p) => d?.produced.some((x) => x.id === p.action_id));
   const failedProduced = (failedFixes.data ?? []).filter((p) => d?.produced.some((x) => x.id === p.action_id));
   const active = !!d && ACTIVE.has(d.status);
   const paused = d?.status === "paused";
+  const resumable =
+    !!d &&
+    (d.resumable ?? (d.status === "paused" || (d.status === "failed" && (d.playbook === "review" || d.playbook === "followup"))));
+  const failedResumable = !!d && d.status === "failed" && resumable;
   const instructions = d?.instructions ?? [];
   const pendingInstructions = instructions.filter((ins) => !ins.delivered);
+  const submitResume = () => {
+    const payload: { instruction?: string; agent?: string; account?: string } = {};
+    if (resumeNote.trim()) payload.instruction = resumeNote.trim();
+    if (resumeAgent) payload.agent = resumeAgent;
+    if (resumeAccount) payload.account = resumeAccount;
+    resume.mutate(payload, {
+      onSuccess: () => {
+        setResumeNote("");
+        setResumeAgent("");
+        setResumeAccount("");
+        toast({ title: t("Resumed"), icon: "play" });
+      },
+    });
+  };
   return (
     <>
       <div className="agent-head">
@@ -534,6 +561,16 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
             )}
             <Steps steps={steps} active={d.status === "running" || d.status === "queued"} />
             <Outcome job={d} />
+            {failedResumable && (
+              <div className="notice row" style={{ gap: 8, flexWrap: "nowrap", alignItems: "flex-start" }} role="status">
+                <span style={{ flex: "none", paddingTop: 2 }}>
+                  <Icon name="play" size={14} />
+                </span>
+                <span className="small muted">
+                  {t("This job was interrupted. You can resume it below—optionally switching agent or account—without restarting from scratch.")}
+                </span>
+              </div>
+            )}
             {produced.length > 0 && (
               <section className="stack" style={{ gap: 8 }}>
                 <span className="kind-chip">{t("Waiting for your decision")}</span>
@@ -625,10 +662,39 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
           </>
         ) : null}
       </div>
-      {active && d && (
+      {(active || failedResumable) && d && (
         <div className="agent-foot">
-          {paused ? (
+          {paused || failedResumable ? (
             <div className="stack" style={{ gap: 8 }}>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <select
+                  value={resumeAgent}
+                  disabled={resume.isPending || stop.isPending}
+                  aria-label={t("Agent on resume")}
+                  style={{ height: 30, minWidth: 0, flex: "1 1 10rem" }}
+                  onChange={(e) => setResumeAgent(e.target.value)}
+                >
+                  <option value="">
+                    {d.agent ? `${t("Keep agent")} (${agentName(d.agent)})` : t("Keep agent")}
+                  </option>
+                  {resumeAgents.map((a) => (
+                    <option key={a.name} value={a.name}>
+                      {resumeAgentLabel(a.name)}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={resumeAccount}
+                  disabled={resume.isPending || stop.isPending}
+                  aria-label={t("Account on resume")}
+                  style={{ height: 30, minWidth: 0 }}
+                  onChange={(e) => setResumeAccount(e.target.value as "" | "service" | "own")}
+                >
+                  <option value="">{t("Default account")}</option>
+                  <option value="service">{t("Service account")}</option>
+                  <option value="own">{t("My account")}</option>
+                </select>
+              </div>
               <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
                 <input
                   type="text"
@@ -640,42 +706,32 @@ function JobView({ id, onClose, flat, onFlat }: { id: string; onClose: () => voi
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && !e.nativeEvent.isComposing && !resume.isPending) {
                       e.preventDefault();
-                      resume.mutate(resumeNote, {
-                        onSuccess: () => {
-                          setResumeNote("");
-                          toast({ title: t("Resumed"), icon: "play" });
-                        },
-                      });
+                      submitResume();
                     }
                   }}
                 />
                 <button
                   className="primary"
                   disabled={resume.isPending || stop.isPending}
-                  onClick={() =>
-                    resume.mutate(resumeNote, {
-                      onSuccess: () => {
-                        setResumeNote("");
-                        toast({ title: t("Resumed"), icon: "play" });
-                      },
-                    })
-                  }
+                  onClick={submitResume}
                 >
                   <Icon name="play" size={14} />
                   {t("Resume")}
                 </button>
-                <button
-                  className="ghost danger-text"
-                  disabled={stop.isPending || resume.isPending}
-                  onClick={() =>
-                    stop.mutate(undefined, {
-                      onSuccess: () => toast({ title: t("Stopped"), icon: "stop" }),
-                    })
-                  }
-                >
-                  <Icon name="stop" size={14} />
-                  {t("Stop")}
-                </button>
+                {paused && (
+                  <button
+                    className="ghost danger-text"
+                    disabled={stop.isPending || resume.isPending}
+                    onClick={() =>
+                      stop.mutate(undefined, {
+                        onSuccess: () => toast({ title: t("Stopped"), icon: "stop" }),
+                      })
+                    }
+                  >
+                    <Icon name="stop" size={14} />
+                    {t("Stop")}
+                  </button>
+                )}
               </div>
               <ErrorBox error={resume.error || stop.error} />
             </div>

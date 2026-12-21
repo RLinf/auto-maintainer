@@ -26,7 +26,7 @@ from __future__ import annotations
 import re
 from collections import OrderedDict
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -39,7 +39,7 @@ from ..domain.labs import offered, owns, unusable
 from ..domain.memory import profile_path
 from ..domain.permissions import Permission
 from ..domain.profile import LabBinding
-from ..domain.progress import JobStep
+from ..domain.progress import RESUMABLE_PLAYBOOKS, JobStep
 from ..domain.records import ActionRecord, Job, JobStatus
 from ..domain.snapshot import PrSnapshot
 from ..profiles.layers import ProfileError, parse_yaml
@@ -59,6 +59,7 @@ from .api import (
     visible_repos,
 )
 from .auth import User, current_user
+from .chat import check_agent
 
 AGENT_PLAYBOOKS = {
     "review": "review",
@@ -90,6 +91,13 @@ ASKED_FOR = {EventKind.DASHBOARD_COMMAND.value, EventKind.PRIORITY_RESCORE.value
 or a rubric change that needs every dimension scored again."""
 
 ACTIVE = (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING, JobStatus.PAUSED)
+
+
+def _is_resumable(job: Job) -> bool:
+    """Whether ``job`` can be resumed via ``POST /api/jobs/{job_id}/resume``."""
+    return job.status == JobStatus.PAUSED or (
+        job.status == JobStatus.FAILED and job.playbook in RESUMABLE_PLAYBOOKS
+    )
 
 
 def _first_kind(job: Job) -> str | None:
@@ -300,6 +308,8 @@ async def job_view(
         "by": by,
         "mine": bool(me and by and by.lower() == me.lower()),
         "agent": agent,
+        "account": payload.get("resume_account") or None,
+        "resumable": _is_resumable(job),
         "note": payload.get("note") or None,
         "batch": payload.get("batch"),
         "forked_from": {"job": job.forked_from, "by": payload.get("forked_from_by")}
@@ -433,8 +443,27 @@ class ReproduceBody(BaseModel):
 
 
 class ResumeJobBody(BaseModel):
-    instruction: str = Field(default="", max_length=20_000)
-    """Optional steering instruction to apply when the paused job resumes."""
+    instruction: str = Field(
+        default="",
+        max_length=20_000,
+        description="Optional steering instruction to apply when the job resumes.",
+    )
+    agent: str | None = Field(
+        default=None,
+        description=(
+            "Optional agent runtime to switch to before resuming (e.g. 'codex', "
+            "'claude-code', 'antigravity', 'gemini'); pass empty string to reset "
+            "to default routing; omit to keep the current agent."
+        ),
+    )
+    account: Literal["service", "own", "default"] | None = Field(
+        default=None,
+        description=(
+            "Optional account to run the resumed job on: 'service' for the "
+            "service's shared account, 'own' for your personal account under "
+            "My agents, or 'default' to follow normal account selection."
+        ),
+    )
 
 
 class SteerJobBody(BaseModel):
@@ -856,21 +885,95 @@ def build_router() -> APIRouter:
         body: ResumeJobBody | None = None,
         user: User = Depends(current_user),
     ) -> dict[str, Any]:
-        """Resume a paused job from its kept session and worktree, optionally
-        appending a steering instruction before it runs."""
+        """Resume a paused job or a failed review/follow-up job from its kept
+        session and worktree, optionally switching agent/account or appending a
+        steering instruction before it runs."""
         service = service_of(request)
         job = await _job(service, user, job_id)
         await _require_job_control(service, user, job, "resume")
-        if job.status != JobStatus.PAUSED:
-            raise HTTPException(409, "only a paused job can be resumed")
+        if not _is_resumable(job):
+            if job.status == JobStatus.FAILED:
+                raise HTTPException(
+                    409,
+                    "only paused jobs and failed review or follow-up jobs can be resumed",
+                )
+            raise HTTPException(
+                409, "only a paused or failed review/follow-up job can be resumed"
+            )
+        chosen_agent = (
+            body.agent.strip() if body is not None and body.agent is not None else None
+        )
+        chosen_account = body.account if body is not None else None
+        if chosen_agent:
+            check_agent(service, chosen_agent)
+        own_list: list[str] | None = None
+        if chosen_account == "own":
+            own_list = await service.own_agents(user.login)
+            if chosen_agent:
+                if chosen_agent not in own_list:
+                    raise HTTPException(
+                        409,
+                        f"you do not have your own account enabled for {chosen_agent} "
+                        "(enable it under Settings → Agents → My agents)",
+                    )
+            else:
+                cur_agent = _payload(job).get("agent")
+                if not cur_agent:
+                    prev_steps = await service.progress.steps(job.id)
+                    cur_agent = next(
+                        (s.runtime for s in prev_steps if s.kind == "start"), None
+                    )
+                if cur_agent and str(cur_agent) in own_list:
+                    chosen_agent = str(cur_agent)
+                elif own_list:
+                    chosen_agent = own_list[0]
+                else:
+                    raise HTTPException(
+                        409,
+                        "you have no personal agent account enabled "
+                        "(enable one under Settings → Agents → My agents)",
+                    )
+        reset = getattr(service.a.agents, "reset_breakers", None)
+        if callable(reset):
+            target_agent = chosen_agent or _payload(job).get("agent")
+            if not target_agent:
+                prev_steps = await service.progress.steps(job.id)
+                target_agent = next(
+                    (s.runtime for s in prev_steps if s.kind == "start"), None
+                )
+            if target_agent:
+                name = str(target_agent)
+                if chosen_account == "own":
+                    reset(name, account=user.login)
+                elif chosen_account == "service":
+                    reset(name, account=None)
+                else:
+                    reset(name, account=None)
+                    if own_list is None:
+                        own_list = await service.own_agents(user.login)
+                    if name in own_list:
+                        reset(name, account=user.login)
         if body is not None and body.instruction.strip():
             await service.steer_job(
                 job, user.login, body.instruction, deliver_live=False
             )
-        resumed = await service.engine.resume_job(job.id, user.login)
+        resumed = await service.engine.resume_job(
+            job.id, user.login, agent=chosen_agent, account=chosen_account
+        )
         assert resumed is not None
+        details: list[str] = []
+        if chosen_agent:
+            details.append(f"agent={chosen_agent}")
+        elif chosen_agent == "":
+            details.append("agent=default")
+        if chosen_account:
+            details.append(f"account={chosen_account}")
+        suffix = f" ({', '.join(details)})" if details else ""
         await service.progress.note(
-            resumed.id, resumed.repo, resumed.number, f"Resumed by {user.login}"
+            resumed.id,
+            resumed.repo,
+            resumed.number,
+            f"Resumed by {user.login}{suffix}",
         )
         return await job_view(service, resumed, steps=True, me=user.login)
 
