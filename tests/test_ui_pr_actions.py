@@ -65,6 +65,7 @@ import {{
   isDocsBuildPage,
   prMenuItems,
   resolveAgentChoices,
+  resolvePrReviewButton,
   serviceNeedsPoll,
 }} from {module_url!r};
 
@@ -381,6 +382,63 @@ assert.equal(
   serviceNeedsPoll([{{ self_improvement: false, ci_status: "pending", mergeable: "UNKNOWN" }}]),
   false,
 );
+
+// PR page Review split-button unlocks when another person is reviewing or when switching agents.
+assert.deepEqual(resolvePrReviewButton([], "walt", "codex"), {{
+  mode: "start",
+  myJob: null,
+  otherJob: null,
+  freshOnStart: false,
+}});
+const mariaCodex = {{ id: "j1", playbook: "review", status: "running", by: "maria", agent: "codex" }};
+const waltCodex = {{ id: "j2", playbook: "review", status: "running", by: "walt", agent: "codex" }};
+const serviceCodex = {{ id: "j3", playbook: "followup", status: "queued", by: null, agent: "codex" }};
+const fixJob = {{ id: "j4", playbook: "fix", status: "running", by: "walt", agent: "codex" }};
+const pausedJob = {{ id: "j5", playbook: "review", status: "paused", by: "walt", agent: "codex" }};
+const forkedJob = {{ id: "j6", playbook: "review", status: "running", by: "walt", agent: "codex", forked_from: {{ job: "j1" }} }};
+
+// Non-review, paused, and forked jobs never lock the Review button.
+assert.deepEqual(resolvePrReviewButton([fixJob, pausedJob, forkedJob], "walt", "codex"), {{
+  mode: "start",
+  myJob: null,
+  otherJob: null,
+  freshOnStart: false,
+}});
+// Someone else reviewing with the SAME agent leaves the button actionable with freshOnStart=true.
+assert.deepEqual(resolvePrReviewButton([mariaCodex], "walt", "codex"), {{
+  mode: "start",
+  myJob: null,
+  otherJob: mariaCodex,
+  freshOnStart: true,
+}});
+// Service automatic review on the SAME agent also allows starting my own fresh review.
+assert.deepEqual(resolvePrReviewButton([serviceCodex], "walt", "codex"), {{
+  mode: "start",
+  myJob: null,
+  otherJob: serviceCodex,
+  freshOnStart: true,
+}});
+// Someone else reviewing with a DIFFERENT agent stays actionable without needing fresh=true.
+assert.deepEqual(resolvePrReviewButton([mariaCodex], "walt", "claude-code"), {{
+  mode: "start",
+  myJob: null,
+  otherJob: mariaCodex,
+  freshOnStart: false,
+}});
+// My own running review with the SAME agent switches the button to watch mode.
+assert.deepEqual(resolvePrReviewButton([mariaCodex, waltCodex], "walt", "codex"), {{
+  mode: "watch",
+  myJob: waltCodex,
+  otherJob: mariaCodex,
+  freshOnStart: false,
+}});
+// Switching to a DIFFERENT agent while my own review runs unlocks the button to start in parallel.
+assert.deepEqual(resolvePrReviewButton([waltCodex], "walt", "claude-code"), {{
+  mode: "start",
+  myJob: null,
+  otherJob: waltCodex,
+  freshOnStart: false,
+}});
 """
     proc = subprocess.run([*argv, "-e", script], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr or proc.stdout

@@ -171,6 +171,124 @@ async def test_one_review_per_commit_and_agent(demo) -> None:
     )
     joined = await _review(app, "walt", 43, agent="codex")
     assert joined["run"] == "joined" and joined["by"] == "maria"
+    assert joined.get("event")
+
+
+async def test_fresh_review_runs_beside_others_active_or_drafted_review(demo) -> None:
+    """With ``fresh=True``, a reviewer starts a separate review even while another
+    person is running or already drafted the same agent at this commit, or when the
+    PR is already up to date; their own active run on the same agent still joins."""
+    h, app = demo
+    pr43 = h.forge.prs[(REPO, 43)]
+    maria_job = Job(
+        playbook="review",
+        key="review:acme/widget#43:req:maria-1",
+        repo=REPO,
+        number=43,
+        pool="agent",
+        status=JobStatus.RUNNING,
+        events=[
+            {
+                "id": "evt-maria-1",
+                "sha": pr43.head_sha,
+                "payload": {"by": "maria", "agent": "codex"},
+            }
+        ],
+    )
+    await h.store.upsert_job(maria_job)
+    # Without fresh, walt joins maria's active codex review.
+    async with _as(app, "walt") as walt:
+        joined = (
+            await walt.post(f"/api/prs/{REPO}/43/review", json={"agent": "codex"})
+        ).json()
+        assert joined["run"] == "joined" and joined["by"] == "maria"
+        assert joined["event"] == "evt-maria-1"
+
+        # With fresh=True, walt starts his own review on the same agent alongside maria's.
+        started = (
+            await walt.post(
+                f"/api/prs/{REPO}/43/review",
+                json={"agent": "codex", "fresh": True},
+            )
+        ).json()
+        assert started["run"] == "review" and started.get("fresh") is True
+        assert started["agent"] == "codex"
+    await h.settle()
+    await h.store.save_job(maria_job.model_copy(update={"status": JobStatus.DONE}))
+    # Now walt has a pending codex draft on #43; fresh=True lets him re-run instead of returning drafted.
+    async with _as(app, "walt") as walt:
+        drafted = (
+            await walt.post(f"/api/prs/{REPO}/43/review", json={"agent": "codex"})
+        ).json()
+        assert drafted["run"] == "drafted" and drafted["by"] == "walt"
+        rerun = (
+            await walt.post(
+                f"/api/prs/{REPO}/43/review",
+                json={"agent": "codex", "fresh": True},
+            )
+        ).json()
+        assert rerun["run"] == "review" and rerun.get("fresh") is True
+    await h.settle()
+
+    # Own active review on the same agent still joins (prevents double-click duplicates),
+    # while switching agent starts in parallel.
+    pr42 = h.forge.prs[(REPO, 42)]
+    await h.store.upsert_job(
+        Job(
+            playbook="review",
+            key="review:acme/widget#42:req:walt-running",
+            repo=REPO,
+            number=42,
+            pool="agent",
+            status=JobStatus.RUNNING,
+            events=[
+                {
+                    "id": "evt-walt-running",
+                    "sha": pr42.head_sha,
+                    "payload": {"by": "walt", "agent": "codex"},
+                }
+            ],
+        )
+    )
+    async with _as(app, "walt") as walt:
+        self_joined = (
+            await walt.post(
+                f"/api/prs/{REPO}/42/review",
+                json={"agent": "codex", "fresh": True},
+            )
+        ).json()
+        assert self_joined["run"] == "joined" and self_joined["by"] == "walt"
+        other_agent = (
+            await walt.post(f"/api/prs/{REPO}/42/review", json={"agent": "claude-code"})
+        ).json()
+        assert other_agent["run"] == "review" and other_agent["agent"] == "claude-code"
+    await h.settle()
+
+    # On an UP_TO_DATE PR, fresh=True runs a new full review instead of skipping.
+    async with _as(app, "walt") as walt:
+        [draft] = [
+            p
+            for p in (await walt.get("/api/proposals")).json()
+            if p["action"]["action"]["kind"] == "review.post"
+            and p["action"]["action"]["number"] == 42
+        ]
+        posted = await walt.post(f"/api/proposals/{draft['id']}/approve", json={})
+        assert posted.status_code == 200
+        await h.settle()
+    await h.poll()
+    before_count = len(_reviews(h))
+    async with _as(app, "maria") as maria:
+        fresh_up_to_date = (
+            await maria.post(
+                f"/api/prs/{REPO}/42/review",
+                json={"agent": "claude-code", "fresh": True},
+            )
+        ).json()
+        assert fresh_up_to_date["run"] == "review"
+        assert fresh_up_to_date.get("full") is True
+        assert fresh_up_to_date.get("fresh") is True
+    await h.settle()
+    assert len(_reviews(h)) == before_count + 1
 
 
 async def test_a_draft_posted_as_yourself_still_counts_as_the_services_review(

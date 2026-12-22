@@ -1690,6 +1690,10 @@ class ReviewsBody(BaseModel):
     """The runtime to review with; empty follows each repository's route."""
     reproduce: bool = False
     """Single-run override allowing automatic background reproduction for these reviews."""
+    fresh: bool = False
+    """Start a new review for the requester even when someone else is already
+    reviewing or drafted this commit with the same agent (or it was already
+    reviewed at this head)."""
 
 
 class ReviewBody(BaseModel):
@@ -1698,6 +1702,10 @@ class ReviewBody(BaseModel):
     """Review the whole PR again, not only what changed since its last review."""
     reproduce: bool = False
     """Single-run override allowing automatic background reproduction for this review."""
+    fresh: bool = False
+    """Start a new review for the requester even when someone else is already
+    reviewing or drafted this commit with the same agent (or it was already
+    reviewed at this head)."""
 
 
 MAX_EVALUATIONS = 500
@@ -2577,6 +2585,7 @@ def build_router() -> APIRouter:
                     target.number,
                     body.agent,
                     reproduce=body.reproduce,
+                    fresh=body.fresh,
                 )
             )
         return out
@@ -4212,6 +4221,7 @@ def build_router() -> APIRouter:
             body.agent if body else None,
             full=bool(body and body.full),
             reproduce=bool(body and body.reproduce),
+            fresh=bool(body and body.fresh),
         )
 
     @r.post("/prs/{repo:path}/{number:int}/fix")
@@ -5807,17 +5817,21 @@ async def _request_review(
     *,
     full: bool = False,
     reproduce: bool = False,
+    fresh: bool = False,
 ) -> dict[str, Any]:
     """Publish a review request for one PR and say what it will run.
 
-    One review per PR, head commit, and agent: when the same agent is already
-    reviewing this commit, or left a draft for it, the request joins that review
-    instead of starting another, whoever asked first. A different agent may review
-    the same commit. A PR's owner or reviewer whose own review it lacks gets one of
-    their own, whatever others' reviews cover (``may_review_own``); it joins only
-    their own review in progress. With ``full``, a PR reviewed before is reviewed
-    whole again instead of followed up; it joins only a full review asked for, and
-    a full review's draft.
+    One review per PR, head commit, and agent by default: when the same agent is
+    already reviewing this commit, or left a draft for it, the request joins that
+    review instead of starting another, whoever asked first. A different agent may
+    review the same commit. A PR's owner or reviewer whose own review it lacks gets
+    one of their own, whatever others' reviews cover (``may_review_own``); it joins
+    only their own review in progress. With ``fresh``, the requester starts a new
+    review of their own even while someone else is running or already drafted the
+    same agent (still joining their own running job on that same agent to avoid
+    double-clicks). With ``full``, a PR reviewed before is reviewed whole again
+    instead of followed up; it joins only a full review asked for, and a full
+    review's draft.
     """
     out: dict[str, Any] = {"repo": repo, "number": number}
     refused = await review_refusal(service, user, repo, number)
@@ -5840,11 +5854,14 @@ async def _request_review(
         own_actions=await service.posted_as_people(repo),
     ).state
     own = await may_review_own(service, user.login, repo, number, state)
-    if state == "UP_TO_DATE" and not own and not full:
+    if state == "UP_TO_DATE" and not own and not full and not fresh:
         return {**out, "run": "skip", "reason": "already reviewed at the current head"}
+    effective_full = full or (fresh and state == "UP_TO_DATE" and not own)
     run = (
         "followup"
-        if state in ("FOLLOWUP_REVIEW", "APPROVED_NEW_COMMITS") and not own and not full
+        if state in ("FOLLOWUP_REVIEW", "APPROVED_NEW_COMMITS")
+        and not own
+        and not effective_full
         else "review"
     )
     route = profile.route(run, service.settings.routing)
@@ -5866,12 +5883,15 @@ async def _request_review(
             continue
         first = job.events[0] if job.events else {}
         payload = first.get("payload") or {}
-        if own and str(payload.get("by") or "").lower() != user.login.lower():
+        if (own or fresh) and str(
+            payload.get("by") or ""
+        ).lower() != user.login.lower():
             continue
-        if full and not payload.get("full"):
+        if effective_full and not payload.get("full"):
             continue
+        job_route = profile.route(job.playbook, service.settings.routing)
         existing_agent = payload.get("agent") or await service.runs_on_for(
-            route, payload.get("by"), job.playbook
+            job_route, payload.get("by"), job.playbook
         )
         if (first.get("sha") or "")[:12] == head and existing_agent == chosen:
             return {
@@ -5880,6 +5900,7 @@ async def _request_review(
                 "by": payload.get("by"),
                 "agent": chosen,
                 "state": state,
+                "event": first.get("id") or job.id,
             }
     pending_reviews = {
         r.action.id: r
@@ -5901,7 +5922,8 @@ async def _request_review(
             and (record.action.head_sha or "")[:12] == head
             and record.action.payload.get("runtime") == chosen
             and not own
-            and not (full and record.action.payload.get("kind") == "followup")
+            and not fresh
+            and not (effective_full and record.action.payload.get("kind") == "followup")
         ):
             return {
                 **out,
@@ -5922,8 +5944,9 @@ async def _request_review(
             "source": "dashboard",
             **({"agent": agent} if agent else {}),
             **({"own": True} if own else {}),
-            **({"full": True} if full else {}),
+            **({"full": True} if effective_full else {}),
             **({"reproduce": True} if reproduce else {}),
+            **({"fresh": True} if fresh else {}),
         },
         source="dashboard",
     )
@@ -5937,8 +5960,9 @@ async def _request_review(
         "state": state,
         "agent": chosen,
         **({"own": True} if own else {}),
-        **({"full": True} if full else {}),
+        **({"full": True} if effective_full else {}),
         **({"reproduce": True} if reproduce else {}),
+        **({"fresh": True} if fresh else {}),
     }
 
 

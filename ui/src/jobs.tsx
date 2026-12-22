@@ -72,6 +72,7 @@ export function usePrWork(repo: string, number: number) {
   return useQuery({
     queryKey: ["work", "pr", repo, number],
     queryFn: () => api.get<AgentJob[]>(`/api/work?everyone=true&repo=${encodeURIComponent(repo)}&number=${number}`),
+    enabled: !!repo && Number.isFinite(number) && number > 0,
     refetchInterval: (q) => ((q.state.data ?? []).some((j) => LIVE.has(j.status)) ? 15_000 : false),
   });
 }

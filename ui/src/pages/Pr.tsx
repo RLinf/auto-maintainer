@@ -45,7 +45,7 @@ import { PrMainlineCard } from "../mainlines";
 import { ReviewProgressPanel } from "../progress";
 import { ACTIVE, PrWork, usePrWork } from "../jobs";
 import { openJob } from "../openJob";
-import { activePrActionPanel, describeRunCi, docsCheckLink, prMenuItems, type PrActionPanel } from "../prActions";
+import { activePrActionPanel, describeRunCi, docsCheckLink, prMenuItems, resolvePrReviewButton, type ActiveReviewJob, type PrActionPanel } from "../prActions";
 import { MenuItem, Popover, Skeleton, Tabs, useTab, useToast } from "../ui";
 import { TranslationBar, TranslationPlaceholder, useAutoTranslateAction } from "../translate";
 import { forgeOf } from "../forges";
@@ -75,6 +75,8 @@ export default function PrPage({ me }: { me: Me }) {
   const crumbs = prBreadcrumbs(full, originRef.current.from, { home: t("Home"), prs: t("Pull requests") });
   const base = `/api/prs/${full}/${number}`;
   const detail = useQuery({ queryKey: ["pr", full, number], queryFn: () => api.get<PrDetail>(base) });
+  const prNum = Number(number);
+  const prWork = usePrWork(full, prNum);
   const rows = usePrs();
   const row = rows.data?.find((p) => p.repo === full && String(p.number) === number);
   const keys = [["pr"], ["prs"]];
@@ -82,13 +84,14 @@ export default function PrPage({ me }: { me: Me }) {
   const [autoReproduceOnce, setAutoReproduceOnce] = useState(false);
   const agentOpts = useAgentOptions(reviewer, "review");
   const review = useAct(
-    (opts: { full?: boolean; reproduce?: boolean } = {}) =>
+    (opts: { full?: boolean; reproduce?: boolean; fresh?: boolean } = {}) =>
       api.post<ReviewStart>(`${base}/review`, {
         agent: agentOpts.current || null,
         full: !!opts.full,
         reproduce: !!opts.reproduce,
+        fresh: !!opts.fresh,
       }),
-    [...keys, ["proposals"]],
+    [...keys, ["proposals"], ["work"]],
   );
   const arm = useAct(() => api.post(`${base}/merge`), keys);
   const disarm = useAct(() => api.del(`${base}/merge`), keys);
@@ -133,9 +136,9 @@ export default function PrPage({ me }: { me: Me }) {
   // Reviewed before: the button follows up on what changed; its menu also offers a
   // full review of the whole PR again.
   const followsUp = !!d.review_state.reviewed_sha && !d.own_review;
-  const startReview = (full: boolean, reproduce: boolean = autoReproduceOnce) =>
+  const startReview = (full: boolean, reproduce: boolean = autoReproduceOnce, fresh = false) =>
     review.mutate(
-      { full, reproduce },
+      { full, reproduce, fresh },
       {
         onSuccess: (o) => {
           setAutoReproduceOnce(false);
@@ -151,20 +154,61 @@ export default function PrPage({ me }: { me: Me }) {
                 }
               : o.run === "skip"
                 ? { title: t("Nothing to review"), body: o.reason, icon: "check" }
-                : {
-                    title: o.run === "joined" ? t("Already being reviewed") : t("Already drafted"),
-                    body: `${o.by ?? "—"} · ${agentName(o.agent) || t("Default agent")}`,
-                    icon: "pr",
-                  },
+                : o.run === "joined" && o.by?.toLowerCase() === me.login.toLowerCase()
+                  ? {
+                      title: t("Already being reviewed"),
+                      body: `${t("you")} · ${agentName(o.agent) || t("Default agent")}`,
+                      icon: "pr",
+                      action: o.event ? { label: t("Watch"), onClick: () => openJob(o.event as string) } : undefined,
+                    }
+                  : {
+                      title: o.run === "joined" ? t("Already being reviewed") : t("Already drafted"),
+                      body: `${o.by ?? "—"} · ${agentName(o.agent) || t("Default agent")}`,
+                      icon: "pr",
+                      action: {
+                        label: t("Run anyway"),
+                        onClick: () => startReview(full, reproduce, true),
+                      },
+                    },
           );
         },
       },
     );
-  const job = row?.review_activity.job;
-  const reviewing = !!job && ["queued", "running", "waiting"].includes(job.status);
-  const reviewingText = reviewing
-    ? `${t("reviewing…")} ${agentName(job?.agent)}${job?.by ? ` · ${job.by === me.login ? t("you") : job.by}` : ""}`
-    : "";
+  const activeReviewJobs: ActiveReviewJob[] =
+    prWork.data !== undefined ? prWork.data : row?.review_activity.job ? [row.review_activity.job] : [];
+  const selectedAgent = agentOpts.current || agentOpts.primary || "";
+  const reviewBtn = resolvePrReviewButton(activeReviewJobs, me.login, selectedAgent);
+  const myRunningJob = reviewBtn.myJob;
+  const otherRunningJob = reviewBtn.otherJob;
+  const reviewingMine = reviewBtn.mode === "watch" && !!myRunningJob;
+  const hasPendingDraft = !!row?.review_activity.draft && pr.head_sha.startsWith(row.review_activity.draft.sha);
+  const otherIsMe = !!otherRunningJob?.by && otherRunningJob.by.toLowerCase() === me.login.toLowerCase();
+  const otherRunningBy = otherRunningJob?.by ? (otherIsMe ? t("you") : otherRunningJob.by) : null;
+  const otherRunningAgent = agentName(otherRunningJob?.agent) || t("Default agent");
+  const selectedAgentLabel = agentName(selectedAgent) || t("Default agent");
+  const reviewButtonTitle = reviewingMine
+    ? `${t("reviewing…")} ${agentName(myRunningJob.agent) || t("Default agent")} · ${t("you")}`
+    : otherRunningJob
+      ? reviewBtn.freshOnStart
+        ? (otherRunningBy && !otherIsMe
+            ? t("{who} is reviewing with {agent}; click to start your own review").replace("{who}", otherRunningBy)
+            : t("A review is running with {agent}; click to start your own review")
+          ).replace("{agent}", otherRunningAgent)
+        : (otherIsMe
+            ? t("You are reviewing with {agent}; click to review with {next}")
+            : otherRunningBy
+              ? t("{who} is reviewing with {agent}; click to review with {next}").replace("{who}", otherRunningBy)
+              : t("A review is running with {agent}; click to review with {next}")
+          )
+            .replace("{agent}", otherRunningAgent)
+            .replace("{next}", selectedAgentLabel)
+      : d.own_review
+        ? t("A review of your own, as one of this PR's owners or reviewers; the reviews others asked for stay as they are")
+        : agentOpts.current
+          ? `${t("Which agent does it")}: ${agentOpts.label(agentOpts.current)}`
+          : agentOpts.primary
+            ? `${t("Which agent does it")}: ${agentOpts.defaultLabel}`
+            : undefined;
   // The fix endpoint works from the newest review action, drafted or posted, a full
   // review or a follow-up, when it leaves findings to fix.
   const reviews = d.actions.filter((a) => a.action.kind === "review.post" && typeof a.action.payload.fixable === "number");
@@ -223,22 +267,16 @@ export default function PrPage({ me }: { me: Me }) {
               <button
                 className="primary"
                 disabled={review.isPending}
-                title={
-                  reviewing
-                    ? reviewingText
-                    : d.own_review
-                      ? t("A review of your own, as one of this PR's owners or reviewers; the reviews others asked for stay as they are")
-                      : agentOpts.current
-                      ? `${t("Which agent does it")}: ${agentOpts.label(agentOpts.current)}`
-                      : agentOpts.primary
-                        ? `${t("Which agent does it")}: ${agentOpts.defaultLabel}`
-                        : undefined
+                title={reviewButtonTitle}
+                onClick={() =>
+                  reviewingMine && myRunningJob
+                    ? openJob(myRunningJob.id)
+                    : startReview(false, autoReproduceOnce, reviewBtn.freshOnStart)
                 }
-                onClick={() => (reviewing && job?.id ? openJob(job.id) : startReview(false))}
               >
                 <Icon name="pr" size={15} />
-                {reviewing ? t("Reviewing…") : followsUp ? t("Follow up") : t("Review")}
-                {!reviewing && agentOpts.current && <span className="agent-hint">· {agentName(agentOpts.current)}</span>}
+                {reviewingMine ? t("Reviewing…") : followsUp ? t("Follow up") : t("Review")}
+                {agentOpts.current && <span className="agent-hint">· {agentName(agentOpts.current)}</span>}
               </button>
               <Popover
                 align="right"
@@ -258,6 +296,23 @@ export default function PrPage({ me }: { me: Me }) {
               >
                 {(close) => (
                   <>
+                    {otherRunningJob && (
+                      <MenuItem
+                        icon="activity"
+                        title={`${otherRunningAgent}${otherRunningBy ? ` · ${otherRunningBy}` : ""}`}
+                        onClick={() => {
+                          close();
+                          openJob(otherRunningJob.id);
+                        }}
+                      >
+                        {otherIsMe
+                          ? t("Watch your running review")
+                          : otherRunningJob.by
+                            ? t("Watch {who}'s review").replace("{who}", otherRunningJob.by)
+                            : t("Watch the running review")}
+                        {otherRunningJob.agent ? ` · ${agentName(otherRunningJob.agent)}` : ""}
+                      </MenuItem>
+                    )}
                     {followsUp && (
                       <>
                         <MenuItem
@@ -266,12 +321,25 @@ export default function PrPage({ me }: { me: Me }) {
                           title={t("The whole PR again, not only what changed since its last review")}
                           onClick={() => {
                             close();
-                            startReview(true);
+                            startReview(true, autoReproduceOnce, Boolean(otherRunningJob || hasPendingDraft));
                           }}
                         >
                           {t("Full review")}
                         </MenuItem>
                       </>
+                    )}
+                    {!followsUp && !reviewingMine && hasPendingDraft && (
+                      <MenuItem
+                        icon="pr"
+                        disabled={review.isPending}
+                        title={t("Start a fresh review even though a draft already exists for this commit")}
+                        onClick={() => {
+                          close();
+                          startReview(false, autoReproduceOnce, true);
+                        }}
+                      >
+                        {t("Run a fresh review")}
+                      </MenuItem>
                     )}
                     <MenuItem
                       icon="server"
@@ -290,7 +358,7 @@ export default function PrPage({ me }: { me: Me }) {
                       title={t("Start review now with automatic background reproduction allowed for this run")}
                       onClick={() => {
                         close();
-                        startReview(false, true);
+                        startReview(false, true, reviewBtn.freshOnStart);
                       }}
                     >
                       {followsUp ? t("Follow up + allow auto-reproduce") : t("Review + allow auto-reproduce")}

@@ -161,6 +161,69 @@ export function resolveAgentChoices<T extends AgentOptionInput>(
   return { agents, primary, primaryOnService, current, others };
 }
 
+const ACTIVE_REVIEW_STATUSES = new Set(["queued", "running", "waiting"]);
+
+export interface ActiveReviewJob {
+  id: string;
+  playbook?: string | null;
+  status: string;
+  by?: string | null;
+  agent?: string | null;
+  forked_from?: unknown;
+}
+
+export interface PrReviewButtonState {
+  /** Primary action: open my matching running job, or start a new review. */
+  mode: "watch" | "start";
+  /** My active review job on the currently selected agent (only when mode === "watch"). */
+  myJob: ActiveReviewJob | null;
+  /** Another active review job on this PR (another person's, the service's, or mine on a different agent). */
+  otherJob: ActiveReviewJob | null;
+  /** Whether clicking the primary button should pass ``fresh: true`` so the backend starts
+   *  a separate review instead of joining another person's (or the service's) running review
+   *  on the same agent. */
+  freshOnStart: boolean;
+}
+
+/** Decide what the PR page's Review split-button does given all active review jobs on the PR,
+ *  the signed-in user, and the agent currently selected in the button.
+ *
+ *  The button shows "Reviewing…" (and opens the job) only when the user's OWN review is
+ *  already running on the currently selected agent. If another person (or the service) is
+ *  reviewing, or the user switches to a different agent, the button stays actionable so they
+ *  can start a parallel review with another agent or run their own fresh review. */
+export function resolvePrReviewButton(
+  jobs: readonly ActiveReviewJob[],
+  me: string,
+  selectedAgent: string,
+): PrReviewButtonState {
+  const active = jobs.filter(
+    (j) =>
+      !j.forked_from &&
+      (!j.playbook || j.playbook === "review" || j.playbook === "followup") &&
+      ACTIVE_REVIEW_STATUSES.has(j.status),
+  );
+  const meLower = me.trim().toLowerCase();
+  const agent = selectedAgent.trim();
+  const sameByMe = (j: ActiveReviewJob) => !!meLower && (j.by ?? "").trim().toLowerCase() === meLower;
+  const sameAgent = (j: ActiveReviewJob) => !agent || !j.agent || j.agent === agent;
+
+  const myJob = active.find((j) => sameByMe(j) && sameAgent(j)) ?? null;
+  if (myJob) {
+    const otherJob = active.find((j) => j.id !== myJob.id) ?? null;
+    return { mode: "watch", myJob, otherJob, freshOnStart: false };
+  }
+  const otherSameAgentByOther = active.find((j) => !sameByMe(j) && sameAgent(j)) ?? null;
+  const otherByOther = active.find((j) => !sameByMe(j)) ?? null;
+  const otherJob = otherSameAgentByOther ?? otherByOther ?? active[0] ?? null;
+  return {
+    mode: "start",
+    myJob: null,
+    otherJob,
+    freshOnStart: Boolean(otherSameAgentByOther),
+  };
+}
+
 export interface RunCiDisplay {
   /** How the contextual CI control renders in section headers. */
   inline: "button" | "running" | "pill" | "none";

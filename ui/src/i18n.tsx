@@ -4199,6 +4199,17 @@ const zh: Record<string, string> = {
   "Optional note (e.g. Team Pro #2)": "可选备注（例如 团队 Pro #2）",
   "Reserve threshold (% left before switching to next account)": "配额保底阈值（剩余低于或等于此百分比时自动切换下一个账号）",
   "Backup CLI accounts stay isolated on this host and are tried in priority order when higher-priority accounts hit quota, auth errors, or the reserve threshold.": "备用 CLI 账号凭据隔离保存在本宿主机上；当高优先级账号触发配额耗尽、登录失效或达到保底线时，按优先级顺序自动切换。",
+  "Run anyway": "仍要重跑",
+  "Run a fresh review": "重新评审",
+  "Start a fresh review even though a draft already exists for this commit": "即使当前提交已有评审草稿，也另起一份新的评审",
+  "Watch {who}'s review": "查看 {who} 的评审",
+  "Watch your running review": "查看你正在进行的评审",
+  "Watch the running review": "查看正在进行的评审",
+  "You are reviewing with {agent}; click to review with {next}": "你正在用 {agent} 评审；点击可用 {next} 评审",
+  "{who} is reviewing with {agent}; click to start your own review": "{who} 正在用 {agent} 评审；点击可自己另起一份评审",
+  "{who} is reviewing with {agent}; click to review with {next}": "{who} 正在用 {agent} 评审；点击可用 {next} 评审",
+  "A review is running with {agent}; click to start your own review": "当前有 {agent} 正在评审；点击可自己另起一份评审",
+  "A review is running with {agent}; click to review with {next}": "当前有 {agent} 正在评审；点击可用 {next} 评审",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });
