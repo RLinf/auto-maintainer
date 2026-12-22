@@ -20,7 +20,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -53,12 +53,9 @@ from ..domain.scrum import (
     ScrumTrackedPr,
     format_feishu_date_heading,
     normalize_date_iso,
-    parse_embedded_bitable_for_repo,
-    parse_feishu_scrum_markdown,
     render_feishu_scrum_day_lines,
     render_feishu_scrum_pr_lines,
     render_feishu_scrum_release_lines,
-    scrum_board_key,
 )
 from ..domain.secrets import redact_secrets
 from ..domain.snapshot import Mergeable, PrSnapshot, PrState, ReviewEventState
@@ -69,6 +66,22 @@ from ..playbooks.mainline_sync import (
     load_cached_doc,
 )
 from ..playbooks.prompts import schema_hint, untrusted
+from ..playbooks.scrum_sync import (
+    load_scrum_board as _load_scrum_board,
+)
+from ..playbooks.scrum_sync import (
+    member_maps as _member_maps_store,
+)
+from ..playbooks.scrum_sync import (
+    merge_scrum_markdown_into_board,
+    sync_embedded_bitable_into_board,
+)
+from ..playbooks.scrum_sync import (
+    pick_scrum_source as _pick_scrum_source,
+)
+from ..playbooks.scrum_sync import (
+    save_scrum_board as _save_scrum_board,
+)
 from ..service import Service
 from .api import _repo, access_of, require_propose, require_view, service_of
 from .auth import User, current_user
@@ -159,159 +172,19 @@ class MainlineProgressUpdateBody(BaseModel):
     pr_numbers: list[int] = Field(default_factory=list)
 
 
-def _recover_scrum_board(raw: dict[str, Any], repo: str) -> ScrumBoardState:
-    """Salvage valid fields from a persisted board dict when strict validation fails
-    so a single malformed/oversized field never silently wipes tracked PRs or days."""
-    board = ScrumBoardState(repo=repo)
-    rel_raw = raw.get("release")
-    if isinstance(rel_raw, dict):
-        try:
-            board.release = ReleaseInfo.model_validate(rel_raw)
-        except Exception:
-            pass
-    bt_raw = raw.get("embedded_bitable")
-    if isinstance(bt_raw, dict):
-        try:
-            board.embedded_bitable = EmbeddedBitableRef.model_validate(bt_raw)
-        except Exception:
-            pass
-    prs_raw = raw.get("tracked_prs")
-    if isinstance(prs_raw, list):
-        recovered_prs: list[ScrumTrackedPr] = []
-        for item in prs_raw[:MAX_SCRUM_TRACKED_PRS]:
-            if not isinstance(item, dict):
-                continue
-            try:
-                recovered_prs.append(ScrumTrackedPr.model_validate(item))
-            except Exception:
-                continue
-        board.tracked_prs = recovered_prs
-    days_raw = raw.get("days")
-    if isinstance(days_raw, dict):
-        recovered_days: dict[str, ScrumDay] = {}
-        for d_key, d_val in days_raw.items():
-            if not isinstance(d_key, str) or not isinstance(d_val, dict):
-                continue
-            try:
-                recovered_days[d_key] = ScrumDay.model_validate(d_val)
-            except Exception:
-                entries_raw = d_val.get("entries")
-                entries_ok: list[ScrumEntry] = []
-                if isinstance(entries_raw, list):
-                    for e in entries_raw[:MAX_SCRUM_DAY_ENTRIES]:
-                        if not isinstance(e, dict):
-                            continue
-                        try:
-                            entries_ok.append(ScrumEntry.model_validate(e))
-                        except Exception:
-                            continue
-                try:
-                    recovered_days[d_key] = ScrumDay.model_validate(
-                        {
-                            **d_val,
-                            "date": d_val.get("date") or d_key,
-                            "entries": entries_ok,
-                        }
-                    )
-                except Exception:
-                    continue
-        board.days = recovered_days
-    if isinstance(raw.get("auto_sync_feishu"), bool):
-        board.auto_sync_feishu = raw["auto_sync_feishu"]
-    for attr in ("scrum_source_id", "last_imported_revision", "last_synced_revision"):
-        val = raw.get(attr)
-        if isinstance(val, str) and val:
-            setattr(board, attr, val)
-    synced_raw = raw.get("last_synced_at")
-    if isinstance(synced_raw, str) and synced_raw:
-        try:
-            board.last_synced_at = datetime.fromisoformat(synced_raw)
-        except Exception:
-            pass
-    return board
-
-
 async def load_scrum_board(service: Service, repo: str) -> ScrumBoardState:
-    raw = await service.store.get_state(scrum_board_key(repo))
-    if isinstance(raw, dict):
-        try:
-            return ScrumBoardState.model_validate({**raw, "repo": repo})
-        except Exception as exc:
-            log.warning(
-                "scrum board validation failed for %s (%s); recovering valid fields",
-                repo,
-                exc,
-            )
-            return _recover_scrum_board(raw, repo)
-    return ScrumBoardState(repo=repo)
+    return await _load_scrum_board(service.store, repo)
 
 
 async def save_scrum_board(service: Service, board: ScrumBoardState) -> None:
-    # Retain up to 45 most recent days to keep state compact
-    if len(board.days) > 45:
-        keep = set(sorted(board.days.keys(), reverse=True)[:45])
-        board.days = {k: v for k, v in board.days.items() if k in keep}
-    await service.store.set_state(
-        scrum_board_key(board.repo), board.model_dump(mode="json")
-    )
-
-
-def _pick_scrum_source(
-    roadmap: MainlineRoadmap | None, preferred_id: str | None = None
-) -> FeishuSourceConfig | None:
-    if roadmap is None:
-        return None
-    enabled = [s for s in roadmap.sources if s.enabled and s.kind in ("docx", "wiki")]
-    if not enabled:
-        return None
-    if preferred_id:
-        for s in enabled:
-            if s.id == preferred_id:
-                return s
-    for s in enabled:
-        if "scrum" in s.effective_signals() or s.role in ("scrum", "weekly"):
-            return s
-    return enabled[0]
+    await _save_scrum_board(service.store, board)
 
 
 async def _member_maps(
     service: Service, repo: str
 ) -> tuple[dict[str, str], dict[str, str], set[str], list[dict[str, str]]]:
     """Return ``(open_id_to_login, login_to_open_id, known_logins, members_list)``."""
-    open_to_login: dict[str, str] = {}
-    login_to_open: dict[str, str] = {}
-    known: set[str] = set()
-    members_by_low: dict[str, dict[str, str]] = {}
-
-    for prof in await service.store.list_member_dispatch(repo):
-        lg = prof.login.strip()
-        if not lg:
-            continue
-        known.add(lg)
-        oid = (prof.feishu_open_id or "").strip()
-        if oid.lower().startswith("ou_"):
-            open_to_login[oid] = lg
-            open_to_login[oid.lower()] = lg
-            login_to_open[lg.lower()] = oid
-        members_by_low[lg.lower()] = {
-            "login": lg,
-            "name": "",
-            "feishu_open_id": oid,
-        }
-
-    for alias in await service.store.list_aliases():
-        lg = alias.login.strip()
-        if not lg:
-            continue
-        known.add(lg)
-        row = members_by_low.setdefault(
-            lg.lower(), {"login": lg, "name": "", "feishu_open_id": ""}
-        )
-        if not row["name"] and alias.alias.strip():
-            row["name"] = alias.alias.strip()
-
-    members = sorted(members_by_low.values(), key=lambda m: m["login"].lower())
-    return open_to_login, login_to_open, known, members
+    return await _member_maps_store(service.store, repo)
 
 
 async def _sync_embedded_bitable(
@@ -321,36 +194,10 @@ async def _sync_embedded_bitable(
     src: FeishuSourceConfig,
 ) -> tuple[EmbeddedBitableRef | None, int]:
     """Fetch embedded ``reference_base`` Bitables from ``src`` and align ``board.tracked_prs``."""
-    if service.a.feishu is None:
-        return board.embedded_bitable, 0
-    ref = parse_feishu_url(src.url)
-    if ref is None:
-        return board.embedded_bitable, 0
-    try:
-        tables = await service.a.feishu.fetch_scrum_embedded_tables(ref)
-    except Exception:
-        return board.embedded_bitable, 0
-    bt_ref, bt_rows = parse_embedded_bitable_for_repo(tables, repo=repo)
-    if bt_ref is None:
-        return board.embedded_bitable, 0
-    board.embedded_bitable = bt_ref
-    dirty_by_num = {tp.number: tp for tp in board.tracked_prs if tp.dirty}
-    merged: list[ScrumTrackedPr] = []
-    seen: set[int] = set()
-    for row in bt_rows:
-        seen.add(row.number)
-        if row.number in dirty_by_num:
-            d = dirty_by_num[row.number]
-            merged.append(
-                d.model_copy(update={"record_id": row.record_id or d.record_id})
-            )
-        else:
-            merged.append(row)
-    for num, d in dirty_by_num.items():
-        if num not in seen:
-            merged.append(d)
-    board.tracked_prs = merged
-    return bt_ref, len(bt_rows)
+    bt_ref, count, _ = await sync_embedded_bitable_into_board(
+        service.store, service.a.feishu, repo, board, src
+    )
+    return bt_ref, count
 
 
 async def _bootstrap_from_cache(
@@ -359,55 +206,48 @@ async def _bootstrap_from_cache(
     board: ScrumBoardState,
     roadmap: MainlineRoadmap | None,
 ) -> ScrumBoardState:
-    """When a repository has no Scrum days (or hasn't synced its embedded PR table yet),
-    bootstrap from its cached Feishu Scrum doc and embedded Bitable."""
+    """Bootstrap or catch up ``board`` from its cached Feishu Scrum doc (zero
+    network calls, zero tokens) and initialize its embedded Bitable on first load."""
     src = _pick_scrum_source(roadmap, board.scrum_source_id)
     if src is None:
         return board
-    changed = False
-    if not board.days and not board.last_imported_revision:
-        cached = await load_cached_doc(service.store, repo, src.id)
-        if cached is not None and cached.markdown:
+    before = board.model_dump(mode="json")
+    cached = await load_cached_doc(service.store, repo, src.id)
+    if cached is not None and cached.markdown:
+        needs_md = (
+            not board.days
+            or not board.last_imported_revision
+            or (
+                bool(cached.revision)
+                and cached.revision != board.last_imported_revision
+            )
+        )
+        if needs_md:
             open_to_login, _, known, _ = await _member_maps(service, repo)
             aliases = await service.store.list_aliases()
-            rel, parsed_days, pr_nums = parse_feishu_scrum_markdown(
-                cached.markdown,
+            _, pr_nums = merge_scrum_markdown_into_board(
+                board,
+                doc=cached,
+                src=src,
                 repo=repo,
                 roadmap=roadmap,
                 aliases=aliases,
                 known_logins=known,
                 open_id_to_login=open_to_login,
             )
-            if not board.release.theme and rel.theme:
-                board.release.theme = rel.theme
-            if not board.release.release_manager and rel.release_manager:
-                board.release.release_manager = rel.release_manager
-            if not board.release.code_freeze_date and rel.code_freeze_date:
-                board.release.code_freeze_date = rel.code_freeze_date
-            if not board.release.release_date and rel.release_date:
-                board.release.release_date = rel.release_date
-            if not board.release.milestones and rel.milestones:
-                board.release.milestones = rel.milestones
-            board.days.update(parsed_days)
-            existing_nums = {tp.number for tp in board.tracked_prs}
-            for n in pr_nums:
-                if n not in existing_nums:
-                    board.tracked_prs.append(ScrumTrackedPr(number=n, pinned=True))
-                    existing_nums.add(n)
-            board.scrum_source_id = src.id
-            if cached.revision:
-                board.last_imported_revision = cached.revision
-                if not board.last_synced_revision:
-                    board.last_synced_revision = cached.revision
-            changed = True
+            if board.embedded_bitable is None:
+                existing_nums = {tp.number for tp in board.tracked_prs}
+                for n in pr_nums:
+                    if n not in existing_nums:
+                        board.tracked_prs.append(ScrumTrackedPr(number=n, pinned=True))
+                        existing_nums.add(n)
     if board.embedded_bitable is None and service.a.feishu is not None:
         st = await service.a.feishu.status()
         if st.get("app_configured"):
             bt_ref, _ = await _sync_embedded_bitable(service, repo, board, src)
             if bt_ref is not None:
                 board.scrum_source_id = src.id
-                changed = True
-    if changed:
+    if board.model_dump(mode="json") != before:
         await save_scrum_board(service, board)
     return board
 
@@ -1831,36 +1671,17 @@ def build_router() -> APIRouter:
         )
         open_to_login, _, known, _ = await _member_maps(service, repo)
         aliases = await service.store.list_aliases()
-        rel, parsed_days, pr_nums = parse_feishu_scrum_markdown(
-            doc.markdown,
+        days_imported, pr_nums = merge_scrum_markdown_into_board(
+            board,
+            doc=doc,
+            src=src,
             repo=repo,
             roadmap=roadmap,
             aliases=aliases,
             known_logins=known,
             open_id_to_login=open_to_login,
+            overwrite_date=body.overwrite_date,
         )
-        if rel.theme:
-            board.release.theme = rel.theme
-        if rel.release_manager:
-            board.release.release_manager = rel.release_manager
-        if rel.code_freeze_date:
-            board.release.code_freeze_date = rel.code_freeze_date
-        if rel.release_date:
-            board.release.release_date = rel.release_date
-        if rel.milestones:
-            board.release.milestones = rel.milestones
-
-        overwrite_iso = (
-            normalize_date_iso(body.overwrite_date) if body.overwrite_date else None
-        )
-        for d_iso, pday in parsed_days.items():
-            if (
-                overwrite_iso == d_iso
-                or d_iso not in board.days
-                or not board.days[d_iso].entries
-                and pday.entries
-            ):
-                board.days[d_iso] = pday
 
         existing_nums = {tp.number for tp in board.tracked_prs}
         bt_ref, bt_count = await _sync_embedded_bitable(service, repo, board, src)
@@ -1870,17 +1691,13 @@ def build_router() -> APIRouter:
                     board.tracked_prs.append(ScrumTrackedPr(number=n, pinned=True))
                     existing_nums.add(n)
 
-        board.scrum_source_id = src.id
-        if doc.revision:
-            board.last_imported_revision = doc.revision
-            board.last_synced_revision = doc.revision
         await save_scrum_board(service, board)
         return {
             "ok": True,
             "source_id": src.id,
             "source_title": doc.title or src.title,
             "revision": doc.revision,
-            "days_imported": sorted(parsed_days.keys(), reverse=True),
+            "days_imported": days_imported,
             "prs_found": bt_count if bt_ref is not None else len(pr_nums),
             "bitable_title": bt_ref.title if bt_ref else "",
         }

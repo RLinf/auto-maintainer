@@ -57,6 +57,7 @@ from .base import Playbook, PlaybookContext, PlaybookResult, in_scope
 from .classify import resolve_taxonomy
 from .evaluate import haystack, rubric_of
 from .prompts import schema_hint, untrusted
+from .scrum_sync import sync_scrum_board_from_feishu
 
 DOC_CACHE_STATE = "feishu_doc:{repo}:{source_id}"
 MAINLINE_DRAFT_STATE = "mainline_draft:{repo}"
@@ -65,7 +66,8 @@ LAST_SYNC_STATE = "mainline_last_sync:{repo}"
 LAST_DOC_DIGEST_STATE = "mainline_last_doc_digest:{repo}"
 LAST_PLAN_DIGEST_STATE = "mainline_last_plan_digest:{repo}"
 
-SYNC_INTERVAL = timedelta(hours=6)
+SYNC_INTERVAL = timedelta(minutes=30)
+"""How often ``MainlineScan`` checks Feishu sources (zero-token when plan docs are unchanged)."""
 SYNC_MARKER = "[AM-SYNC]"
 ALIGN_BATCH_SIZE = 30
 ACTIVE_STATUSES = (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.WAITING)
@@ -559,6 +561,17 @@ class MainlinePlaybook(Playbook):
                     or "could not fetch any Feishu document"
                 )
             doc_digest = _docs_fingerprint(fetched_docs)
+            scrum_sync_res = await sync_scrum_board_from_feishu(
+                ctx.store,
+                ctx.feishu,
+                repo,
+                current,
+                fetched_docs=fetched_docs,
+                doc_cache_prefix=DOC_CACHE_STATE,
+                now=now,
+                sync_bitable=True,
+                sync_assignees=True,
+            )
             plan_source_ids = {
                 s.id for s in sources if (not s.signals or "plan" in s.signals)
             }
@@ -577,6 +590,8 @@ class MainlinePlaybook(Playbook):
                         result={
                             "skipped": "docs unchanged",
                             "sources": len(fetched_docs),
+                            "scrum_synced": scrum_sync_res.get("changed", False),
+                            "bitable_prs": scrum_sync_res.get("bitable_prs", 0),
                         }
                     )
                 prev_plan_digest = await ctx.store.get_state(
@@ -587,7 +602,24 @@ class MainlinePlaybook(Playbook):
                     and isinstance(prev_plan_digest, str)
                     and prev_plan_digest == plan_digest
                 ):
-                    plan_changed = False
+                    await ctx.store.set_state(
+                        LAST_DOC_DIGEST_STATE.format(repo=repo), doc_digest
+                    )
+                    await ctx.store.set_state(
+                        LAST_SYNC_STATE.format(repo=repo), now.isoformat()
+                    )
+                    return PlaybookResult(
+                        result={
+                            "skipped": "plan docs unchanged",
+                            "sources": len(fetched_docs),
+                            "scrum_synced": scrum_sync_res.get("changed", False),
+                            "bitable_prs": scrum_sync_res.get("bitable_prs", 0),
+                            "synced_assignments": scrum_sync_res.get(
+                                "synced_assignees", 0
+                            ),
+                            "errors": len(fetch_errors),
+                        }
+                    )
 
         if ctx.report_step is not None:
             await ctx.report_step(
@@ -1145,34 +1177,80 @@ class MainlineScan(Playbook):
                     except ValueError:
                         due = True
                 if due:
-                    if roadmap.mainlines:
-                        fetched_docs: list[FeishuFetchedDoc] = []
-                        for src in enabled_sources:
-                            ref = parse_feishu_url(src.url)
-                            if ref is None:
-                                continue
-                            try:
-                                doc = await ctx.feishu.fetch_doc(ref, source_id=src.id)
-                                fetched_docs.append(doc)
-                                await ctx.store.set_state(
-                                    DOC_CACHE_STATE.format(repo=repo, source_id=src.id),
-                                    doc.model_dump(mode="json"),
-                                )
-                            except Exception:
-                                continue
-                        if fetched_docs:
-                            digest = _docs_fingerprint(fetched_docs)
-                            prev_digest = await ctx.store.get_state(
-                                LAST_DOC_DIGEST_STATE.format(repo=repo)
+                    fetched_docs: list[FeishuFetchedDoc] = []
+                    for src in enabled_sources:
+                        ref = parse_feishu_url(src.url)
+                        if ref is None:
+                            continue
+                        try:
+                            doc = await ctx.feishu.fetch_doc(ref, source_id=src.id)
+                            fetched_docs.append(doc)
+                            await ctx.store.set_state(
+                                DOC_CACHE_STATE.format(repo=repo, source_id=src.id),
+                                doc.model_dump(mode="json"),
                             )
-                            if isinstance(prev_digest, str) and prev_digest == digest:
+                        except Exception:
+                            continue
+                    scrum_res = await sync_scrum_board_from_feishu(
+                        ctx.store,
+                        ctx.feishu,
+                        repo,
+                        roadmap,
+                        fetched_docs=fetched_docs,
+                        doc_cache_prefix=DOC_CACHE_STATE,
+                        now=now,
+                        sync_bitable=True,
+                        sync_assignees=True,
+                    )
+                    if roadmap.mainlines and fetched_docs:
+                        digest = _docs_fingerprint(fetched_docs)
+                        prev_digest = await ctx.store.get_state(
+                            LAST_DOC_DIGEST_STATE.format(repo=repo)
+                        )
+                        if isinstance(prev_digest, str) and prev_digest == digest:
+                            await ctx.store.set_state(
+                                LAST_SYNC_STATE.format(repo=repo), now.isoformat()
+                            )
+                            return PlaybookResult(
+                                result={
+                                    "skipped": "docs unchanged",
+                                    "sources": len(fetched_docs),
+                                    "scrum_synced": scrum_res.get("changed", False),
+                                    "bitable_prs": scrum_res.get("bitable_prs", 0),
+                                }
+                            )
+                        plan_source_ids = {
+                            s.id
+                            for s in enabled_sources
+                            if (not s.signals or "plan" in s.signals)
+                        }
+                        plan_docs = [
+                            d for d in fetched_docs if d.source_id in plan_source_ids
+                        ]
+                        if plan_docs:
+                            plan_digest = _docs_fingerprint(plan_docs)
+                            prev_plan_digest = await ctx.store.get_state(
+                                LAST_PLAN_DIGEST_STATE.format(repo=repo)
+                            )
+                            if (
+                                isinstance(prev_plan_digest, str)
+                                and prev_plan_digest == plan_digest
+                            ):
+                                await ctx.store.set_state(
+                                    LAST_DOC_DIGEST_STATE.format(repo=repo), digest
+                                )
                                 await ctx.store.set_state(
                                     LAST_SYNC_STATE.format(repo=repo), now.isoformat()
                                 )
                                 return PlaybookResult(
                                     result={
-                                        "skipped": "docs unchanged",
+                                        "skipped": "plan docs unchanged",
                                         "sources": len(fetched_docs),
+                                        "scrum_synced": scrum_res.get("changed", False),
+                                        "bitable_prs": scrum_res.get("bitable_prs", 0),
+                                        "synced_assignments": scrum_res.get(
+                                            "synced_assignees", 0
+                                        ),
                                     }
                                 )
                     return PlaybookResult(

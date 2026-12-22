@@ -1068,3 +1068,355 @@ def test_suggest_doc_status_prioritizes_pending_review_over_not_ready() -> None:
     )
     assert action2 == "update_status"
     assert sug2 == "未 ready / 学生 review"
+
+
+async def test_mainline_scan_auto_syncs_scrum_and_bitable_with_zero_llm_tokens(
+    tmp_path: Path,
+) -> None:
+    """MainlineScan refreshes Scrum days, embedded Bitable PRs, and Bitable
+    assignees every SYNC_INTERVAL (30m) with ZERO LLM tokens whenever the
+    Planning docs are unchanged, while preserving unpushed local edits."""
+    from datetime import timedelta
+
+    from auto_maintainer.domain.agents import TaskKind
+    from auto_maintainer.domain.events import Event, EventKind
+    from auto_maintainer.domain.mainlines import Mainline
+    from auto_maintainer.domain.records import PersonAlias
+    from auto_maintainer.domain.scrum import (
+        ScrumBoardState,
+        ScrumDay,
+        ScrumEntry,
+        ScrumTrackedPr,
+        scrum_board_key,
+    )
+    from auto_maintainer.playbooks.mainline_sync import (
+        LAST_PLAN_DIGEST_STATE,
+        LAST_SYNC_STATE,
+        SYNC_INTERVAL,
+        _docs_fingerprint,
+    )
+
+    assert timedelta(minutes=30) == SYNC_INTERVAL
+
+    h = await Harness.create(tmp_path)
+    try:
+        h.feishu.app_configured = True
+        plan_url = "https://infinigence.feishu.cn/docx/PlanDocAuto1"
+        scrum_url = "https://infinigence.feishu.cn/wiki/ScrumWikiAuto1"
+        roadmap = MainlineRoadmap(
+            sources=[
+                FeishuSourceConfig(
+                    id="plan_v05",
+                    title="v0.5 Planning",
+                    url=plan_url,
+                    kind="docx",
+                    role="plan",
+                    signals=["plan"],
+                ),
+                FeishuSourceConfig(
+                    id="rlinf_scrum",
+                    title="研发Scrum",
+                    url=scrum_url,
+                    kind="wiki",
+                    role="scrum",
+                    signals=["scrum", "assignment"],
+                ),
+            ],
+            mainlines=[
+                Mainline(
+                    id="core_track",
+                    title="核心主线",
+                    objective="稳定性与性能优化",
+                    priority="P0",
+                    status="active",
+                )
+            ],
+        )
+        h.memory.files[mainlines_path(REPO)] = dump_mainlines_yaml(roadmap)
+        await h.service.store.save_snapshot(
+            make_pr(number=101, title="PR 101", author="alice")
+        )
+        await h.service.store.save_snapshot(
+            make_pr(number=102, title="PR 102", author="bob")
+        )
+        await h.service.store.save_snapshot(
+            make_pr(number=103, title="PR 103", author="carol")
+        )
+        await h.service.store.set_alias(
+            PersonAlias(alias="Bob", login="bob", set_by="maria")
+        )
+
+        plan_doc = FeishuFetchedDoc(
+            source_id="plan_v05",
+            title="v0.5 Planning",
+            kind="docx",
+            revision="1",
+            markdown="# v0.5\n- Core stability",
+        )
+        h.feishu.docs["PlanDocAuto1"] = plan_doc
+        await h.service.store.set_state(
+            LAST_PLAN_DIGEST_STATE.format(repo=REPO),
+            _docs_fingerprint([plan_doc]),
+        )
+
+        # Seed existing board at rev 10 with:
+        # - 2026-12-18 (imported from Feishu -> safe to refresh mid-meeting edits)
+        # - 2026-12-16 (locally edited by maria, unpushed -> must NOT be overwritten)
+        # - PR #101 (dirty=True -> must preserve local status) & PR #102 (clean)
+        initial_board = ScrumBoardState(
+            repo=REPO,
+            scrum_source_id="rlinf_scrum",
+            last_imported_revision="10",
+            last_synced_revision="10",
+            days={
+                "2026-12-18": ScrumDay(
+                    date="2026-12-18",
+                    entries=[ScrumEntry(id="e1", text="早间进展")],
+                    updated_by="feishu-sync",
+                    feishu_revision="10",
+                ),
+                "2026-12-16": ScrumDay(
+                    date="2026-12-16",
+                    entries=[ScrumEntry(id="e2", text="Maria 本地未推送修改")],
+                    updated_by="maria",
+                ),
+            },
+            tracked_prs=[
+                ScrumTrackedPr(
+                    number=101,
+                    doc_status="Merge Today",
+                    dirty=True,
+                    pinned=True,
+                ),
+                ScrumTrackedPr(
+                    number=102,
+                    doc_status="Pending",
+                    dirty=False,
+                    pinned=True,
+                ),
+            ],
+        )
+        await h.service.store.set_state(
+            scrum_board_key(REPO), initial_board.model_dump(mode="json")
+        )
+
+        # Feishu Scrum doc advances to rev 20 (new day 12-21 + extra line on 12-18 + edit on 12-16)
+        h.feishu.docs["ScrumWikiAuto1"] = FeishuFetchedDoc(
+            source_id="rlinf_scrum",
+            title="研发Scrum",
+            kind="wiki",
+            revision="20",
+            markdown=(
+                "# Release\n主题：**v0.5 新主题**\n\n"
+                "# 2026.12.21\n## **Scrum**\n- 新增 1221 例会同步进展\n\n"
+                "# 2026.12.18\n## **Scrum**\n- 早间进展\n- 下午补充进展\n\n"
+                "# 2026.12.16\n## **Scrum**\n- 飞书远端旧内容\n"
+            ),
+        )
+        h.feishu.embedded_tables["ScrumWikiAuto1"] = [
+            {
+                "app_token": "app_w",
+                "table_id": "tbl_w",
+                "view_id": "vew_1",
+                "title": "widget Open PR Review",
+                "section_heading": "widget",
+                "fields": [
+                    {"field_name": "PR Index", "type": 15},
+                    {"field_name": "PR负责人", "type": 1},
+                    {
+                        "field_name": "Status",
+                        "type": 3,
+                        "property": {
+                            "options": [
+                                {"name": "Pending"},
+                                {"name": "Reviewing"},
+                                {"name": "Merge Today"},
+                            ]
+                        },
+                    },
+                ],
+                "records": [
+                    {
+                        "record_id": "rec1",
+                        "fields": {"PR Index": "#101", "Status": "Pending"},
+                    },
+                    {
+                        "record_id": "rec2",
+                        "fields": {
+                            "PR Index": "#102",
+                            "PR负责人": "Bob",
+                            "Status": "Reviewing",
+                        },
+                    },
+                    {
+                        "record_id": "rec3",
+                        "fields": {"PR Index": "#103", "Status": "Pending"},
+                    },
+                ],
+            }
+        ]
+
+        # Expire SYNC_INTERVAL so MainlineScan runs Feishu check
+        old_ts = (h.clock.now() - SYNC_INTERVAL - timedelta(minutes=1)).isoformat()
+        await h.service.store.set_state(LAST_SYNC_STATE.format(repo=REPO), old_ts)
+        mainline_calls_before = sum(
+            1 for t in h.runner.tasks if t.kind == TaskKind.MAINLINE_PLAN
+        )
+
+        await h.emit(
+            Event(
+                kind=EventKind.SCHEDULE_TICK,
+                payload={"name": "review_scan"},
+                source="schedule",
+            )
+        )
+
+        # ZERO LLM calls for mainline_plan and ZERO mainline_sync jobs spawned since plan doc is unchanged!
+        assert (
+            sum(1 for t in h.runner.tasks if t.kind == TaskKind.MAINLINE_PLAN)
+            == mainline_calls_before
+        )
+        assert not await h.service.store.list_jobs(
+            repo=REPO, playbooks=["mainline_sync"]
+        )
+
+        raw_after = await h.service.store.get_state(scrum_board_key(REPO))
+        board = ScrumBoardState.model_validate(raw_after)
+        assert board.last_imported_revision == "20"
+        # Unpushed local edit on 12-16 kept last_synced_revision at 10 for conflict safety
+        assert board.last_synced_revision == "10"
+        assert board.release.theme == "v0.5 新主题"
+        # New day 12-21 auto-imported!
+        assert "2026-12-21" in board.days
+        assert any("1221" in e.text for e in board.days["2026-12-21"].entries)
+        # Auto-synced day 12-18 picked up the mid-meeting addition!
+        assert any("下午补充进展" in e.text for e in board.days["2026-12-18"].entries)
+        # Locally edited unpushed day 12-16 was NOT overwritten!
+        assert [e.text for e in board.days["2026-12-16"].entries] == [
+            "Maria 本地未推送修改"
+        ]
+        # Dirty PR #101 preserved local status; clean #102 updated; new #103 added!
+        prs = {tp.number: tp for tp in board.tracked_prs}
+        assert prs[101].doc_status == "Merge Today" and prs[101].dirty is True
+        assert prs[101].record_id == "rec1"
+        assert prs[102].doc_status == "Reviewing" and prs[102].dirty is False
+        assert prs[103].doc_status == "Pending"
+        # Bitable owner column synced deterministically into pr_assignees (0 LLM tokens!)
+        assignees = await h.service.store.list_assignees(REPO, 102)
+        assert any(a.login == "bob" and a.role == "owner" for a in assignees)
+
+        # Next tick 35m later: only Bitable changed (outer wiki revision still "20")
+        h.feishu.embedded_tables["ScrumWikiAuto1"][0]["records"][2]["fields"][
+            "Status"
+        ] = "Merge Today"
+        h.clock.advance(minutes=35)
+        await h.emit(
+            Event(
+                kind=EventKind.SCHEDULE_TICK,
+                payload={"name": "review_scan"},
+                source="schedule",
+            )
+        )
+        assert (
+            sum(1 for t in h.runner.tasks if t.kind == TaskKind.MAINLINE_PLAN)
+            == mainline_calls_before
+        )
+        board2 = ScrumBoardState.model_validate(
+            await h.service.store.get_state(scrum_board_key(REPO))
+        )
+        assert {tp.number: tp for tp in board2.tracked_prs}[
+            103
+        ].doc_status == "Merge Today"
+
+        # Now modify the Planning doc -> MainlineScan triggers mainline_sync!
+        h.feishu.docs["PlanDocAuto1"] = FeishuFetchedDoc(
+            source_id="plan_v05",
+            title="v0.5 Planning",
+            kind="docx",
+            revision="2",
+            markdown="# v0.5\n- Core stability\n- Brand new robotics track",
+        )
+        h.clock.advance(minutes=35)
+        await h.emit(
+            Event(
+                kind=EventKind.SCHEDULE_TICK,
+                payload={"name": "review_scan"},
+                source="schedule",
+            )
+        )
+        sync_jobs = await h.service.store.list_jobs(
+            repo=REPO, playbooks=["mainline_sync"]
+        )
+        assert len(sync_jobs) == 1
+    finally:
+        await h.close()
+
+
+async def test_scrum_page_catches_up_stale_board_from_cached_doc(
+    tmp_path: Path,
+) -> None:
+    """Opening the Scrum page immediately catches up a stale scrum_board when
+    feishu_doc cache already holds a newer revision (zero network/LLM calls)."""
+    from auto_maintainer.domain.scrum import (
+        ScrumBoardState,
+        ScrumDay,
+        ScrumEntry,
+        scrum_board_key,
+    )
+
+    h = await Harness.create(tmp_path)
+    try:
+        h.forge.set_permission(REPO, "maria", Permission.ADMIN)
+        h.service.settings.code_repo = REPO
+        h.service.settings.owner = "maria"
+        scrum_url = "https://infinigence.feishu.cn/wiki/ScrumCacheCatchup"
+        roadmap = MainlineRoadmap(
+            sources=[
+                FeishuSourceConfig(
+                    id="rlinf_scrum",
+                    title="RLinf研发Scrum",
+                    url=scrum_url,
+                    kind="wiki",
+                    role="scrum",
+                    signals=["scrum"],
+                )
+            ]
+        )
+        h.memory.files[mainlines_path(REPO)] = dump_mainlines_yaml(roadmap)
+
+        stale_board = ScrumBoardState(
+            repo=REPO,
+            scrum_source_id="rlinf_scrum",
+            last_imported_revision="71254",
+            last_synced_revision="71254",
+            days={
+                "2026-12-18": ScrumDay(
+                    date="2026-12-18",
+                    entries=[ScrumEntry(id="old", text="1218 内容")],
+                    updated_by="feishu-sync",
+                )
+            },
+        )
+        await h.service.store.set_state(
+            scrum_board_key(REPO), stale_board.model_dump(mode="json")
+        )
+        cached_doc = FeishuFetchedDoc(
+            source_id="rlinf_scrum",
+            title="RLinf研发Scrum",
+            kind="wiki",
+            revision="72083",
+            markdown="# 2026.12.21\n## **Scrum**\n- 1221 最新进展\n",
+        )
+        await h.service.store.set_state(
+            DOC_CACHE_STATE.format(repo=REPO, source_id="rlinf_scrum"),
+            cached_doc.model_dump(mode="json"),
+        )
+
+        async with _client(h, tmp_path, "maria") as c:
+            res = await c.get(f"/api/repos/{REPO}/scrum")
+            assert res.status_code == 200
+            data = res.json()
+            assert "2026-12-21" in data["available_dates"]
+            assert data["last_imported_revision"] == "72083"
+    finally:
+        await h.close()
