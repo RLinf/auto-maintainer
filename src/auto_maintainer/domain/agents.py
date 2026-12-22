@@ -332,6 +332,9 @@ class AgentResult(BaseModel):
     usage: Usage = Field(default_factory=Usage)
     account: str | None = None
     """The person whose own agent account ran it; ``None`` for the service's."""
+    service_account: str | None = None
+    """Which service account pool slot ran it (e.g. ``default`` or ``backup-1``);
+    ``None`` for runs on a person's own account or when unspecified."""
     error: str | None = None
     error_kind: (
         Literal[
@@ -348,6 +351,8 @@ class AgentResult(BaseModel):
     ) = None
     """``limit``: the person who asked reached a token limit of theirs on the
     service's agents (``TokenLimits``); the job ends instead of waiting."""
+    retry_after_seconds: float | None = None
+    """Cooldown duration parsed from a quota/rate-limit error message, when reported."""
     transcript_path: str | None = None
     duration_seconds: float = 0.0
 
@@ -477,6 +482,96 @@ class AgentQuota(BaseModel):
     buckets: list[QuotaBucket] = Field(default_factory=list)
     note: str = ""
     """Why nothing was read, or what the CLI adds about its limits."""
+
+
+def _bucket_matches_model(bucket: QuotaBucket, model: str) -> bool:
+    """Whether ``bucket``'s group or name refers to ``model``'s model family."""
+    target = model.lower()
+    haystack = f"{bucket.group} {bucket.name}".lower()
+    if target in haystack:
+        return True
+    for family in (
+        "claude",
+        "gemini",
+        "gpt",
+        "codex",
+        "opus",
+        "sonnet",
+        "haiku",
+        "o3",
+        "o4",
+    ):
+        if family in target and family in haystack:
+            return True
+    tokens = [t for t in re.split(r"[^a-z0-9]+", target) if len(t) >= 3]
+    return bool(tokens) and any(t in haystack for t in tokens)
+
+
+def quota_below_reserve(
+    quota: AgentQuota | None,
+    min_remaining: float,
+    now: datetime,
+    model: str | None = None,
+) -> str | None:
+    """Reason ``quota`` is at or below ``min_remaining`` (e.g. 0.05 for 5% reserve),
+    or ``None`` when the account still has headroom or its limits are unknown.
+
+    Buckets whose ``resets_at`` has already passed are ignored so a stale reading
+    never keeps a reset account locked out.
+    """
+    if quota is None or not quota.buckets:
+        return None
+    active = [
+        b
+        for b in quota.buckets
+        if b.remaining is not None and (b.resets_at is None or b.resets_at > now)
+    ]
+    if not active:
+        return None
+    threshold = max(0.0, min_remaining) + 1e-9
+
+    def _reason(bucket: QuotaBucket) -> str:
+        assert bucket.remaining is not None
+        pct = round(bucket.remaining * 100)
+        reserve_pct = round(max(0.0, min_remaining) * 100)
+        label = f"{bucket.group} {bucket.name}".strip() or "quota"
+        reset = (
+            f", resets at {bucket.resets_at.isoformat()}"
+            if bucket.resets_at is not None
+            else (f", resets {bucket.resets}" if bucket.resets else "")
+        )
+        return f"{label} at {pct}% (<= {reserve_pct}% reserve{reset})"
+
+    global_buckets = [b for b in active if not b.group.strip()]
+    grouped = [b for b in active if b.group.strip()]
+    for b in global_buckets:
+        if b.remaining is not None and b.remaining <= threshold:
+            return _reason(b)
+    if not grouped:
+        return None
+    if model:
+        matched = [b for b in grouped if _bucket_matches_model(b, model)]
+        if matched:
+            for b in matched:
+                if b.remaining is not None and b.remaining <= threshold:
+                    return _reason(b)
+            return None
+    # Group by bucket.group: skip when every model group is at/below reserve
+    # (or when there is only one group and it is at/below reserve).
+    by_group: dict[str, list[QuotaBucket]] = {}
+    for b in grouped:
+        by_group.setdefault(b.group.strip().lower(), []).append(b)
+    exhausted_buckets: list[QuotaBucket] = []
+    for buckets in by_group.values():
+        low = [
+            b for b in buckets if b.remaining is not None and b.remaining <= threshold
+        ]
+        if not low:
+            return None
+        exhausted_buckets.append(min(low, key=lambda b: b.remaining or 0.0))
+    if exhausted_buckets:
+        return _reason(min(exhausted_buckets, key=lambda b: b.remaining or 0.0))
+    return None
 
 
 class RuntimeHealth(BaseModel):

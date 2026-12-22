@@ -20,7 +20,7 @@ import { Icon, type IconName } from "../icons";
 import { agentName } from "../agentPicker";
 import { useAgentsData } from "./Agents";
 import { SettingsChangeCard } from "../settingsChange";
-import { ModelInput, MyAgentsSection, MyApisSection, MyDefaultChoice, ServiceSignIn } from "../agentAccounts";
+import { ModelInput, MyAgentsSection, MyApisSection, MyDefaultChoice, ServiceAccountPoolSection, ServiceSignIn } from "../agentAccounts";
 import { MyMachinesSection } from "../myMachines";
 import { MyNotesSection } from "../personNotes";
 import { LanguagePrefsCard } from "../translate";
@@ -865,6 +865,7 @@ function AgentsTab({ v, ask }: { v: SettingsView; ask: (p: string, send?: boolea
                 <div className="agent-row-body">
                   {ready && <ModelControls agent={a} choices={choices} providers={v.providers} canChange={v.access.allowed} />}
                   {ready && <ServiceSignIn name={a.name} options={a.sign_in_options} canSignIn={a.can_sign_in} canChange={v.access.allowed} />}
+                  {ready && <ServiceAccountPoolSection agent={a} providers={v.providers} canChange={v.access.allowed} />}
                   {v.installable[a.name] && a.installed === false && (
                     <InstallButton name={a.name} source={v.installable[a.name]} state={v.installs[a.name]} canInstall={v.access.allowed} />
                   )}

@@ -168,6 +168,9 @@ class AgentRunRecord(BaseModel):
     requested_by: str | None = None
     account: str | None = None
     """The person whose own agent account ran it; ``None`` for the service's."""
+    service_account: str | None = None
+    """The service account pool id that ran it (e.g. ``default`` or ``backup-1``);
+    ``None`` for runs on a person's own account or legacy records."""
     """The person whose request the run worked for; None for the service's own work."""
     created_at: datetime = Field(default_factory=utc_now)
 

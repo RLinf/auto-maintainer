@@ -35,7 +35,13 @@ from .agents.container import (
     image_tag,
 )
 from .agents.install import AgentInstaller, installs_dir
-from .agents.registry import ADAPTERS, budgets_of, build_runtimes, merge_configs
+from .agents.registry import (
+    ADAPTERS,
+    budgets_of,
+    build_runtimes,
+    merge_configs,
+    pools_of,
+)
 from .agents.retention import prune_agent_files
 from .agents.router import AgentRouter
 from .config import CONFIG_DIR, HostConfig, load_host_config, save_host_config
@@ -63,6 +69,7 @@ from .selfupdate import GitServiceUpdater, export_source
 from .service import Adapters, Service, ServiceSettings
 from .store.people import PeopleAgents
 from .store.secrets import FileSecretStore, FileUserTokens
+from .store.service_accounts import ServiceAccountStore
 from .store.sqlite import SqliteStore
 from .workspace.git import GitWorkspace, LocalSandbox
 
@@ -210,6 +217,7 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
         await store.add_agent_run(run)
 
     people = PeopleAgents(data / "people")
+    service_accounts = ServiceAccountStore(data / "service-accounts")
     checkout = (
         Path(cfg.self_update.checkout).expanduser()
         if cfg.self_update.checkout
@@ -219,11 +227,13 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
         runtimes,
         clock=clock,
         budgets=budgets_of(runtimes_cfg),
+        account_pools=pools_of(runtimes_cfg),
         usage_today=usage_today,
         record_run=record_run,
         service_code=await export_source(checkout, data / "service-code"),
     )
     router.people = people
+    router.service_accounts = service_accounts
 
     async def reconfigure(
         agents: dict[str, RuntimeConfig], providers: dict[str, ProviderBinding]
@@ -231,7 +241,7 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
         """New service settings: rebuild the runtimes and hand them to the router."""
         built = build_runtimes(agents, runs_dir=data / "runs", providers=providers)
         starter.attach(built)
-        router.reconfigure(built, budgets_of(agents))
+        router.reconfigure(built, budgets_of(agents), pools_of(agents, providers))
 
     user_tokens = FileUserTokens(data / "user-tokens.json")
 
@@ -317,7 +327,11 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
         """Remove checkouts nothing uses, old run folders, and the agent CLIs' old
         sessions in the service's home and in each person's (design 7.3)."""
         checkouts = await workspace.sweep(keep)
-        homes = [Path.home(), *sorted((data / "people").glob("*/home"))]
+        homes = [
+            Path.home(),
+            *sorted((data / "people").glob("*/home")),
+            *service_accounts.all_homes(),
+        ]
         sessions = [p for cls in ADAPTERS.values() for p in cls.session_paths]
         files = await asyncio.to_thread(
             prune_agent_files, data / "runs", homes, sessions, time.time()
@@ -358,6 +372,7 @@ async def build_service(cfg: HostConfig, dev: bool = False) -> Service:
         forget_token=forget_token,
         installer=AgentInstaller(data, github_token=_public_github_token(endpoints)),
         people=people,
+        service_accounts=service_accounts,
         writer_for_user=writer_for_user,
         publisher_for_user=publisher_for_user,
         background=background,

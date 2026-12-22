@@ -22,7 +22,7 @@ export default function AgentsPage() {
   const list = useList<AgentRun>({
     rows: runs,
     key: (r) => r.id,
-    search: (r) => `${r.runtime} ${r.task_kind} ${r.repo ?? ""} ${r.error ?? ""}`,
+    search: (r) => `${r.runtime} ${r.service_account ?? ""} ${r.task_kind} ${r.repo ?? ""} ${r.error ?? ""}`,
     facets: [
       { id: "runtime", label: t("Agent"), values: (r) => r.runtime },
       { id: "task", label: t("Task"), values: (r) => r.task_kind },
@@ -48,7 +48,20 @@ export default function AgentsPage() {
   const median = durations.length ? durations[Math.floor(durations.length / 2)] : 0;
   const columns: Column<AgentRun>[] = [
     { id: "when", header: t("When"), sort: "when", cell: (r) => <When at={r.created_at} />, width: 96 },
-    { id: "runtime", header: t("Agent"), cell: (r) => <span className="mono">{r.runtime}</span> },
+    {
+      id: "runtime",
+      header: t("Agent"),
+      cell: (r) => (
+        <span className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+          <span className="mono">{r.runtime}</span>
+          {r.service_account && r.service_account !== "default" && (
+            <span className="pill small mono" title={t("Service pool account")}>
+              {r.service_account}
+            </span>
+          )}
+        </span>
+      ),
+    },
     {
       id: "task",
       primary: true,

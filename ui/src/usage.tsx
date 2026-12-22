@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, type AgentQuota, type AgentsUsage, type RepoUsage, type UsageRow } from "./api";
 import { Avatar } from "./avatar";
-import { Empty, ErrorBox, Section, When } from "./components";
+import { Empty, ErrorBox, Section, Status, When } from "./components";
 import { useMe } from "./data";
 import { useT } from "./i18n";
 import { Icon } from "./icons";
@@ -206,7 +206,7 @@ export function AgentsUsageSection({ mine = false }: { mine?: boolean }) {
 /** The agents that ran or report their limits, each on a row; the others in one line. */
 function UsageRows({ agents }: { agents: AgentsUsage["agents"] }) {
   const t = useT();
-  const shown = agents.filter((a) => a.runs > 0 || (a.quota?.buckets.length ?? 0) > 0);
+  const shown = agents.filter((a) => a.runs > 0 || (a.quota?.buckets.length ?? 0) > 0 || (a.accounts?.length ?? 0) > 1);
   const idle = agents.filter((a) => !shown.includes(a));
   return (
     <>
@@ -214,18 +214,65 @@ function UsageRows({ agents }: { agents: AgentsUsage["agents"] }) {
         <span className="small muted">{t("No runs in this period.")}</span>
       ) : (
         <div className="list">
-          {shown.map((a) => (
-            <div key={a.name} className="list-row" style={{ alignItems: "flex-start", flexWrap: "wrap", gap: 16 }}>
-              <span className="main usage-agent-main">
-                <span className="t mono">{a.name}</span>
-                <span className="meta">
-                  {tokens(a.input_tokens + a.output_tokens)} {t("tokens")} ({tokens(a.input_tokens)} {t("in")} · {tokens(a.output_tokens)} {t("out")}) · {a.runs} {t("runs")}
-                  {a.cost_usd != null && ` · ${cost(a.cost_usd)}`}
+          {shown.map((a) => {
+            const hasPool = (a.accounts?.length ?? 0) > 1;
+            return (
+              <div key={a.name} className="list-row" style={{ alignItems: "flex-start", flexWrap: "wrap", gap: 12 }}>
+                <span className="main usage-agent-main">
+                  <span className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <span className="t mono">{a.name}</span>
+                    {hasPool && (
+                      <span className="pill small">
+                        {a.accounts!.length} {t("accounts")}
+                      </span>
+                    )}
+                  </span>
+                  <span className="meta">
+                    {tokens(a.input_tokens + a.output_tokens)} {t("tokens")} ({tokens(a.input_tokens)} {t("in")} · {tokens(a.output_tokens)} {t("out")}) · {a.runs} {t("runs")}
+                    {a.cost_usd != null && ` · ${cost(a.cost_usd)}`}
+                  </span>
                 </span>
-              </span>
-              {a.quota && <QuotaView quota={a.quota} />}
-            </div>
-          ))}
+                {!hasPool && a.quota && <QuotaView quota={a.quota} />}
+                {hasPool && a.accounts && (
+                  <div className="stack" style={{ width: "100%", gap: 8, paddingTop: 6, borderTop: "1px solid var(--border)" }}>
+                    {a.accounts.map((acct) => (
+                      <div key={acct.id} className="row" style={{ justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 10 }}>
+                        <div className="stack" style={{ gap: 2, minWidth: 0 }}>
+                          <span className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                            <span className="pill small mono">#{acct.priority}</span>
+                            <span className="small" style={{ fontWeight: 600 }}>
+                              {acct.label || (acct.is_default ? t("Default host account") : acct.id)}
+                            </span>
+                            {acct.label && <span className="small mono muted">{acct.id}</span>}
+                            {acct.active && <Status value="executed" label={t("Active")} />}
+                            {!acct.enabled && <Status value="cancelled" label={t("Off")} />}
+                            {acct.breaker && (
+                              <Status
+                                value="failed"
+                                label={`${t("Cooling down")}: ${acct.breaker.reason}`}
+                              />
+                            )}
+                            {!acct.breaker && acct.below_reserve && (
+                              <span className="pill status-warn small" title={acct.below_reserve}>
+                                {t("Reserved")} (≤{Math.round(acct.min_remaining * 100)}%)
+                              </span>
+                            )}
+                          </span>
+                          <span className="small muted">
+                            {acct.provider ? `${t("Provider")}: ${acct.provider}` : t("CLI sign-in")}
+                            {" · "}
+                            {tokens(acct.input_tokens + acct.output_tokens)} {t("tokens")} · {acct.runs} {t("runs")}
+                            {acct.cost_usd != null && ` · ${cost(acct.cost_usd)}`}
+                          </span>
+                        </div>
+                        {acct.quota && <QuotaView quota={acct.quota} />}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
       {idle.length > 0 && shown.length > 0 && (

@@ -64,7 +64,13 @@ from ..domain.actions import (
     UpdateBranchPayload,
     make_action,
 )
-from ..domain.agents import AgentAnswer, AgentQuestion, QuestionState, SkillInfo
+from ..domain.agents import (
+    AgentAnswer,
+    AgentQuestion,
+    QuestionState,
+    SkillInfo,
+    quota_below_reserve,
+)
 from ..domain.approvals import (
     ApprovalStatus,
     approval_status,
@@ -145,6 +151,12 @@ from ..domain.run_ci import (
 )
 from ..domain.scoring import Evaluation, priority_key, recompute
 from ..domain.secrets import redact_secrets
+from ..domain.settings import (
+    DEFAULT_SERVICE_ACCOUNT,
+    effective_agents,
+    effective_service_accounts,
+    service_account_key,
+)
 from ..domain.snapshot import (
     IssueTimelineEntry,
     Mergeable,
@@ -3876,6 +3888,7 @@ def build_router() -> APIRouter:
         )
         visible: dict[str, bool] = {}
         rows: dict[str, dict[str, Any]] = {}
+        acct_rows: dict[tuple[str, str], dict[str, Any]] = {}
         me = user.login.lower()
         for run in runs:
             if mine:
@@ -3889,8 +3902,20 @@ def build_router() -> APIRouter:
                 if not visible[run.repo]:
                     continue
             _add_usage(rows.setdefault(run.runtime, _usage_row(None)), run)
+            if not mine and run.account is None:
+                acct_id = run.service_account or DEFAULT_SERVICE_ACCOUNT
+                _add_usage(
+                    acct_rows.setdefault((run.runtime, acct_id), _usage_row(None)), run
+                )
         known = getattr(service.a.agents, "runtimes", None) or {}
         names = sorted(n for n in set(known) | set(rows) if service.agent_ready(n))
+
+        _, legacy = await service.settings_text()
+        cfg_agents = effective_agents(service.service_config, legacy)
+        router = service.a.agents
+        breaker_fn = getattr(router, "breaker_info", None)
+        active_fn = getattr(router, "active_service_account", None)
+        now = service.clock.now()
 
         async def quota(name: str) -> Any:
             if not mine:
@@ -3899,7 +3924,69 @@ def build_router() -> APIRouter:
                 return None
             return await service.agent_quota(name, fresh=fresh, account=me)
 
-        quotas = await asyncio.gather(*(quota(n) for n in names))
+        async def pool_accounts(name: str) -> list[dict[str, Any]]:
+            if mine:
+                return []
+            cfg = cfg_agents.get(name)
+            if cfg is None:
+                return []
+            slots = effective_service_accounts(cfg)
+            if len(slots) <= 1 and (
+                not slots or slots[0].id == DEFAULT_SERVICE_ACCOUNT
+            ):
+                return []
+            active_id = active_fn(name) if callable(active_fn) else None
+
+            async def one(priority: int, slot: Any) -> dict[str, Any]:
+                login_acct = service_account_key(slot.id)
+                q = (
+                    None
+                    if slot.provider
+                    else await service.agent_quota(
+                        name, fresh=fresh, account=login_acct
+                    )
+                )
+                br = breaker_fn(name, slot.id) if callable(breaker_fn) else None
+                min_rem = (
+                    slot.min_remaining
+                    if slot.min_remaining is not None
+                    else cfg.account_min_remaining
+                )
+                below = (
+                    quota_below_reserve(q, min_rem, now, model=slot.model or cfg.model)
+                    if not slot.provider
+                    else None
+                )
+                return {
+                    **acct_rows.get((name, slot.id), _usage_row(None)),
+                    "id": slot.id,
+                    "priority": priority,
+                    "label": slot.label,
+                    "enabled": slot.enabled,
+                    "is_default": slot.id == DEFAULT_SERVICE_ACCOUNT,
+                    "provider": slot.provider,
+                    "active": active_id == slot.id,
+                    "min_remaining": min_rem,
+                    "below_reserve": below,
+                    "breaker": (
+                        {
+                            "open_until": br.open_until.isoformat(),
+                            "reason": br.reason,
+                        }
+                        if br is not None and br.open_until is not None
+                        else None
+                    ),
+                    "quota": q.model_dump(mode="json") if q else None,
+                }
+
+            return list(
+                await asyncio.gather(*(one(i, s) for i, s in enumerate(slots, start=1)))
+            )
+
+        quotas, pools = await asyncio.gather(
+            asyncio.gather(*(quota(n) for n in names)),
+            asyncio.gather(*(pool_accounts(n) for n in names)),
+        )
         return {
             "days": days,
             "since": since.isoformat(),
@@ -3911,9 +3998,13 @@ def build_router() -> APIRouter:
                     **rows.get(name, _usage_row(None)),
                     "name": name,
                     "ready": service.agent_ready(name),
-                    "quota": quota.model_dump(mode="json") if quota else None,
+                    "quota": q.model_dump(mode="json") if q else None,
+                    "accounts": accs,
+                    "account_strategy": cfg_agents[name].account_strategy
+                    if name in cfg_agents
+                    else "priority",
                 }
-                for name, quota in zip(names, quotas, strict=True)
+                for name, q, accs in zip(names, quotas, pools, strict=True)
             ],
         }
 

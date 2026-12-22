@@ -92,6 +92,7 @@ from .domain.ports import (
     Sandbox,
     ScopeGrant,
     SecretStore,
+    ServiceAccountHomes,
     ServiceUpdater,
     Store,
     UserTokens,
@@ -124,6 +125,7 @@ from .domain.service_watch import (
     record_notified_pr,
 )
 from .domain.settings import (
+    DEFAULT_SERVICE_ACCOUNT,
     KEEPS_OWN_PRIMARY,
     LEGACY_RUNTIMES_PATH,
     SETTINGS_PATH,
@@ -137,8 +139,11 @@ from .domain.settings import (
     check_settings,
     effective_agents,
     effective_routing,
+    is_service_account_key,
     parse_legacy_runtimes,
+    parse_service_account_key,
     parse_settings,
+    service_account_key,
 )
 from .domain.snapshot import PrSnapshot, PrState, RepoInfo, ReviewEventState
 from .engine.bus import EventBus
@@ -290,6 +295,8 @@ class Adapters:
     """A branch publisher pushing as a person with their token, for fix PRs."""
     people: PersonalAgents | None = None
     """Each person's own agent accounts (``store/people.py``)."""
+    service_accounts: ServiceAccountHomes | None = None
+    """Isolated CLI homes for service backup accounts (``store/service_accounts.py``)."""
     installer: AgentInstaller | None = None
     """Installs agent CLIs on this host when the owner of the service asks."""
     background: list[Any] = field(default_factory=list)
@@ -483,6 +490,10 @@ class Service:
             # An agent its account is not signed in to, without a model provider,
             # is passed over: it would only fail.
             adapters.agents.signed_in_check = self.signed_in
+        if hasattr(adapters.agents, "quota_check"):
+            adapters.agents.quota_check = self.cached_quota
+        if hasattr(adapters.agents, "after_service_run"):
+            adapters.agents.after_service_run = self.refresh_quota_later
         self.ledger = TokenLedger(adapters.store, adapters.clock)
         """The tokens each person's requests used on the service's agents."""
         if hasattr(adapters.agents, "person_limit"):
@@ -2275,26 +2286,44 @@ class Service:
 
     def runtime(self, name: str, account: str | None = None) -> Any:
         """Agent ``name``'s runtime, or a copy of it on ``account``'s own home folder
-        (a person's login); ``None`` when there is no such agent."""
+        (a person's login, or ``service:<id>`` for a service backup account); ``None``
+        when there is no such agent."""
         runtime = (getattr(self.a.agents, "runtimes", None) or {}).get(name)
-        if runtime is None or account is None:
+        if runtime is None:
+            return None
+        svc_id = parse_service_account_key(account)
+        if svc_id == DEFAULT_SERVICE_ACCOUNT:
             return runtime
+        if svc_id is not None:
+            if self.a.service_accounts is None or not hasattr(runtime, "account_home"):
+                return None
+            slot = copy.copy(runtime)
+            slot.account = None
+            slot.account_home = self.a.service_accounts.home(name, svc_id)
+            slot.provider = None
+            return slot
         if self.a.people is None or not hasattr(runtime, "account_home"):
             return None
         mine = copy.copy(runtime)
-        mine.account = account.lower()
-        mine.account_home = self.a.people.home(account)
+        mine.account = str(account).lower()
+        mine.account_home = self.a.people.home(str(account))
         mine.provider = None
         return mine
 
-    def account_home(self, account: str | None) -> Path:
+    def account_home(self, account: str | None, *, agent: str | None = None) -> Path:
         """The home folder agent CLIs sign in to for ``account``: the service user's
-        own for the service's account, else the person's own (``store/people.py``)."""
-        if account is None:
+        own for the default service account, ``<data>/service-accounts/<agent>/<id>/home``
+        for a backup service account, else the person's own (``store/people.py``)."""
+        svc_id = parse_service_account_key(account)
+        if svc_id == DEFAULT_SERVICE_ACCOUNT:
             return Path.home()
+        if svc_id is not None:
+            if self.a.service_accounts is None or not agent:
+                raise ValueError("this host keeps no service backup account homes")
+            return self.a.service_accounts.home(agent, svc_id)
         if self.a.people is None:
             raise ValueError("this host keeps no personal agent accounts")
-        return self.a.people.home(account)
+        return self.a.people.home(str(account))
 
     def agents_isolated(self, name: str) -> bool:
         """Whether agent ``name``'s runs each get a container of their own, which a
@@ -2330,7 +2359,7 @@ class Service:
         )
         try:
             process = runtime.start_login(  # type: ignore[attr-defined]
-                self.account_home(account), state, option
+                self.account_home(account, agent=name), state, option
             )
         except RuntimeError as e:
             raise ValueError(str(e)) from e
@@ -2353,11 +2382,15 @@ class Service:
         self.forget_signed_in(name, account)
         state = getattr(process, "state", None)
         if state is not None and state.state == "done":
+            qkey = name if account is None else f"{name}@{account.lower()}"
+            self._quotas.pop(qkey, None)
+            self._quota_tried.pop(qkey, None)
             reset = getattr(self.a.agents, "reset_breakers", None)
             if callable(reset):
                 reset(name, account=account)
-            if account is None:
+            if is_service_account_key(account):
                 await self.check_sign_ins()
+                self.refresh_quota_later(name, account)
         self.tell_dashboards(EventKind.SERVICE_CHANGED)
 
     def forget_signed_in(self, name: str, account: str | None) -> None:
@@ -2404,15 +2437,57 @@ class Service:
         """Ask agent ``name``'s CLI whether ``account`` is signed in, and keep it."""
         now = self.clock.now()
         runtime = self.runtime(name)
-        found = await check(self.account_home(account))
+        found = await check(self.account_home(account, agent=name))
         self._signed_in[(name, account)] = (now, found)
         signed_out = getattr(self.a.agents, "signed_out", None)
         if account is None and isinstance(signed_out, set):
-            if found is False and getattr(runtime, "provider", None) is None:
+            pool = (getattr(self.a.agents, "account_pools", None) or {}).get(name)
+            has_alt = pool is not None and any(
+                slot.enabled and not slot.is_default for slot in pool.accounts
+            )
+            if (
+                found is False
+                and getattr(runtime, "provider", None) is None
+                and not has_alt
+            ):
                 signed_out.add(name)
-            else:
+            elif found is not False or getattr(runtime, "provider", None) is not None:
                 signed_out.discard(name)
         return found
+
+    def cached_quota(self, name: str, account: str | None = None) -> AgentQuota | None:
+        """Non-blocking cached quota reading for ``(name, account)``; schedules a
+        background refresh when missing or stale so routing never stalls on ``/usage``."""
+        key = name if account is None else f"{name}@{account.lower()}"
+        kept = self._quotas.get(key)
+        now = self.clock.now()
+        age = (now - kept.read_at).total_seconds() if kept else None
+        if age is None or age >= QUOTA_SECONDS:
+            self.refresh_quota_later(name, account)
+        return kept
+
+    def refresh_quota_later(self, name: str, account: str | None = None) -> None:
+        """Trigger a throttled background quota refresh for ``(name, account)``."""
+        key = name if account is None else f"{name}@{account.lower()}"
+        if key in self._quota_reads:
+            return
+        now = self.clock.now()
+        tried = self._quota_tried.get(key)
+        if tried is not None and (now - tried).total_seconds() < QUOTA_FRESH_SECONDS:
+            return
+        if not self.agent_ready(name):
+            return
+        runtime = self.runtime(name, account)
+        if getattr(runtime, "quota", None) is None:
+            return
+
+        async def _refresh() -> None:
+            with contextlib.suppress(Exception):
+                await self.agent_quota(name, fresh=True, account=account)
+
+        task = asyncio.create_task(_refresh(), name=f"quota-{key}")
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     async def agent_quota(
         self, name: str, fresh: bool = False, account: str | None = None
@@ -2494,22 +2569,46 @@ class Service:
         return bool(usable(name)) if callable(usable) else self.agent_ready(name)
 
     async def check_sign_ins(self) -> None:
-        """Ask each installed agent CLI whether the service's account is signed in,
-        so routes and pickers pass over those that are not and have no model
+        """Ask each installed agent CLI whether its service account(s) are signed in,
+        so routes and pickers pass over those with no signed-in account and no model
         provider (``AgentRouter.signed_out``)."""
         router = self.a.agents
         if not hasattr(router, "signed_out"):
             return
         before = set(router.signed_out)
+        pools = getattr(router, "account_pools", None) or {}
         for name, runtime in list(getattr(router, "runtimes", {}).items()):
             if not self.agent_ready(name):
                 continue
-            if getattr(runtime, "provider", None) is not None:
+            pool = pools.get(name)
+            if pool is not None and pool.accounts:
+                any_usable = False
+                for slot in pool.accounts:
+                    if not slot.enabled:
+                        continue
+                    if slot.provider is not None:
+                        any_usable = True
+                        continue
+                    login_acct = service_account_key(slot.id)
+                    status = await self.signed_in(name, login_acct)
+                    if status is not False:
+                        any_usable = True
+                        if status is True:
+                            self.refresh_quota_later(name, login_acct)
+                if any_usable:
+                    router.signed_out.discard(name)
+                else:
+                    router.signed_out.add(name)
+            elif getattr(runtime, "provider", None) is not None:
                 router.signed_out.discard(name)
-            elif await self.signed_in(name) is False:
-                router.signed_out.add(name)
             else:
-                router.signed_out.discard(name)
+                status = await self.signed_in(name)
+                if status is False:
+                    router.signed_out.add(name)
+                else:
+                    router.signed_out.discard(name)
+                    if status is True:
+                        self.refresh_quota_later(name, None)
         if router.signed_out != before:
             self.tell_dashboards(EventKind.SERVICE_CHANGED)
 

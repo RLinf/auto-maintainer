@@ -32,28 +32,34 @@ from pydantic import BaseModel, Field
 
 from ..domain.agent_options import option_problems, options_of, set_options
 from ..domain.agents import AgentTask, TaskKind
+from ..domain.events import EventKind
 from ..domain.ids import new_id
 from ..domain.labs import owns
 from ..domain.memory import MemoryChangeState
 from ..domain.records import AuditEntry
 from ..domain.settings import (
+    DEFAULT_SERVICE_ACCOUNT,
     PROVIDER_ID,
     PROVIDER_PROTOCOLS,
     SECRET_NAME,
     SETTINGS_PATH,
+    AccountStrategy,
     DeployChecks,
     LabMachine,
     ModelSpec,
     Provider,
+    ServiceAccount,
     SettingsError,
     TokenLimits,
     agents_for,
     can_bypass,
     effective_agents,
     effective_routing,
+    effective_service_accounts,
     machine_problems,
     parse_ssh_config,
     secret_names,
+    service_account_key,
     settings_diff,
 )
 from ..playbooks.prompts import schema_hint
@@ -166,8 +172,12 @@ async def settings_view(service: Service, user: User) -> dict[str, Any]:
                         "binary",
                         "approve_commands",
                         "options",
+                        "account_strategy",
+                        "account_min_remaining",
                     },
                 ),
+                "accounts": _account_rows(service, name, cfg),
+                "pool_supported": service.a.service_accounts is not None,
                 "option_schema": [
                     o.model_dump(mode="json") for o in options_of(cfg.adapter)
                 ],
@@ -204,7 +214,12 @@ async def settings_view(service: Service, user: User) -> dict[str, Any]:
                 "key": secrets[p.api_key].model_dump(mode="json")
                 if p.api_key in secrets
                 else None,
-                "used_by": sorted(n for n, a in agents.items() if a.provider == pid),
+                "used_by": sorted(
+                    n
+                    for n, a in agents.items()
+                    if a.provider == pid
+                    or any(acct.provider == pid for acct in a.accounts)
+                ),
             }
             for pid, p in config.providers.items()
         ],
@@ -290,6 +305,94 @@ class AgentOptionsBody(BaseModel):
 class AgentModeBody(BaseModel):
     permissions: Literal["auto", "restricted", "bypass"] | None = None
     """The mode the agent runs every task in; ``None`` follows each task's route."""
+
+
+class AgentAccountsBody(BaseModel):
+    accounts: list[ServiceAccount]
+    """Ordered priority list of service accounts for this agent."""
+    account_strategy: AccountStrategy | None = None
+    account_min_remaining: float | None = Field(default=None, ge=0.0, lt=1.0)
+
+
+def _account_rows(service: Service, name: str, cfg: Any) -> list[dict[str, Any]]:
+    """Serialized service account pool for ``name``, with live breaker/active state."""
+    router = service.a.agents
+    breaker_fn = getattr(router, "breaker_info", None)
+    active_fn = getattr(router, "active_service_account", None)
+    active_id = active_fn(name) if callable(active_fn) else None
+    rows: list[dict[str, Any]] = []
+    for priority, acct in enumerate(effective_service_accounts(cfg), start=1):
+        breaker = breaker_fn(name, acct.id) if callable(breaker_fn) else None
+        rows.append(
+            {
+                "id": acct.id,
+                "priority": priority,
+                "label": acct.label,
+                "enabled": acct.enabled,
+                "is_default": acct.id == DEFAULT_SERVICE_ACCOUNT,
+                "provider": acct.provider,
+                "model": acct.model,
+                "quick_model": acct.quick_model,
+                "effort": acct.effort,
+                "min_remaining": acct.min_remaining,
+                "effective_min_remaining": (
+                    acct.min_remaining
+                    if acct.min_remaining is not None
+                    else cfg.account_min_remaining
+                ),
+                "active": active_id == acct.id,
+                "breaker": (
+                    {
+                        "open_until": breaker.open_until.isoformat(),
+                        "reason": breaker.reason,
+                    }
+                    if breaker is not None and breaker.open_until is not None
+                    else None
+                ),
+            }
+        )
+    return rows
+
+
+def _serialize_accounts(
+    accounts: list[ServiceAccount], cfg: Any
+) -> list[dict[str, Any]] | None:
+    """Compact YAML representation of ``accounts`` (``None`` when default-only)."""
+    if (
+        len(accounts) == 1
+        and accounts[0].id == DEFAULT_SERVICE_ACCOUNT
+        and accounts[0].enabled
+        and not accounts[0].label.strip()
+        and accounts[0].min_remaining is None
+        and (accounts[0].provider is None or accounts[0].provider == cfg.provider)
+        and (accounts[0].model is None or accounts[0].model == cfg.model)
+        and (
+            accounts[0].quick_model is None
+            or accounts[0].quick_model == cfg.quick_model
+        )
+        and (accounts[0].effort is None or accounts[0].effort == cfg.effort)
+    ):
+        return None
+    out: list[dict[str, Any]] = []
+    for acct in accounts:
+        item: dict[str, Any] = {"id": acct.id}
+        if acct.label.strip():
+            item["label"] = acct.label.strip()
+        if not acct.enabled:
+            item["enabled"] = False
+        is_def = acct.id == DEFAULT_SERVICE_ACCOUNT
+        if acct.provider and (not is_def or acct.provider != cfg.provider):
+            item["provider"] = acct.provider
+        if acct.model and (not is_def or acct.model != cfg.model):
+            item["model"] = acct.model
+        if acct.quick_model and (not is_def or acct.quick_model != cfg.quick_model):
+            item["quick_model"] = acct.quick_model
+        if acct.effort and (not is_def or acct.effort != cfg.effort):
+            item["effort"] = acct.effort
+        if acct.min_remaining is not None:
+            item["min_remaining"] = round(acct.min_remaining, 4)
+        out.append(item)
+    return out or None
 
 
 def _with_agent_mode(text: str, name: str, mode: str | None) -> str:
@@ -815,6 +918,82 @@ def build_router() -> APIRouter:
             ),
             user,
         )
+
+    @r.put("/agents/{name}/accounts")
+    async def set_agent_accounts(
+        request: Request,
+        name: str,
+        body: AgentAccountsBody,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Update agent ``name``'s ordered service account pool, selection strategy,
+        and reserve threshold. Applies immediately for the owner, proposes otherwise."""
+        service = service_of(request)
+        text, legacy = await service.settings_text()
+        agents = effective_agents(service.service_config, legacy)
+        if name not in agents:
+            raise HTTPException(404, f"there is no agent named {name!r}")
+        cfg = agents[name]
+        before_ids = {
+            a.id
+            for a in effective_service_accounts(cfg)
+            if a.id != DEFAULT_SERVICE_ACCOUNT
+        }
+        fields: dict[str, Any] = {
+            "accounts": _serialize_accounts(body.accounts, cfg),
+        }
+        if (
+            "account_strategy" in body.model_fields_set
+            and body.account_strategy is not None
+        ):
+            fields["account_strategy"] = (
+                None if body.account_strategy == "priority" else body.account_strategy
+            )
+        if (
+            "account_min_remaining" in body.model_fields_set
+            and body.account_min_remaining is not None
+        ):
+            fields["account_min_remaining"] = round(body.account_min_remaining, 4)
+        result = await save(
+            request,
+            DocumentBody(
+                yaml=_with_agent_fields(text, name, fields),
+                title=f"settings: {name}'s service account pool",
+            ),
+            user,
+        )
+        if result.get("approved"):
+            after_ids = {a.id for a in body.accounts if a.id != DEFAULT_SERVICE_ACCOUNT}
+            for removed in before_ids - after_ids:
+                login_acct = service_account_key(removed)
+                service.forget_signed_in(name, login_acct)
+                if service.a.service_accounts is not None:
+                    await service.a.service_accounts.delete(name, removed)
+        return result
+
+    @r.post("/agents/{name}/accounts/{account_id}/reset-breaker")
+    async def reset_account_breaker(
+        request: Request,
+        name: str,
+        account_id: str,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Clear an open circuit breaker for one account slot in ``name``'s pool."""
+        service = service_of(request)
+        await _require_maintainer(service, user)
+        _, legacy = await service.settings_text()
+        agents = effective_agents(service.service_config, legacy)
+        if name not in agents:
+            raise HTTPException(404, f"there is no agent named {name!r}")
+        valid_ids = {a.id for a in effective_service_accounts(agents[name])}
+        if account_id not in valid_ids:
+            raise HTTPException(404, f"{name} has no service account {account_id!r}")
+        login_acct = service_account_key(account_id)
+        reset = getattr(service.a.agents, "reset_breakers", None)
+        if callable(reset):
+            reset(name, account=login_acct)
+        service.tell_dashboards(EventKind.SERVICE_CHANGED)
+        return {"ok": True, "agent": name, "account": account_id}
 
     @r.put("/default-agent")
     async def set_default_agent(

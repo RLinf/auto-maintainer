@@ -150,6 +150,52 @@ _TRANSIENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+MAX_QUOTA_COOLDOWN_SECONDS = 72 * 3600.0
+"""Upper cap on a parsed quota reset duration so a malformed message cannot lock an
+account out indefinitely."""
+
+_RETRY_PHRASE_RE = re.compile(
+    r"(?:resets?\s+in|retry(?:\s+again)?\s+(?:after|in)|try\s+again\s+in|available\s+in)"
+    r"\s+([0-9][0-9a-z\s,]{0,40})",
+    re.IGNORECASE,
+)
+_DURATION_PART_RE = re.compile(
+    r"(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])",
+    re.IGNORECASE,
+)
+_RETRY_AFTER_HEADER_RE = re.compile(r"retry[- ]after\s*[:=]\s*(\d+)\b", re.IGNORECASE)
+
+
+def parse_retry_after(text: str) -> float | None:
+    """Extract a cooldown duration in seconds from a quota/rate-limit error message
+    such as ``Resets in 44h18m`` or ``try again in 15 minutes``; ``None`` when absent."""
+    if not text:
+        return None
+    for match in _RETRY_PHRASE_RE.finditer(text):
+        phrase = match.group(1)
+        total = 0.0
+        matched = False
+        for qty, unit in _DURATION_PART_RE.findall(phrase):
+            matched = True
+            n = int(qty)
+            u = unit.lower()
+            if u.startswith("d"):
+                total += n * 86400
+            elif u.startswith("h"):
+                total += n * 3600
+            elif u.startswith("m"):
+                total += n * 60
+            elif u.startswith("s"):
+                total += n
+        if matched and total > 0:
+            return min(total, MAX_QUOTA_COOLDOWN_SECONDS)
+    header = _RETRY_AFTER_HEADER_RE.search(text)
+    if header:
+        secs = float(int(header.group(1)))
+        if secs > 0:
+            return min(secs, MAX_QUOTA_COOLDOWN_SECONDS)
+    return None
+
 
 def classify_failure(exit_code: int | None, stderr: str, error_text: str = "") -> str:
     """Classify a failed run as ``auth``, ``quota``, ``transient``, ``crash``, or ``other``.
@@ -600,9 +646,12 @@ class ExecRuntime:
     account: str | None = None
     """The person whose own agent account this runtime runs on; ``None`` for the
     service's. Set on a copy made for that person's tasks (``AgentRouter``)."""
+    service_account: str | None = None
+    """Which service account pool slot this copy runs on (e.g. ``default`` or
+    ``backup-1``); ``None`` on a person's own account."""
     account_home: Path | None = None
-    """That person's home folder for the CLI: what the container mounts as
-    ``home_paths`` instead of the service's own."""
+    """That account's home folder for the CLI: what the container mounts as
+    ``home_paths`` instead of the host's own."""
 
     def can_sign_in(self) -> bool:
         """Whether the dashboard can run this CLI's own sign-in."""
@@ -1020,6 +1069,8 @@ class ExecRuntime:
         else:
             env.pop("AM_RECORDS_TOKEN", None)
             env.pop("AM_RECORDS_SOCKET", None)
+        if self.container_sandbox is None and self.account_home is not None:
+            env["HOME"] = str(self.account_home)
         container: str | None = None
         if self.container_sandbox is not None:
             if self.container_sandbox.github_socket is not None:
@@ -1266,11 +1317,14 @@ class ExecRuntime:
         ok = exit_code == 0 and not state.is_error
         error = state.error
         kind = state.error_kind
+        retry_after: float | None = None
         if not ok:
             if error is None:
                 tail = stderr.strip()[-2000:]
                 error = f"exited with code {exit_code}" + (f": {tail}" if tail else "")
             kind = kind or classify_failure(exit_code, stderr, state.error or "")
+            if kind == "quota":
+                retry_after = parse_retry_after(f"{error or ''}\n{stderr}")
         yield self._final(
             task,
             files,
@@ -1279,6 +1333,7 @@ class ExecRuntime:
             ok=ok,
             error=error if not ok else None,
             kind=kind if not ok else None,
+            retry_after=retry_after,
         )
 
     # -- internals -----------------------------------------------------------------------
@@ -1342,6 +1397,7 @@ class ExecRuntime:
         ok: bool,
         error: str | None,
         kind: str | None,
+        retry_after: float | None = None,
     ) -> AgentEvent:
         text = (
             state.text
@@ -1362,6 +1418,7 @@ class ExecRuntime:
         result = AgentResult(
             runtime=self.name,
             account=self.account,
+            service_account=self.service_account,
             ok=ok,
             text=text,
             structured=structured,
@@ -1369,6 +1426,7 @@ class ExecRuntime:
             usage=state.usage,
             error=scrub(error) if error else None,
             error_kind=kind if not ok else None,  # type: ignore[arg-type]
+            retry_after_seconds=retry_after if not ok else None,
             transcript_path=str(files.transcript),
             duration_seconds=round(time.monotonic() - start, 3),
         )

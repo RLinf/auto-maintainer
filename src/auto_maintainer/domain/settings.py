@@ -47,6 +47,13 @@ SETTINGS_SCHEMA = 1
 
 SECRET_NAME = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 PROVIDER_ID = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
+ACCOUNT_ID = PROVIDER_ID
+DEFAULT_SERVICE_ACCOUNT = "default"
+SERVICE_ACCOUNT_PREFIX = "service:"
+AccountStrategy = Literal["priority", "sticky", "round_robin"]
+ACCOUNT_STRATEGIES: tuple[str, ...] = ("priority", "sticky", "round_robin")
+DEFAULT_MIN_QUOTA_REMAINING = 0.05
+"""Default reserve fraction (5%) left on a service account before switching to the next."""
 MACHINE_NAME = PROVIDER_ID
 SSH_DESTINATION = re.compile(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*$")
 """``user@host`` or a ``Host`` alias from the service user's SSH config. Never an
@@ -104,6 +111,69 @@ class GenericOutput(BaseModel):
     final_path: str | None = None
 
 
+def service_account_key(account_id: str | None) -> str | None:
+    """Encode a service pool account id for login/quota/signed-in keys.
+
+    ``None`` and ``"default"`` map to ``None`` (the host's default CLI account);
+    named backup accounts map to ``"service:<id>"`` so they never collide with a
+    person's GitHub login (which cannot contain ``:``).
+    """
+    if not account_id or account_id == DEFAULT_SERVICE_ACCOUNT:
+        return None
+    return f"{SERVICE_ACCOUNT_PREFIX}{account_id}"
+
+
+def parse_service_account_key(account: str | None) -> str | None:
+    """Decode ``account`` from a login/quota key back to a service account id.
+
+    Returns ``"default"`` for ``None``, ``<id>`` for ``"service:<id>"``, or
+    ``None`` when ``account`` belongs to a person rather than the service.
+    """
+    if account is None:
+        return DEFAULT_SERVICE_ACCOUNT
+    if account.startswith(SERVICE_ACCOUNT_PREFIX):
+        return account[len(SERVICE_ACCOUNT_PREFIX) :] or DEFAULT_SERVICE_ACCOUNT
+    return None
+
+
+def is_service_account_key(account: str | None) -> bool:
+    """Whether ``account`` refers to a service account (default or backup pool)."""
+    return parse_service_account_key(account) is not None
+
+
+class ServiceAccount(BaseModel):
+    """One account slot in a service agent's priority failover pool.
+
+    Stored in ``config/service.yaml`` without credentials: a CLI sign-in account
+    stores its OAuth files on the host only (``<data>/service-accounts/<agent>/<id>/home``),
+    while a provider-backed slot points at a provider in ``providers``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=48)
+    label: str = Field(default="", max_length=80)
+    enabled: bool = True
+    provider: str | None = None
+    """Optional model provider id; unset uses an isolated CLI sign-in (or the
+    runtime's own provider for ``default``)."""
+    model: str | None = None
+    quick_model: str | None = None
+    effort: str | None = None
+    min_remaining: float | None = Field(default=None, ge=0.0, lt=1.0)
+    """Reserve quota fraction override (0..1); unset inherits ``RuntimeConfig.account_min_remaining``."""
+
+    @field_validator("id")
+    @classmethod
+    def _id(cls, v: str) -> str:
+        v = v.strip()
+        if v != DEFAULT_SERVICE_ACCOUNT and not ACCOUNT_ID.match(v):
+            raise ValueError(
+                "account ids are lowercase words joined by hyphens, such as backup-1"
+            )
+        return v
+
+
 class RuntimeConfig(BaseModel):
     """One agent CLI as the service runs it."""
 
@@ -156,6 +226,58 @@ class RuntimeConfig(BaseModel):
     command: list[str] = Field(default_factory=list)
     """For the generic adapter: the command template."""
     output: GenericOutput = Field(default_factory=GenericOutput)
+    accounts: list[ServiceAccount] = Field(default_factory=list)
+    """Ordered priority pool of service accounts for this agent. When ``default`` is
+    omitted, the host's primary service account is implicitly first (priority #1)."""
+    account_strategy: AccountStrategy = "priority"
+    """How the pool chooses accounts: ``priority`` (strictly return to highest
+    priority once healthy), ``sticky`` (stay on the active account until exhausted
+    then advance), or ``round_robin`` (rotate per task across healthy accounts)."""
+    account_min_remaining: float = Field(
+        default=DEFAULT_MIN_QUOTA_REMAINING, ge=0.0, lt=1.0
+    )
+    """Default reserve quota fraction (default 0.05 = 5%) below which an account is
+    skipped in favor of the next account in the pool."""
+
+
+def effective_service_accounts(config: RuntimeConfig) -> list[ServiceAccount]:
+    """The complete ordered account pool for ``config``, always including the
+    host's ``default`` slot (implicitly #1 unless positioned explicitly)."""
+    has_default = any(a.id == DEFAULT_SERVICE_ACCOUNT for a in config.accounts)
+    out: list[ServiceAccount] = []
+    if not has_default:
+        out.append(
+            ServiceAccount(
+                id=DEFAULT_SERVICE_ACCOUNT,
+                label="",
+                enabled=True,
+                provider=config.provider,
+                model=config.model,
+                quick_model=config.quick_model,
+                effort=config.effort,
+            )
+        )
+    for acct in config.accounts:
+        if acct.id == DEFAULT_SERVICE_ACCOUNT:
+            out.append(
+                acct.model_copy(
+                    update={
+                        "provider": acct.provider
+                        if acct.provider is not None
+                        else config.provider,
+                        "model": acct.model if acct.model is not None else config.model,
+                        "quick_model": acct.quick_model
+                        if acct.quick_model is not None
+                        else config.quick_model,
+                        "effort": acct.effort
+                        if acct.effort is not None
+                        else config.effort,
+                    }
+                )
+            )
+        else:
+            out.append(acct)
+    return out
 
 
 DEFAULT_RUNTIMES: dict[str, RuntimeConfig] = {
@@ -308,6 +430,38 @@ class ProviderBinding:
 
     def spec(self, model_id: str | None) -> ModelSpec | None:
         return next((m for m in self.specs if m.id == model_id), None)
+
+
+@dataclass(frozen=True)
+class ResolvedServiceAccount:
+    """One slot of a runtime's service account pool, ready for ``AgentRouter``."""
+
+    id: str
+    label: str = ""
+    enabled: bool = True
+    provider: ProviderBinding | None = None
+    model: str | None = None
+    quick_model: str | None = None
+    effort: str | None = None
+    min_remaining: float = DEFAULT_MIN_QUOTA_REMAINING
+
+    @property
+    def is_default(self) -> bool:
+        return self.id == DEFAULT_SERVICE_ACCOUNT
+
+    @property
+    def login_account(self) -> str | None:
+        """The ``account`` argument passed to ``Service.signed_in`` / ``agent_quota``."""
+        return service_account_key(self.id)
+
+
+@dataclass(frozen=True)
+class ServiceAccountPool:
+    """Ordered service account pool for one runtime."""
+
+    accounts: tuple[ResolvedServiceAccount, ...] = ()
+    strategy: AccountStrategy = "priority"
+    min_remaining: float = DEFAULT_MIN_QUOTA_REMAINING
 
 
 # -- system ------------------------------------------------------------------------
@@ -765,6 +919,41 @@ def approve_command_problems(command: str) -> list[str]:
     return []
 
 
+def _provider_binding_problems(
+    prefix: str,
+    adapter: str,
+    provider_id: str,
+    model: str | None,
+    quick_model: str | None,
+    providers: Mapping[str, Provider],
+) -> list[str]:
+    """Validate that ``provider_id``, ``model``, and ``quick_model`` fit ``adapter``."""
+    problems: list[str] = []
+    provider = providers.get(provider_id)
+    if provider is None:
+        return [f"{prefix}.provider: there is no provider named {provider_id!r}"]
+    allowed = PROVIDER_PROTOCOLS.get(adapter, frozenset())
+    effective_model = model or (provider.model_ids[0] if provider.models else None)
+    if (
+        protocol_for(adapter, provider.protocol, provider.model(effective_model))
+        is None
+    ):
+        can = ", ".join(sorted(allowed)) or "no custom provider"
+        problems.append(
+            f"{prefix}: {adapter} cannot use a {provider.protocol} "
+            f"provider (it supports {can})"
+        )
+    if model is None and not provider.models:
+        problems.append(
+            f"{prefix}: name a model, or list models on provider {provider_id!r}"
+        )
+    if quick_model and provider.models and quick_model not in provider.model_ids:
+        problems.append(
+            f"{prefix}.quick_model: provider {provider_id!r} has no model {quick_model!r}"
+        )
+    return problems
+
+
 def check_settings(
     config: ServiceConfig,
     defaults: Mapping[str, Route],
@@ -799,38 +988,34 @@ def check_settings(
                 f"agents.{name}: this CLI has no bypass mode; for the generic "
                 "adapter, set bypass_args"
             )
-        if agent.provider is None:
-            continue
-        provider = config.providers.get(agent.provider)
-        if provider is None:
-            problems.append(
-                f"agents.{name}.provider: there is no provider named {agent.provider!r}"
+        if agent.provider is not None:
+            problems += _provider_binding_problems(
+                f"agents.{name}",
+                agent.adapter,
+                agent.provider,
+                agent.model,
+                agent.quick_model,
+                config.providers,
             )
-            continue
-        allowed = PROVIDER_PROTOCOLS.get(agent.adapter, frozenset())
-        model = agent.model or (provider.model_ids[0] if provider.models else None)
-        if (
-            protocol_for(agent.adapter, provider.protocol, provider.model(model))
-            is None
-        ):
-            can = ", ".join(sorted(allowed)) or "no custom provider"
-            problems.append(
-                f"agents.{name}: {agent.adapter} cannot use a {provider.protocol} "
-                f"provider (it supports {can})"
-            )
-        if agent.model is None and not provider.models:
-            problems.append(
-                f"agents.{name}: name a model, or list models on provider {agent.provider!r}"
-            )
-        if (
-            agent.quick_model
-            and provider.models
-            and agent.quick_model not in provider.model_ids
-        ):
-            problems.append(
-                f"agents.{name}.quick_model: provider {agent.provider!r} has no model "
-                f"{agent.quick_model!r}"
-            )
+        seen_accounts: set[str] = set()
+        for i, acct in enumerate(agent.accounts):
+            prefix = f"agents.{name}.accounts.{i} ({acct.id})"
+            if acct.id in seen_accounts:
+                problems.append(f"{prefix}: duplicate account id {acct.id!r}")
+            seen_accounts.add(acct.id)
+            if acct.effort is not None and acct.effort not in EFFORTS:
+                problems.append(
+                    f"{prefix}.effort: use one of {', '.join(EFFORTS)}, not {acct.effort!r}"
+                )
+            if acct.provider is not None:
+                problems += _provider_binding_problems(
+                    prefix,
+                    agent.adapter,
+                    acct.provider,
+                    acct.model or agent.model,
+                    acct.quick_model or agent.quick_model,
+                    config.providers,
+                )
     for name, machine in config.labs.items():
         problems += [f"labs.{name}: {p}" for p in machine_problems(name, machine)]
     if (

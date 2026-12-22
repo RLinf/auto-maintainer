@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -55,9 +56,11 @@ from ..domain.agents import (
     QUICK_TIMEOUT_SECONDS,
     AgentEvent,
     AgentEventType,
+    AgentQuota,
     AgentResult,
     AgentTask,
     RuntimeHealth,
+    quota_below_reserve,
 )
 from ..domain.clock import Clock, SystemClock
 from ..domain.ids import new_id
@@ -66,16 +69,22 @@ from ..domain.ports import (
     AgentRuntime,
     PersonalAgents,
     ProgressObserver,
+    ServiceAccountHomes,
 )
 from ..domain.profile import Route
 from ..domain.records import AgentRunRecord
 from ..domain.settings import (
+    DEFAULT_MIN_QUOTA_REMAINING,
+    DEFAULT_SERVICE_ACCOUNT,
     KEEPS_OWN_PRIMARY,
     Budget,
     ProviderBinding,
+    ResolvedServiceAccount,
+    ServiceAccountPool,
     protocol_for,
+    service_account_key,
 )
-from .exec import Inbox, Told
+from .exec import Inbox, Told, parse_retry_after
 from .sandbox import scrub
 from .structured import extract_json, repair_prompt, schema_instructions, validate
 
@@ -199,6 +208,7 @@ class AgentRouter:
         *,
         clock: Clock | None = None,
         budgets: Mapping[str, Budget] | None = None,
+        account_pools: Mapping[str, ServiceAccountPool] | None = None,
         usage_today: UsageToday | None = None,
         record_run: RecordRun | None = None,
         cooldown_seconds: float = 1800,
@@ -219,17 +229,25 @@ class AgentRouter:
         self.people: PersonalAgents | None = None
         """Each person's own agent accounts; a task someone asked for runs on theirs
         when they turned it on for that agent (``_account``)."""
+        self.service_accounts: ServiceAccountHomes | None = None
+        """Isolated host home directories for service backup CLI accounts."""
+        self.account_pools: dict[str, ServiceAccountPool] = dict(account_pools or {})
+        """Per-runtime ordered service account pools and selection strategies."""
         self.clock = clock or SystemClock()
         self.budgets = dict(budgets or {})
         self.usage_today = usage_today
         self.record_run = record_run
         self.cooldown = timedelta(seconds=cooldown_seconds)
         self.disabled = set(disabled)
-        self.signed_in_check: Callable[[str], Awaitable[bool | None]] | None = None
-        """Whether the service's own account of an agent is signed in
-        (``Service.signed_in``). An agent found not signed in that has no model
-        provider is not used, except for the tasks of a person who runs it on their
-        own account."""
+        self.signed_in_check: Callable[..., Awaitable[bool | None]] | None = None
+        """Whether a service account of an agent is signed in (``Service.signed_in``).
+        An account found not signed in that has no model provider is passed over."""
+        self.quota_check: Callable[[str, str | None], AgentQuota | None] | None = None
+        """Non-blocking cached quota reader (``Service.cached_quota``) for proactive
+        reserve-threshold checks."""
+        self.after_service_run: Callable[[str, str | None], None] | None = None
+        """Called after a service CLI account finishes a run so its quota cache
+        refreshes asynchronously."""
         self.person_limit: Callable[[str], Awaitable[str | None]] | None = None
         self.service_use: Callable[[str, str | None], Awaitable[ServiceUse]] | None = (
             None
@@ -245,7 +263,13 @@ class AgentRouter:
         and ``runs_on`` pass over them."""
         self.breakers: dict[str, BreakerState] = {}
         self.output_breakers: dict[tuple[str, str], BreakerState] = {}
-        """Breakers opened by invalid answers or timeouts, per runtime and task kind."""
+        """Breakers opened by invalid answers or timeouts, per runtime/account and task kind."""
+        self._sticky_account: dict[str, str] = {}
+        """Last succeeding service account id per runtime, for ``sticky`` strategy."""
+        self._rr_cursor: dict[str, int] = {}
+        """Next starting index per runtime, for ``round_robin`` strategy."""
+        self._session_accounts: dict[tuple[str, str], str] = {}
+        """Which service account id created each ``(runtime, session_id)``."""
         self.questions: AgentQuestions | None = None
         self.progress: ProgressObserver | None = None
         self.inbox = Inbox()
@@ -290,6 +314,29 @@ class AgentRouter:
             if hasattr(runtime, "questions"):
                 runtime.questions = questions  # type: ignore[attr-defined]
 
+    def service_breaker_key(self, name: str, account_id: str | None = None) -> str:
+        """Breaker key for a service account slot (``default`` stays ``name``)."""
+        login_acct = service_account_key(account_id)
+        return f"{name}@{login_acct}" if login_acct else name
+
+    def breaker_info(
+        self, name: str, account_id: str | None = None
+    ) -> BreakerState | None:
+        """Live open breaker for ``(name, account_id)``, or ``None`` if closed/expired."""
+        key = self.service_breaker_key(name, account_id)
+        breaker = self.breakers.get(key)
+        if breaker is None or breaker.open_until is None:
+            return None
+        if breaker.open_until <= self.clock.now():
+            breaker.open_until = None
+            breaker.invalid_streak = 0
+            return None
+        return breaker
+
+    def active_service_account(self, name: str) -> str | None:
+        """Last service account id that succeeded on ``name``, when known."""
+        return self._sticky_account.get(name)
+
     def reset_breakers(
         self, name: str | None = None, *, account: str | None = None
     ) -> None:
@@ -301,7 +348,7 @@ class AgentRouter:
             self.breakers.pop(key, None)
             for ob_key in [k for k in self.output_breakers if k[0] == key]:
                 self.output_breakers.pop(ob_key, None)
-            if account is None:
+            if account is None or account.lower().startswith("service:"):
                 self.signed_out.discard(name)
             return
         if account is not None:
@@ -311,9 +358,11 @@ class AgentRouter:
             for ob_key in [k for k in self.output_breakers if k[0].endswith(suffix)]:
                 self.output_breakers.pop(ob_key, None)
             return
-        for b_key in [k for k in self.breakers if "@" not in k]:
+        for b_key in [k for k in self.breakers if "@" not in k or "@service:" in k]:
             self.breakers.pop(b_key, None)
-        for ob_key in [k for k in self.output_breakers if "@" not in k[0]]:
+        for ob_key in [
+            k for k in self.output_breakers if "@" not in k[0] or "@service:" in k[0]
+        ]:
             self.output_breakers.pop(ob_key, None)
         self.signed_out.clear()
 
@@ -321,6 +370,7 @@ class AgentRouter:
         self,
         runtimes: Mapping[str, AgentRuntime],
         budgets: Mapping[str, Budget] | None = None,
+        account_pools: Mapping[str, ServiceAccountPool] | None = None,
     ) -> None:
         """Run on these runtimes from now on (new settings). Runs in progress finish on
         the runtime they started with; breakers of runtimes that changed are reset."""
@@ -328,13 +378,44 @@ class AgentRouter:
         self.runtimes = dict(runtimes)
         self.signed_out -= changed
         self.budgets = dict(budgets or {})
-        stale = changed | (set(self.breakers) - set(runtimes))
-        for name in stale:
-            self.breakers.pop(name, None)
+        if account_pools is not None:
+            old_pools = self.account_pools
+            self.account_pools = dict(account_pools)
+            for name, pool in self.account_pools.items():
+                if old_pools.get(name) != pool:
+                    changed.add(name)
+                    valid_ids = {s.id for s in pool.accounts}
+                    if self._sticky_account.get(name) not in valid_ids:
+                        self._sticky_account.pop(name, None)
+        stale_keys = {
+            k
+            for k in self.breakers
+            if (
+                ("@" not in k and (k in changed or k not in runtimes))
+                or (
+                    "@service:" in k
+                    and (
+                        k.split("@", 1)[0] in changed
+                        or k.split("@", 1)[0] not in runtimes
+                    )
+                )
+            )
+        }
+        for key in stale_keys:
+            self.breakers.pop(key, None)
         for ob_key in [
             k
             for k in self.output_breakers
-            if k[0] in changed or ("@" not in k[0] and k[0] not in runtimes)
+            if (
+                ("@" not in k[0] and (k[0] in changed or k[0] not in runtimes))
+                or (
+                    "@service:" in k[0]
+                    and (
+                        k[0].split("@", 1)[0] in changed
+                        or k[0].split("@", 1)[0] not in runtimes
+                    )
+                )
+            )
         ]:
             self.output_breakers.pop(ob_key, None)
         self._bind_inbox()
@@ -381,95 +462,131 @@ class AgentRouter:
                 if name in on_service
                 else whole
             )
-            reason = await self._unusable(name, str(task.kind), task)
-            if reason:
-                skipped.append(f"{name}: {reason}")
+            base_reason = self._runtime_unusable(name)
+            if base_reason:
+                skipped.append(f"{name}: {base_reason}")
                 continue
             runtime = self.runtimes[name]
-            model = (route.model or task.model) if name == route.primary else None
-            if (
-                model is None
-                and is_quick(task)
-                and not await self._on_own_account(runtime, task)
-            ):
-                # A person's own account runs their own choice of model.
-                model = getattr(runtime, "quick_model", None)
-            attempt = task.model_copy(
-                update={
-                    **self._with_service_code(task),
-                    "model": model,
-                    "resume_session": task.resume_session
+            own = await self._on_own_account(runtime, task)
+            if own:
+                reason = await self._own_unusable(name, runtime, str(task.kind), task)
+                if reason:
+                    skipped.append(f"{name}: {reason}")
+                    continue
+                model = (route.model or task.model) if name == route.primary else None
+                attempt = self._build_attempt(
+                    runtime,
+                    task,
+                    route,
+                    model=model,
+                    resume_session=task.resume_session
                     if name == route.primary
                     else None,
-                    # An agent's own reasoning level wins over the route's, as its
-                    # own permission mode does.
-                    "effort": "low"
-                    if task.budget == "quick"
-                    else getattr(runtime, "effort", None)
-                    or route.effort
-                    or task.effort,
-                    "timeout_seconds": min(route.timeout_seconds, QUICK_TIMEOUT_SECONDS)
-                    if task.budget == "quick"
-                    else max(route.timeout_seconds, task.min_timeout_seconds or 0),
-                    "question_timeout_seconds": route.question_timeout_seconds,
-                    "permissions": effective_permissions(route, runtime, task),
-                }
-            )
-            result = await self._run_structured(runtime, attempt, schema, output_model)
-            if result.ok:
-                return result
-            if (
-                attempt.resume_session
-                and attempt.fresh_prompt
-                and result.error_kind not in ("timeout", "quota", "limit", "auth")
-            ):
-                # The CLI could not take the session up: the same agent, afresh.
-                fresh = attempt.model_copy(
-                    update={
-                        "prompt": attempt.fresh_prompt,
-                        "resume_session": None,
-                        "id": f"{task.id}-fresh",
-                    }
+                    effort=getattr(runtime, "effort", None),
                 )
-                result = await self._run_structured(
-                    runtime, fresh, schema, output_model
+                bkey = f"{runtime.name}@{str(task.requested_by).lower()}"
+                result = await self._run_attempt_with_fresh_retry(
+                    runtime, attempt, schema, output_model, bkey, None
                 )
                 if result.ok:
                     return result
-            last = result
-            if result.error_kind in ("crash", "invalid_output", "timeout"):
-                bkey = await self._breaker_key(runtime, attempt)
-                has_other = await self._has_other_usable(name, names, whole, on_service)
-                # A service-wide breaker must not open (or skip the short crash
-                # cool-down) solely because this requester has a personal fallback:
-                # other users and scheduled jobs only have the service's runtimes.
-                can_open = (
-                    has_other
-                    if bkey != name or not whole.requested_by
-                    else await self._has_other_usable(
-                        name, route_names, whole, on_service, service_only=True
-                    )
+                last = result
+                if await self._handle_post_failure(
+                    result,
+                    bkey,
+                    name,
+                    names,
+                    route_names,
+                    whole,
+                    on_service,
+                    attempt,
+                    output_model,
+                    own=True,
+                ):
+                    return result
+                continue
+
+            # Service account pool execution (ordered by priority / sticky / round_robin).
+            limit_reason = await self._service_common_unusable(name, task)
+            if limit_reason:
+                skipped.append(f"{name}: {limit_reason}")
+                continue
+            pool = self._pool_for(name, runtime)
+            ordered = self._ordered_slots(name, pool, task.resume_session)
+            if not ordered:
+                skipped.append(f"{name}: no enabled service accounts")
+                continue
+            multi = len(pool.accounts) > 1 or any(
+                not s.is_default for s in pool.accounts
+            )
+            session_owner = (
+                self._session_accounts.get((name, task.resume_session))
+                if task.resume_session
+                else None
+            )
+            tried_any_slot = False
+            for idx, slot in enumerate(ordered):
+                model = (route.model or task.model) if name == route.primary else None
+                if model is None and is_quick(task):
+                    model = slot.quick_model or getattr(runtime, "quick_model", None)
+                slot_reason = await self._slot_unusable(
+                    name, runtime, slot, str(task.kind), task, model=model
                 )
-                if result.error_kind == "crash" and not can_open:
-                    breaker = self.breakers.get(bkey)
-                    if breaker is not None and breaker.reason == "crash":
-                        breaker.open_until = self.clock.now() + min(
-                            self.cooldown, SOLE_CRASH_COOLDOWN
-                        )
-                elif result.error_kind == "invalid_output":
-                    if can_open:
-                        self._record_invalid_output(
-                            bkey,
-                            str(attempt.kind),
-                            streak=2 if output_model is not None else 1,
-                        )
-                    if not has_other:
-                        return result
-                elif result.error_kind == "timeout":
-                    if can_open:
-                        self._open_timeout_breaker(bkey, str(attempt.kind))
-                    if not has_other or attempt.lab_session:
-                        return result
+                if slot_reason:
+                    label = f"{name}/{slot.id}" if multi else name
+                    skipped.append(f"{label}: {slot_reason}")
+                    continue
+                slot_rt = self._apply_service_slot(runtime, slot)
+                can_resume = (
+                    name == route.primary
+                    and bool(task.resume_session)
+                    and not tried_any_slot
+                    and (session_owner is None or session_owner == slot.id)
+                )
+                slot_task = task
+                if task.resume_session and not can_resume and task.fresh_prompt:
+                    slot_task = task.model_copy(
+                        update={"prompt": task.fresh_prompt, "resume_session": None}
+                    )
+                attempt = self._build_attempt(
+                    slot_rt,
+                    slot_task,
+                    route,
+                    model=model,
+                    resume_session=task.resume_session if can_resume else None,
+                    effort=slot.effort or getattr(slot_rt, "effort", None),
+                )
+                bkey = self.service_breaker_key(name, slot.id)
+                tried_any_slot = True
+                result = await self._run_attempt_with_fresh_retry(
+                    slot_rt, attempt, schema, output_model, bkey, slot
+                )
+                if self.after_service_run is not None and slot.provider is None:
+                    self.after_service_run(name, slot.login_account)
+                if result.ok:
+                    self._record_slot_success(name, pool, slot, result.session)
+                    return result
+                last = result
+                if result.error_kind == "limit":
+                    return result
+                remaining_slots = ordered[idx + 1 :]
+                has_other_slot = await self._has_other_usable_slot(
+                    name, runtime, remaining_slots, str(task.kind), task, route
+                )
+                if await self._handle_post_failure(
+                    result,
+                    bkey,
+                    name,
+                    names,
+                    route_names,
+                    whole,
+                    on_service,
+                    attempt,
+                    output_model,
+                    own=False,
+                    has_other_slot=has_other_slot,
+                ):
+                    return result
         if last is not None:
             return last
         limits = {s.split(": ", 1)[1] for s in skipped if ": token limit: " in s}
@@ -586,14 +703,47 @@ class AgentRouter:
             notes = []
             if name in self.disabled:
                 notes.append("disabled")
-            breaker = self.breakers.get(name)
-            if breaker and breaker.open_until and breaker.open_until > self.clock.now():
-                notes.append(
-                    f"circuit open until {breaker.open_until.isoformat()} ({breaker.reason})"
-                )
-            for (runtime, kind), held in self.output_breakers.items():
+            pool = self.account_pools.get(name)
+            enabled_slots = (
+                [s for s in pool.accounts if s.enabled]
+                if pool is not None and pool.accounts
+                else []
+            )
+            if len(enabled_slots) > 1 or (
+                enabled_slots and not enabled_slots[0].is_default
+            ):
+                open_slots = [
+                    (s, b)
+                    for s in enabled_slots
+                    if (b := self.breaker_info(name, s.id)) is not None
+                ]
+                if open_slots and len(open_slots) == len(enabled_slots):
+                    soonest = min(
+                        (b.open_until for _, b in open_slots if b.open_until),
+                        default=None,
+                    )
+                    reasons = sorted({b.reason for _, b in open_slots if b.reason})
+                    if soonest is not None:
+                        notes.append(
+                            f"circuit open until {soonest.isoformat()} ({', '.join(reasons) or 'pool exhausted'})"
+                        )
+                elif open_slots:
+                    notes.append(
+                        f"{len(open_slots)}/{len(enabled_slots)} service accounts cooling down"
+                    )
+            else:
+                breaker = self.breakers.get(name)
                 if (
-                    runtime == name
+                    breaker
+                    and breaker.open_until
+                    and breaker.open_until > self.clock.now()
+                ):
+                    notes.append(
+                        f"circuit open until {breaker.open_until.isoformat()} ({breaker.reason})"
+                    )
+            for (runtime_key, kind), held in self.output_breakers.items():
+                if (
+                    runtime_key == name
                     and held.open_until
                     and held.open_until > self.clock.now()
                 ):
@@ -652,9 +802,248 @@ class AgentRouter:
             return f"{runtime.name}@{str(task.requested_by).lower()}"
         return runtime.name
 
-    async def _unusable(
-        self, name: str, kind: str = "", task: AgentTask | None = None
-    ) -> str | None:
+    def _pool_for(self, name: str, runtime: AgentRuntime) -> ServiceAccountPool:
+        pool = self.account_pools.get(name)
+        if pool is not None and pool.accounts:
+            return pool
+        return ServiceAccountPool(
+            accounts=(
+                ResolvedServiceAccount(
+                    id=DEFAULT_SERVICE_ACCOUNT,
+                    enabled=True,
+                    provider=getattr(runtime, "provider", None),
+                    model=getattr(runtime, "model", None),
+                    quick_model=getattr(runtime, "quick_model", None),
+                    effort=getattr(runtime, "effort", None),
+                    min_remaining=DEFAULT_MIN_QUOTA_REMAINING,
+                ),
+            ),
+            strategy="priority",
+            min_remaining=DEFAULT_MIN_QUOTA_REMAINING,
+        )
+
+    def _ordered_slots(
+        self,
+        name: str,
+        pool: ServiceAccountPool,
+        resume_session: str | None = None,
+    ) -> list[ResolvedServiceAccount]:
+        """Order enabled pool slots according to ``pool.strategy`` and session affinity."""
+        slots = [s for s in pool.accounts if s.enabled]
+        if len(slots) <= 1:
+            return slots
+        ordered = list(slots)
+        if pool.strategy == "sticky":
+            active = self._sticky_account.get(name)
+            if active is not None:
+                ids = [s.id for s in ordered]
+                if active in ids:
+                    idx = ids.index(active)
+                    ordered = ordered[idx:] + ordered[:idx]
+        elif pool.strategy == "round_robin":
+            start = self._rr_cursor.get(name, 0) % len(ordered)
+            ordered = ordered[start:] + ordered[:start]
+        if resume_session:
+            owner = self._session_accounts.get((name, resume_session))
+            if owner is not None:
+                ids = [s.id for s in ordered]
+                if owner in ids:
+                    idx = ids.index(owner)
+                    if idx != 0:
+                        ordered.insert(0, ordered.pop(idx))
+        return ordered
+
+    def _record_slot_success(
+        self,
+        name: str,
+        pool: ServiceAccountPool,
+        slot: ResolvedServiceAccount,
+        session: str | None,
+    ) -> None:
+        self._sticky_account[name] = slot.id
+        enabled = [s.id for s in pool.accounts if s.enabled]
+        if slot.id in enabled and enabled:
+            self._rr_cursor[name] = (enabled.index(slot.id) + 1) % len(enabled)
+        if session:
+            if len(self._session_accounts) >= 2000:
+                self._session_accounts.pop(next(iter(self._session_accounts)))
+            self._session_accounts[(name, session)] = slot.id
+
+    def _apply_service_slot(
+        self, runtime: AgentRuntime, slot: ResolvedServiceAccount
+    ) -> AgentRuntime:
+        """Return a runtime copy configured for service account ``slot``."""
+        if (
+            slot.is_default
+            and getattr(runtime, "provider", None) == slot.provider
+            and getattr(runtime, "model", None) == slot.model
+            and getattr(runtime, "quick_model", None) == slot.quick_model
+            and getattr(runtime, "effort", None) == slot.effort
+            and not hasattr(runtime, "service_account")
+        ):
+            return runtime
+        slot_rt = copy.copy(runtime)
+        if hasattr(slot_rt, "account"):
+            slot_rt.account = None  # type: ignore[attr-defined]
+        if hasattr(slot_rt, "service_account"):
+            slot_rt.service_account = slot.id  # type: ignore[attr-defined]
+        if hasattr(slot_rt, "provider"):
+            slot_rt.provider = slot.provider  # type: ignore[attr-defined]
+        if hasattr(slot_rt, "account_home"):
+            if slot.is_default:
+                slot_rt.account_home = None  # type: ignore[attr-defined]
+            elif self.service_accounts is not None:
+                slot_rt.account_home = self.service_accounts.home(  # type: ignore[attr-defined]
+                    runtime.name, slot.id
+                )
+        if hasattr(slot_rt, "model"):
+            slot_rt.model = slot.model  # type: ignore[attr-defined]
+        if hasattr(slot_rt, "quick_model"):
+            slot_rt.quick_model = slot.quick_model  # type: ignore[attr-defined]
+        if hasattr(slot_rt, "effort"):
+            slot_rt.effort = slot.effort  # type: ignore[attr-defined]
+        return slot_rt
+
+    def _build_attempt(
+        self,
+        runtime: AgentRuntime,
+        task: AgentTask,
+        route: Route,
+        *,
+        model: str | None,
+        resume_session: str | None,
+        effort: str | None,
+    ) -> AgentTask:
+        return task.model_copy(
+            update={
+                **self._with_service_code(task),
+                "model": model,
+                "resume_session": resume_session,
+                # An agent's own reasoning level wins over the route's, as its
+                # own permission mode does.
+                "effort": "low"
+                if task.budget == "quick"
+                else effort or route.effort or task.effort,
+                "timeout_seconds": min(route.timeout_seconds, QUICK_TIMEOUT_SECONDS)
+                if task.budget == "quick"
+                else max(route.timeout_seconds, task.min_timeout_seconds or 0),
+                "question_timeout_seconds": route.question_timeout_seconds,
+                "permissions": effective_permissions(route, runtime, task),
+            }
+        )
+
+    async def _run_attempt_with_fresh_retry(
+        self,
+        runtime: AgentRuntime,
+        attempt: AgentTask,
+        schema: dict | None,
+        output_model: type[BaseModel] | None,
+        bkey: str,
+        slot: ResolvedServiceAccount | None,
+    ) -> AgentResult:
+        result = await self._run_structured(
+            runtime, attempt, schema, output_model, breaker_key=bkey, service_slot=slot
+        )
+        if result.ok:
+            return result
+        if (
+            attempt.resume_session
+            and attempt.fresh_prompt
+            and result.error_kind not in ("timeout", "quota", "limit", "auth")
+        ):
+            # The CLI could not take the session up: the same agent/account, afresh.
+            fresh = attempt.model_copy(
+                update={
+                    "prompt": attempt.fresh_prompt,
+                    "resume_session": None,
+                    "id": f"{attempt.id}-fresh",
+                }
+            )
+            result = await self._run_structured(
+                runtime,
+                fresh,
+                schema,
+                output_model,
+                breaker_key=bkey,
+                service_slot=slot,
+            )
+        return result
+
+    async def _handle_post_failure(
+        self,
+        result: AgentResult,
+        bkey: str,
+        name: str,
+        names: list[str],
+        route_names: list[str],
+        whole: AgentTask,
+        on_service: set[str],
+        attempt: AgentTask,
+        output_model: type[BaseModel] | None,
+        *,
+        own: bool,
+        has_other_slot: bool = False,
+    ) -> bool:
+        """Apply post-failure breaker policies and return ``True`` when the router
+        should stop immediately with ``result`` instead of trying more options."""
+        if result.error_kind not in ("crash", "invalid_output", "timeout"):
+            return False
+        has_other = has_other_slot or await self._has_other_usable(
+            name, names, whole, on_service
+        )
+        # A service-wide breaker must not open (or skip the short crash
+        # cool-down) solely because this requester has a personal fallback:
+        # other users and scheduled jobs only have the service's runtimes.
+        can_open = (
+            has_other
+            if own or not whole.requested_by
+            else (
+                has_other_slot
+                or await self._has_other_usable(
+                    name, route_names, whole, on_service, service_only=True
+                )
+            )
+        )
+        if result.error_kind == "crash" and not can_open:
+            breaker = self.breakers.get(bkey)
+            if breaker is not None and breaker.reason == "crash":
+                breaker.open_until = self.clock.now() + min(
+                    self.cooldown, SOLE_CRASH_COOLDOWN
+                )
+        elif result.error_kind == "invalid_output":
+            if can_open:
+                self._record_invalid_output(
+                    bkey,
+                    str(attempt.kind),
+                    streak=2 if output_model is not None else 1,
+                )
+            if not has_other:
+                return True
+        elif result.error_kind == "timeout":
+            if can_open:
+                self._open_timeout_breaker(bkey, str(attempt.kind))
+            if not has_other or attempt.lab_session:
+                return True
+        return False
+
+    async def _check_signed_in(
+        self, name: str, login_account: str | None
+    ) -> bool | None:
+        if self.signed_in_check is None:
+            return None
+        if login_account is None:
+            return await self.signed_in_check(name)
+        try:
+            params = inspect.signature(self.signed_in_check).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if len(params) >= 2 or any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()
+        ):
+            return await self.signed_in_check(name, login_account)
+        return None
+
+    def _runtime_unusable(self, name: str) -> str | None:
         if name not in self.runtimes:
             return "not configured"
         if name in self.disabled:
@@ -663,18 +1052,12 @@ class AgentRouter:
         installed = getattr(runtime, "installed", None)
         if callable(installed) and not installed():
             return "not installed on this host"
-        key = await self._breaker_key(runtime, task)
-        own = key != name
-        if (
-            self.signed_in_check is not None
-            and getattr(runtime, "provider", None) is None
-        ):
-            if await self.signed_in_check(name) is False:
-                self.signed_out.add(name)
-                if not own:
-                    return "not signed in, and it has no model provider"
-            else:
-                self.signed_out.discard(name)
+        return None
+
+    async def _own_unusable(
+        self, name: str, runtime: AgentRuntime, kind: str, task: AgentTask
+    ) -> str | None:
+        key = f"{runtime.name}@{str(task.requested_by).lower()}"
         for breaker in (
             self.breakers.get(key),
             self.output_breakers.get((key, kind)),
@@ -684,15 +1067,16 @@ class AgentRouter:
                     return f"circuit open ({breaker.reason})"
                 breaker.open_until = None
                 breaker.invalid_streak = 0
-        if not own and task is not None and task.requested_by and self.service_use:
-            reason = await self._not_theirs(name, runtime, task)
-            if reason:
-                return reason
-        if not own and task is not None and task.requested_by and self.person_limit:
+        return None
+
+    async def _service_common_unusable(
+        self, name: str, task: AgentTask | None
+    ) -> str | None:
+        if task is not None and task.requested_by and self.person_limit:
             reason = await self.person_limit(str(task.requested_by))
             if reason:
                 return reason
-        budget = None if own else self.budgets.get(name)
+        budget = self.budgets.get(name)
         if (
             budget
             and (budget.daily_runs is not None or budget.daily_usd is not None)
@@ -705,19 +1089,70 @@ class AgentRouter:
                 return f"daily budget of ${budget.daily_usd:.2f} used"
         return None
 
-    async def _not_theirs(
-        self, name: str, runtime: AgentRuntime, task: AgentTask
+    async def _slot_unusable(
+        self,
+        name: str,
+        runtime: AgentRuntime,
+        slot: ResolvedServiceAccount,
+        kind: str,
+        task: AgentTask | None,
+        *,
+        model: str | None = None,
     ) -> str | None:
-        """Why the service's own ``runtime`` is not for ``task``'s requester: its
-        model API or its agent account is the service's, and their role does not let
-        them use it (design 2.7); ``None`` when it is theirs to use."""
+        if not slot.enabled:
+            return "disabled"
+        if (
+            not slot.is_default
+            and slot.provider is None
+            and self.service_accounts is None
+            and hasattr(runtime, "account_home")
+        ):
+            return "backup account storage unavailable"
+        if slot.provider is None and self.signed_in_check is not None:
+            signed = await self._check_signed_in(name, slot.login_account)
+            if signed is False:
+                if slot.is_default and not any(
+                    s.enabled and not s.is_default
+                    for s in self._pool_for(name, runtime).accounts
+                ):
+                    self.signed_out.add(name)
+                return "not signed in, and it has no model provider"
+            if signed is not False and slot.is_default:
+                self.signed_out.discard(name)
+        bkey = self.service_breaker_key(name, slot.id)
+        for breaker in (
+            self.breakers.get(bkey),
+            self.output_breakers.get((bkey, kind)),
+        ):
+            if breaker and breaker.open_until:
+                if breaker.open_until > self.clock.now():
+                    return f"circuit open ({breaker.reason})"
+                breaker.open_until = None
+                breaker.invalid_streak = 0
+        if slot.provider is None and self.quota_check is not None:
+            quota = self.quota_check(name, slot.login_account)
+            effective_model = model or slot.model
+            low = quota_below_reserve(
+                quota, slot.min_remaining, self.clock.now(), model=effective_model
+            )
+            if low is not None:
+                return low
+        if task is not None and task.requested_by and self.service_use:
+            reason = await self._not_theirs_slot(name, slot, task)
+            if reason:
+                return reason
+        return None
+
+    async def _not_theirs_slot(
+        self, name: str, slot: ResolvedServiceAccount, task: AgentTask
+    ) -> str | None:
         assert self.service_use is not None and task.requested_by
         who = str(task.requested_by)
         try:
             use = await self.service_use(who, task.repo)
         except Exception as exc:  # unknown is not allowed: the forge may be down
             return f"whether {who} may use the service's agents is unknown ({exc})"
-        if getattr(runtime, "provider", None) is not None:
+        if slot.provider is not None:
             if not use.models:
                 return (
                     f"it runs on the service's model API, which {who} may not use: "
@@ -732,12 +1167,59 @@ class AgentRouter:
             return f"not among the service's agents {who} may use"
         return None
 
+    async def _has_other_usable_slot(
+        self,
+        name: str,
+        runtime: AgentRuntime,
+        remaining: list[ResolvedServiceAccount],
+        kind: str,
+        task: AgentTask,
+        route: Route,
+    ) -> bool:
+        for slot in remaining:
+            model = (route.model or task.model) if name == route.primary else None
+            if model is None and is_quick(task):
+                model = slot.quick_model or getattr(runtime, "quick_model", None)
+            if (
+                await self._slot_unusable(name, runtime, slot, kind, task, model=model)
+                is None
+            ):
+                return True
+        return False
+
+    async def _unusable(
+        self, name: str, kind: str = "", task: AgentTask | None = None
+    ) -> str | None:
+        base = self._runtime_unusable(name)
+        if base:
+            return base
+        runtime = self.runtimes[name]
+        if task is not None and await self._on_own_account(runtime, task):
+            return await self._own_unusable(name, runtime, kind, task)
+        common = await self._service_common_unusable(name, task)
+        if common:
+            return common
+        pool = self._pool_for(name, runtime)
+        enabled = [s for s in pool.accounts if s.enabled]
+        if not enabled:
+            return "no enabled service accounts"
+        reasons: list[str] = []
+        for slot in enabled:
+            reason = await self._slot_unusable(name, runtime, slot, kind, task)
+            if reason is None:
+                return None
+            reasons.append(reason)
+        return reasons[0] if reasons else "no usable service accounts"
+
     async def _run_structured(
         self,
         runtime: AgentRuntime,
         task: AgentTask,
         schema: dict | None,
         output_model: type[BaseModel] | None,
+        *,
+        breaker_key: str | None = None,
+        service_slot: ResolvedServiceAccount | None = None,
     ) -> AgentResult:
         caps = runtime.capabilities()
         base_prompt = task.prompt
@@ -752,8 +1234,8 @@ class AgentRouter:
                 )
             task = task.model_copy(update=updates)
         task = task.model_copy(update={"output_schema": schema})
-        key = await self._breaker_key(runtime, task)
-        result = await self._attempt(runtime, task)
+        key = breaker_key or await self._breaker_key(runtime, task)
+        result = await self._attempt(runtime, task, service_slot=service_slot)
         if not result.ok and result.error_kind != "invalid_output":
             self._failed(key, result)
             return result
@@ -790,7 +1272,7 @@ class AgentRouter:
                 }
             )
         repair = repair.model_copy(update={"id": f"{task.id}-repair"})
-        second = await self._attempt(runtime, repair)
+        second = await self._attempt(runtime, repair, service_slot=service_slot)
         if not second.ok and second.error_kind != "invalid_output":
             self._failed(key, second)
             return second
@@ -933,7 +1415,13 @@ class AgentRouter:
             mine.provider = None  # type: ignore[attr-defined]
         return mine, task
 
-    async def _attempt(self, runtime: AgentRuntime, task: AgentTask) -> AgentResult:
+    async def _attempt(
+        self,
+        runtime: AgentRuntime,
+        task: AgentTask,
+        *,
+        service_slot: ResolvedServiceAccount | None = None,
+    ) -> AgentResult:
         runtime, task = await self._account(runtime, task)
         result: AgentResult | None = None
         await self._report(task, runtime.name, AgentEvent(type=AgentEventType.STARTED))
@@ -957,6 +1445,12 @@ class AgentRouter:
                 error="runtime ended without a result",
                 error_kind="crash",
             )
+        if (
+            result.account is None
+            and service_slot is not None
+            and result.service_account is None
+        ):
+            result = result.model_copy(update={"service_account": service_slot.id})
         await self._report(
             task,
             runtime.name,
@@ -989,6 +1483,7 @@ class AgentRouter:
                     duration_seconds=result.duration_seconds,
                     requested_by=task.requested_by,
                     account=result.account,
+                    service_account=result.service_account,
                     created_at=self.clock.now(),
                 )
             )
@@ -1038,5 +1533,12 @@ class AgentRouter:
     def _failed(self, name: str, result: AgentResult) -> None:
         if result.error_kind in _BREAKING_KINDS:
             breaker = self.breakers.setdefault(name, BreakerState())
-            breaker.open_until = self.clock.now() + self.cooldown
+            cooldown = self.cooldown
+            if result.error_kind == "quota":
+                retry_secs = result.retry_after_seconds or parse_retry_after(
+                    result.error or ""
+                )
+                if retry_secs is not None and retry_secs > 0:
+                    cooldown = timedelta(seconds=retry_secs)
+            breaker.open_until = self.clock.now() + cooldown
             breaker.reason = str(result.error_kind)

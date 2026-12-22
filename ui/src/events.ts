@@ -30,7 +30,7 @@ const INVALIDATES: Record<string, string[][]> = {
   "priority.overridden": [["prs"], ["pr"]],
   "repo.added": [["repos"]],
   "code.changed": [["service"]],
-  "service.changed": [["agents"], ["agents-usage"], ["service-sign-ins"], ["my-agents"], ["settings"]],
+  "service.changed": [["agents"], ["agents-usage"], ["service-sign-ins"], ["service-accounts-status"], ["my-agents"], ["settings"]],
   "question.asked": [["questions"], ["me"]],
   "question.answered": [["questions"], ["me"], ["audit"], ["job"], ["work"]],
   // An agent's steps: only the views of that one job follow at once (``refreshJob``);

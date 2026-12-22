@@ -864,6 +864,18 @@ class PersonalAgents(Protocol):
     async def all_machines(self) -> dict[str, LabMachine]: ...
 
 
+class ServiceAccountHomes(Protocol):
+    """Isolated CLI home folders on the host for service backup accounts
+    (``store/service_accounts.py``): never synced to the memory repository."""
+
+    def home(self, agent: str, account_id: str) -> Path: ...
+    async def sign_out(
+        self, agent: str, account_id: str, paths: tuple[str, ...]
+    ) -> None: ...
+    async def delete(self, agent: str, account_id: str) -> None: ...
+    def all_homes(self) -> list[Path]: ...
+
+
 class ScopeGrant(Protocol):
     """Adding scopes to the service's forge sign-in: a device flow its account
     approves on the forge (``forges/github/auth.py:ScopeRequest``)."""

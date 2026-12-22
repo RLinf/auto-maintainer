@@ -1917,6 +1917,10 @@ export interface AgentRun {
   duration_seconds: number;
   /** The person whose request the run worked for; null for the service's own work. */
   requested_by?: string | null;
+  /** Personal account login when run on a user's own account; null for service runs. */
+  account?: string | null;
+  /** Service account pool id that ran it (e.g. "default" or "backup-1"). */
+  service_account?: string | null;
   created_at: string;
 }
 
@@ -2006,11 +2010,60 @@ export interface AgentQuota {
   note: string;
 }
 
+export type AccountStrategy = "priority" | "sticky" | "round_robin";
+
+export interface ServiceAccountBreaker {
+  open_until: string;
+  reason: string;
+}
+
+export interface ServiceAccountSlot {
+  id: string;
+  priority: number;
+  label: string;
+  enabled: boolean;
+  is_default: boolean;
+  provider: string | null;
+  model: string | null;
+  quick_model: string | null;
+  effort: string | null;
+  min_remaining: number | null;
+  effective_min_remaining: number;
+  active: boolean;
+  breaker: ServiceAccountBreaker | null;
+}
+
+export interface ServiceAccountStatus {
+  signed_in: boolean | null;
+  quota: AgentQuota | null;
+  breaker: ServiceAccountBreaker | null;
+  active: boolean;
+  below_reserve: string | null;
+  login: AgentLogin | null;
+}
+
+export interface AgentUsageAccount extends UsageRow {
+  id: string;
+  priority: number;
+  label: string;
+  enabled: boolean;
+  is_default: boolean;
+  provider: string | null;
+  active: boolean;
+  min_remaining: number;
+  below_reserve: string | null;
+  breaker: ServiceAccountBreaker | null;
+  quota: AgentQuota | null;
+}
+
 export interface AgentUsageRow extends UsageRow {
   name: string;
   ready: boolean;
   /** What the CLI's own /usage says is left; null when it cannot report it. */
   quota: AgentQuota | null;
+  /** Per-account breakdown when the agent has a service account pool. */
+  accounts?: AgentUsageAccount[];
+  account_strategy?: AccountStrategy;
 }
 
 export interface AgentsUsage {
@@ -2195,6 +2248,11 @@ export interface SettingsAgent {
   sign_in_options: SignInOption[];
   /** Cached or known models and reasoning levels for this CLI, before a live probe finishes. */
   choices?: AgentChoices | null;
+  /** Ordered service account pool slots (priority #1 first). */
+  accounts?: ServiceAccountSlot[];
+  account_strategy?: AccountStrategy;
+  account_min_remaining?: number;
+  pool_supported?: boolean;
 }
 
 export interface SignInOption {

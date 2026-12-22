@@ -758,7 +758,8 @@ class AcpConversation(Conversation):
             )
             error_kind: str | None = None
             if error is None:
-                sentinel = _sentinel_error(self.last_message)
+                out_tokens = (usage_payload or {}).get("output_tokens", 0)
+                sentinel = _sentinel_error(self.last_message, output_tokens=out_tokens)
                 if sentinel is not None:
                     error = sentinel
                     error_kind = classify_failure(None, "", sentinel)
@@ -983,18 +984,34 @@ def _is_background_tool(update: dict[str, Any]) -> bool:
 
 _SENTINEL_ERROR_RE = re.compile(
     r"^\s*⚠\s*(?:agent executor error|NOT_FOUND\s*\(code\s*404\)|INTERNAL\s*\(code\s*500\)|"
-    r"UNAVAILABLE\s*\(code\s*503\)|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|CORTEX_STEP_STATUS_)",
+    r"UNAVAILABLE\s*\(code\s*503\)|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|CORTEX_STEP_STATUS_|"
+    r".*?(?:quota|rate.?limit|usage limit|limit reached|too many requests|credit balance|"
+    r"not logged in|authentication required|unauthori[sz]ed|token (?:has )?expired))",
+    re.IGNORECASE,
+)
+_BARE_QUOTA_BANNER_RE = re.compile(
+    r"^(?:(?:individual\s+)?(?:quota|usage limit|rate.?limit)\s+(?:reached|exceeded)|"
+    r"please upgrade your subscription|authentication required\b)",
     re.IGNORECASE,
 )
 
 
-def _sentinel_error(text: str) -> str | None:
+def _sentinel_error(text: str, *, output_tokens: int = 0) -> str | None:
     """Detect CLI/backend fatal error banners that an ACP agent emits as plain
     text alongside ``stopReason: end_turn`` (such as Antigravity's
-    ``⚠ agent executor error: ...`` or ``⚠ NOT_FOUND (code 404): ...``)."""
+    ``⚠ agent executor error: ...``, ``⚠ NOT_FOUND (code 404): ...``, or
+    ``⚠ Individual quota reached. ... Resets in 44h18m``)."""
     stripped = text.strip()
-    if stripped and len(stripped) <= 1000 and _SENTINEL_ERROR_RE.match(stripped):
+    if not stripped or len(stripped) > 1000:
+        return None
+    if _SENTINEL_ERROR_RE.match(stripped):
         return stripped.lstrip("⚠").strip()
+    if (
+        output_tokens == 0
+        and len(stripped) <= 300
+        and _BARE_QUOTA_BANNER_RE.match(stripped)
+    ):
+        return stripped
     return None
 
 

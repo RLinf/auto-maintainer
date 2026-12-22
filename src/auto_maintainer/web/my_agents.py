@@ -38,9 +38,23 @@ from pydantic import BaseModel, Field
 
 from ..domain.access import Grant
 from ..domain.agent_options import option_problems, options_of, set_options
-from ..domain.agents import AgentLogin, PersonalAgent, PersonalDefault
+from ..domain.agents import (
+    AgentLogin,
+    PersonalAgent,
+    PersonalDefault,
+    quota_below_reserve,
+)
+from ..domain.events import EventKind
 from ..domain.ports import PersonalAgents
-from ..domain.settings import PROVIDER_PROTOCOLS, REASONING_LEVELS, protocol_for
+from ..domain.settings import (
+    DEFAULT_SERVICE_ACCOUNT,
+    PROVIDER_PROTOCOLS,
+    REASONING_LEVELS,
+    effective_agents,
+    effective_service_accounts,
+    protocol_for,
+    service_account_key,
+)
 from ..service import Service
 from .api import service_of, visible_repos
 from .auth import User, current_user
@@ -516,6 +530,164 @@ def build_router() -> APIRouter:
             if service.agent_ready(n)
         ]
         return {n: await service.signed_in(n) for n in names}
+
+    @r.get("/settings/agents/accounts-status")
+    async def service_accounts_status(
+        request: Request,
+        fresh: bool = False,
+        agent: str | None = None,
+        account: str | None = None,
+        user: User = Depends(current_user),
+    ) -> dict[str, dict[str, Any]]:
+        """Live sign-in, cached quota, breaker, and active status for every service
+        account pool slot across installed agents. Pass ``fresh=true&agent=X&account=Y``
+        to ask the CLI for a fresh quota reading of that slot."""
+        service = service_of(request)
+        _, legacy = await service.settings_text()
+        agents = effective_agents(service.service_config, legacy)
+        router = service.a.agents
+        breaker_fn = getattr(router, "breaker_info", None)
+        active_fn = getattr(router, "active_service_account", None)
+        now = service.clock.now()
+        out: dict[str, dict[str, Any]] = {}
+        for name, cfg in agents.items():
+            if not cfg.enabled or not service.agent_ready(name):
+                continue
+            if agent and name != agent:
+                continue
+            runtime = service.runtime(name)
+            can_cli = can_sign_in(runtime)
+            active_id = active_fn(name) if callable(active_fn) else None
+            slots_status: dict[str, Any] = {}
+            for slot in effective_service_accounts(cfg):
+                if account and slot.id != account:
+                    continue
+                login_acct = service_account_key(slot.id)
+                is_fresh = bool(fresh and agent == name and account == slot.id)
+                signed = (
+                    await service.signed_in(name, login_acct)
+                    if can_cli and not slot.provider
+                    else None
+                )
+                if slot.provider:
+                    quota = None
+                elif is_fresh:
+                    quota = await service.agent_quota(
+                        name, fresh=True, account=login_acct
+                    )
+                else:
+                    quota = service.cached_quota(name, login_acct)
+                breaker = breaker_fn(name, slot.id) if callable(breaker_fn) else None
+                min_rem = (
+                    slot.min_remaining
+                    if slot.min_remaining is not None
+                    else cfg.account_min_remaining
+                )
+                below = (
+                    quota_below_reserve(
+                        quota, min_rem, now, model=slot.model or cfg.model
+                    )
+                    if not slot.provider
+                    else None
+                )
+                pending_login = next(
+                    (
+                        p.state.model_dump(mode="json")
+                        for p in service.logins.values()
+                        if p.state.agent == name
+                        and p.state.account == login_acct
+                        and p.state.state in ("starting", "waiting")
+                    ),
+                    None,
+                )
+                slots_status[slot.id] = {
+                    "signed_in": signed,
+                    "quota": quota.model_dump(mode="json") if quota else None,
+                    "breaker": (
+                        {
+                            "open_until": breaker.open_until.isoformat(),
+                            "reason": breaker.reason,
+                        }
+                        if breaker is not None and breaker.open_until is not None
+                        else None
+                    ),
+                    "active": active_id == slot.id,
+                    "below_reserve": below,
+                    "login": pending_login,
+                }
+            out[name] = slots_status
+        return out
+
+    @r.post("/settings/agents/{name}/accounts/{account_id}/sign-in")
+    async def sign_service_account_in(
+        request: Request,
+        name: str,
+        account_id: str,
+        body: SignInBody | None = None,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Start agent ``name``'s CLI sign-in for service pool slot ``account_id``
+        (owner only)."""
+        service = service_of(request)
+        decision = await service.service_gate(user.login)
+        if not decision.allowed:
+            raise HTTPException(403, decision.reason)
+        _ready(service, name)
+        _, legacy = await service.settings_text()
+        agents = effective_agents(service.service_config, legacy)
+        if name not in agents:
+            raise HTTPException(404, f"there is no agent named {name!r}")
+        valid_ids = {a.id for a in effective_service_accounts(agents[name])}
+        if account_id not in valid_ids:
+            raise HTTPException(404, f"{name} has no service account {account_id!r}")
+        login_acct = service_account_key(account_id)
+        try:
+            state = service.start_login(
+                name, login_acct, user.login, body.option if body else None
+            )
+        except ValueError as e:
+            raise HTTPException(409, str(e)) from e
+        return state.model_dump(mode="json")
+
+    @r.post("/settings/agents/{name}/accounts/{account_id}/sign-out")
+    async def sign_service_account_out(
+        request: Request,
+        name: str,
+        account_id: str,
+        user: User = Depends(current_user),
+    ) -> dict[str, Any]:
+        """Remove a backup service account's CLI sign-in from this host (owner only)."""
+        service = service_of(request)
+        decision = await service.service_gate(user.login)
+        if not decision.allowed:
+            raise HTTPException(403, decision.reason)
+        if account_id == DEFAULT_SERVICE_ACCOUNT:
+            raise HTTPException(
+                422,
+                "cannot remove the host's default sign-in here; use Sign in again to replace it",
+            )
+        _ready(service, name)
+        _, legacy = await service.settings_text()
+        agents = effective_agents(service.service_config, legacy)
+        if name not in agents:
+            raise HTTPException(404, f"there is no agent named {name!r}")
+        valid_ids = {a.id for a in effective_service_accounts(agents[name])}
+        if account_id not in valid_ids:
+            raise HTTPException(404, f"{name} has no service account {account_id!r}")
+        if service.a.service_accounts is None:
+            raise HTTPException(409, "this host keeps no service backup account homes")
+        runtime = service.runtime(name)
+        await service.a.service_accounts.sign_out(
+            name, account_id, tuple(getattr(runtime, "home_paths", ()))
+        )
+        login_acct = service_account_key(account_id)
+        service.forget_signed_in(name, login_acct)
+        qkey = name if login_acct is None else f"{name}@{login_acct.lower()}"
+        service._quotas.pop(qkey, None)
+        service._quota_tried.pop(qkey, None)
+        await service.check_sign_ins()
+        service.tell_dashboards(EventKind.SERVICE_CHANGED)
+        return {"ok": True, "agent": name, "account": account_id}
 
     @r.get("/agent-logins/{login_id}")
     async def login_state(

@@ -2238,6 +2238,14 @@ async def _settings_block(service: Any, user: User) -> str:
             if a.approve_commands
             else ""
         )
+        + (
+            f", account pool ({a.account_strategy}, reserve {round(a.account_min_remaining * 100)}%): "
+            + ", ".join(
+                f"{acct.id}{'' if acct.enabled else ' (off)'}" for acct in a.accounts
+            )
+            if a.accounts
+            else ""
+        )
         + "; custom providers it can use: "
         f"{', '.join(sorted(PROVIDER_PROTOCOLS.get(a.adapter, ()))) or 'none'}"
         + offered(name)
@@ -2292,7 +2300,15 @@ async def _settings_block(service: Any, user: User) -> str:
             "this agent without asking, on any PR, such as python3 .agents/skills/docs-check/"
             "check_rst_markup.py; only commands that cannot run a PR's code or reach outside "
             "its checkout: a repository's own read-only scripts, never an interpreter or "
-            "shell without its script, a test or build runner, or the network>]}}\n"
+            "shell without its script, a test or build runner, or the network>], "
+            "account_strategy: priority | sticky | round_robin (default priority: "
+            "strictly return to highest priority once recovered; sticky stays on the "
+            "active slot until exhausted then advances; round_robin rotates per task), "
+            "account_min_remaining: <0..1 reserve quota fraction, default 0.05 = 5%>, "
+            "accounts: [{id (default or slug like backup-1), label, enabled, provider, "
+            "model, quick_model, effort, min_remaining}] (ordered priority pool; "
+            "default is implicitly #1 when omitted; CLI sign-in credentials stay on "
+            "the host only, never here)}}\n"
             "providers: {<id>: {name, protocol: anthropic | openai | openai-responses | google, "
             "base_url, api_key: <SECRET_NAME>, models: [<id> or {id, context_window, "
             "max_output, reasoning: [minimal | low | medium | high | xhigh | max]}]}}\n"

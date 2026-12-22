@@ -29,7 +29,10 @@ from ..domain.settings import (
     Budget,
     GenericOutput,
     ProviderBinding,
+    ResolvedServiceAccount,
     RuntimeConfig,
+    ServiceAccountPool,
+    effective_service_accounts,
     merge_configs,
     protocol_for,
 )
@@ -55,6 +58,7 @@ __all__ = [
     "build_runtime",
     "build_runtimes",
     "merge_configs",
+    "pools_of",
 ]
 
 ADAPTERS: dict[str, type[ExecRuntime]] = {
@@ -157,3 +161,47 @@ def build_runtimes(
 def budgets_of(configs: Mapping[str, RuntimeConfig]) -> dict[str, Budget]:
     """The budget of each runtime, for the router."""
     return {name: cfg.budget for name, cfg in configs.items()}
+
+
+def pools_of(
+    configs: Mapping[str, RuntimeConfig],
+    providers: Mapping[str, ProviderBinding] | None = None,
+) -> dict[str, ServiceAccountPool]:
+    """The resolved service account pool for each enabled runtime."""
+    out: dict[str, ServiceAccountPool] = {}
+    for name, cfg in configs.items():
+        if not cfg.enabled:
+            continue
+        slots: list[ResolvedServiceAccount] = []
+        for acct in effective_service_accounts(cfg):
+            bound: ProviderBinding | None = None
+            if acct.provider:
+                raw = (providers or {}).get(acct.provider)
+                if raw is not None:
+                    if raw.api_key:
+                        register_secret(raw.api_key)
+                    bound = bind(raw, cfg.adapter, acct.model or cfg.model)
+            slots.append(
+                ResolvedServiceAccount(
+                    id=acct.id,
+                    label=acct.label,
+                    enabled=acct.enabled,
+                    provider=bound,
+                    model=acct.model if acct.model is not None else cfg.model,
+                    quick_model=acct.quick_model
+                    if acct.quick_model is not None
+                    else cfg.quick_model,
+                    effort=acct.effort if acct.effort is not None else cfg.effort,
+                    min_remaining=(
+                        acct.min_remaining
+                        if acct.min_remaining is not None
+                        else cfg.account_min_remaining
+                    ),
+                )
+            )
+        out[name] = ServiceAccountPool(
+            accounts=tuple(slots),
+            strategy=cfg.account_strategy,
+            min_remaining=cfg.account_min_remaining,
+        )
+    return out

@@ -5,7 +5,20 @@
 import { AgentOptionsForm, setCount } from "./agentOptions";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { api, type AgentChoices, type AgentLogin, type MyAgent, type MyProvider, type SignInOption } from "./api";
+import {
+  api,
+  type AccountStrategy,
+  type AgentChoices,
+  type AgentLogin,
+  type AgentQuota,
+  type MyAgent,
+  type MyProvider,
+  type ServiceAccountSlot,
+  type ServiceAccountStatus,
+  type SettingsAgent,
+  type SettingsProvider,
+  type SignInOption,
+} from "./api";
 import { copyText } from "./clipboard";
 import { Empty, ErrorBox, Section, Status, useAct } from "./components";
 import { useT } from "./i18n";
@@ -94,6 +107,8 @@ export function SignInFlow({ login, onEnd }: { login: AgentLogin; onEnd: () => v
     if (ended) {
       void client.invalidateQueries({ queryKey: ["my-agents"] });
       void client.invalidateQueries({ queryKey: ["service-sign-ins"] });
+      void client.invalidateQueries({ queryKey: ["service-accounts-status"] });
+      void client.invalidateQueries({ queryKey: ["agents-usage"] });
       void client.invalidateQueries({ queryKey: ["settings"] });
     }
   }, [ended, client]);
@@ -211,6 +226,610 @@ export function ServiceSignIn({ name, options = [], canSignIn, canChange }: { na
       {signed ? <Status value="executed" label={t("Signed in")} /> : <Status value="pending" label={t("Not signed in")} />}
       {canChange && <StartSignIn url={`/api/settings/agents/${name}/sign-in`} options={options} signed={signed} title={t("Sign this agent in for the service")} onStarted={setLogin} />}
     </span>
+  );
+}
+
+function nextBackupId(accounts: ServiceAccountSlot[]): string {
+  const used = new Set(accounts.map((a) => a.id));
+  for (let i = 1; i <= 99; i++) {
+    const candidate = `backup-${i}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return `backup-${accounts.length + 1}`;
+}
+
+function formatResetTime(iso: string): string {
+  try {
+    return new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return iso;
+  }
+}
+
+function CompactQuota({ quota }: { quota: AgentQuota | null | undefined }) {
+  const t = useT();
+  if (!quota || !quota.buckets.length) {
+    return <span className="small muted">{quota?.note || t("No quota info yet")}</span>;
+  }
+  return (
+    <span className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+      {quota.buckets.map((b, idx) => {
+        const left = b.remaining;
+        const pct = left == null ? "?" : `${Math.round(left * 100)}%`;
+        const color = left == null ? "var(--muted)" : left > 0.5 ? "var(--ok)" : left > 0.15 ? "var(--warn)" : "var(--bad)";
+        const label = b.group ? `${b.group}${b.name ? ` · ${b.name}` : ""}` : b.name;
+        const reset = b.resets_at ? formatResetTime(b.resets_at) : b.resets;
+        return (
+          <span
+            key={`${b.group}:${b.name}:${idx}`}
+            className="pill small"
+            style={{ borderColor: color, color }}
+            title={reset ? `${label}: ${pct} (${t("Until")} ${reset})` : `${label}: ${pct}`}
+          >
+            {label ? `${label}: ` : ""}
+            {pct}
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+/** Ordered priority pool of service accounts for one agent on Settings -> Agents. */
+export function ServiceAccountPoolSection({
+  agent,
+  providers,
+  canChange,
+}: {
+  agent: SettingsAgent;
+  providers: SettingsProvider[];
+  canChange: boolean;
+}) {
+  const t = useT();
+  const toast = useToast();
+  const client = useQueryClient();
+  const slots: ServiceAccountSlot[] = agent.accounts?.length
+    ? agent.accounts
+    : [
+        {
+          id: "default",
+          priority: 1,
+          label: "",
+          enabled: true,
+          is_default: true,
+          provider: agent.provider,
+          model: agent.model,
+          quick_model: agent.quick_model,
+          effort: agent.effort,
+          min_remaining: null,
+          effective_min_remaining: agent.account_min_remaining ?? 0.05,
+          active: false,
+          breaker: null,
+        },
+      ];
+  const strategy: AccountStrategy = agent.account_strategy ?? "priority";
+  const reservePct = Math.round((agent.account_min_remaining ?? 0.05) * 100);
+  const [open, setOpen] = useState(slots.length > 1);
+  const [adding, setAdding] = useState(false);
+  const [newId, setNewId] = useState(() => nextBackupId(slots));
+  const [newLabel, setNewLabel] = useState("");
+  const [newProvider, setNewProvider] = useState("");
+  const [newModel, setNewModel] = useState("");
+  const [newReserve, setNewReserve] = useState("");
+  const [reserveDraft, setReserveDraft] = useState(String(reservePct));
+  const [activeLogins, setActiveLogins] = useState<Record<string, AgentLogin>>({});
+  const [refreshingId, setRefreshingId] = useState<string | null>(null);
+
+  useEffect(() => setReserveDraft(String(reservePct)), [reservePct]);
+  useEffect(() => {
+    if (slots.length > 1) setOpen(true);
+  }, [slots.length]);
+
+  const statusQ = useQuery({
+    queryKey: ["service-accounts-status"],
+    queryFn: () => api.get<Record<string, Record<string, ServiceAccountStatus>>>("/api/settings/agents/accounts-status"),
+    staleTime: 20_000,
+    enabled: open,
+  });
+  const agentStatuses = statusQ.data?.[agent.name] ?? {};
+
+  const compatibleProviders = providers.filter((p) => agent.providers_supported.includes(p.protocol));
+
+  const savePool = useAct(
+    (payload: {
+      accounts: Array<{
+        id: string;
+        label: string;
+        enabled: boolean;
+        provider: string | null;
+        model: string | null;
+        quick_model: string | null;
+        effort: string | null;
+        min_remaining: number | null;
+      }>;
+      account_strategy?: AccountStrategy;
+      account_min_remaining?: number;
+    }) => api.put<{ approved: boolean }>(`/api/settings/agents/${agent.name}/accounts`, payload),
+    [["settings"], ["service-accounts-status"], ["service-sign-ins"], ["agents-usage"], ["agents"]],
+  );
+
+  const resetBreaker = useAct(
+    (accountId: string) => api.post(`/api/settings/agents/${agent.name}/accounts/${accountId}/reset-breaker`, {}),
+    [["settings"], ["service-accounts-status"], ["agents-usage"], ["agents"]],
+  );
+
+  const signOutAccount = useAct(
+    (accountId: string) => api.post(`/api/settings/agents/${agent.name}/accounts/${accountId}/sign-out`, {}),
+    [["settings"], ["service-accounts-status"], ["service-sign-ins"], ["agents-usage"]],
+  );
+
+  const serialize = (list: ServiceAccountSlot[]) =>
+    list.map((s) => ({
+      id: s.id,
+      label: s.label,
+      enabled: s.enabled,
+      provider: s.provider,
+      model: s.model,
+      quick_model: s.quick_model,
+      effort: s.effort,
+      min_remaining: s.min_remaining,
+    }));
+
+  const commitSlots = (
+    next: ServiceAccountSlot[],
+    opts?: { strategy?: AccountStrategy; minRemaining?: number; message?: string },
+  ) => {
+    savePool.mutate(
+      {
+        accounts: serialize(next),
+        ...(opts?.strategy ? { account_strategy: opts.strategy } : {}),
+        ...(opts?.minRemaining !== undefined ? { account_min_remaining: opts.minRemaining } : {}),
+      },
+      {
+        onSuccess: (res) => {
+          toast({
+            title: res.approved ? t(opts?.message || "Account pool updated") : t("Change proposed"),
+            icon: res.approved ? "check" : "inbox",
+          });
+        },
+      },
+    );
+  };
+
+  const move = (idx: number, delta: -1 | 1) => {
+    const target = idx + delta;
+    if (target < 0 || target >= slots.length) return;
+    const next = [...slots];
+    const [item] = next.splice(idx, 1);
+    next.splice(target, 0, item);
+    commitSlots(next);
+  };
+
+  const toggleEnabled = (idx: number) => {
+    const next = slots.map((s, i) => (i === idx ? { ...s, enabled: !s.enabled } : s));
+    commitSlots(next);
+  };
+
+  const removeSlot = (idx: number) => {
+    const target = slots[idx];
+    if (!target || target.is_default) return;
+    const next = slots.filter((_, i) => i !== idx);
+    commitSlots(next, { message: "Backup account removed" });
+  };
+
+  const addBackup = (e: React.FormEvent) => {
+    e.preventDefault();
+    const id = newId.trim().toLowerCase();
+    if (!id) return;
+    const parsedReserve = newReserve.trim() ? Math.min(99, Math.max(0, Number(newReserve))) / 100 : null;
+    const next: ServiceAccountSlot[] = [
+      ...slots,
+      {
+        id,
+        priority: slots.length + 1,
+        label: newLabel.trim(),
+        enabled: true,
+        is_default: false,
+        provider: newProvider || null,
+        model: newModel.trim() || null,
+        quick_model: null,
+        effort: null,
+        min_remaining: parsedReserve !== null && !Number.isNaN(parsedReserve) ? parsedReserve : null,
+        effective_min_remaining: parsedReserve ?? (agent.account_min_remaining ?? 0.05),
+        active: false,
+        breaker: null,
+      },
+    ];
+    savePool.mutate(
+      { accounts: serialize(next) },
+      {
+        onSuccess: (res) => {
+          setAdding(false);
+          setNewLabel("");
+          setNewProvider("");
+          setNewModel("");
+          setNewReserve("");
+          setNewId(nextBackupId(next));
+          toast({
+            title: res.approved ? t("Backup account added") : t("Change proposed"),
+            icon: res.approved ? "check" : "inbox",
+          });
+        },
+      },
+    );
+  };
+
+  const refreshQuota = async (accountId: string) => {
+    setRefreshingId(accountId);
+    try {
+      await api.get(
+        `/api/settings/agents/accounts-status?fresh=true&agent=${encodeURIComponent(agent.name)}&account=${encodeURIComponent(accountId)}`,
+      );
+      await client.invalidateQueries({ queryKey: ["service-accounts-status"] });
+      await client.invalidateQueries({ queryKey: ["agents-usage"] });
+      toast({ title: t("Quota refreshed"), icon: "check" });
+    } finally {
+      setRefreshingId(null);
+    }
+  };
+
+  const strategyLabel =
+    strategy === "sticky"
+      ? t("Sticky rotation")
+      : strategy === "round_robin"
+        ? t("Round-robin")
+        : t("Priority (auto-return)");
+
+  return (
+    <div className="stack" style={{ width: "100%", gap: 8, marginTop: 4 }}>
+      <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className="ghost sm"
+          onClick={() => setOpen((prev) => !prev)}
+          style={{ paddingLeft: 4 }}
+        >
+          <Icon name={open ? "chevronDown" : "chevronRight"} size={14} />
+          <span>{t("Service account pool")}</span>
+          <span className="pill small">
+            {slots.length} {t("accounts")}
+          </span>
+        </button>
+        {slots.length > 1 && (
+          <>
+            <span className="pill small">{strategyLabel}</span>
+            <span className="pill small">
+              {t("Reserve quota")}: {reservePct}%
+            </span>
+          </>
+        )}
+      </div>
+
+      {open && (
+        <div
+          className="card stack"
+          style={{ gap: 10, padding: 12, background: "var(--surface-2)" }}
+        >
+          <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+            <label className="row small" style={{ gap: 6 }}>
+              <span className="muted">{t("Failover order")}:</span>
+              <select
+                value={strategy}
+                disabled={!canChange || savePool.isPending}
+                onChange={(e) => commitSlots(slots, { strategy: e.target.value as AccountStrategy })}
+              >
+                <option value="priority">{t("Priority (auto-return)")}</option>
+                <option value="sticky">{t("Sticky rotation")}</option>
+                <option value="round_robin">{t("Round-robin")}</option>
+              </select>
+            </label>
+            <label
+              className="row small"
+              style={{ gap: 6 }}
+              title={t("Reserve threshold (% left before switching to next account)")}
+            >
+              <span className="muted">{t("Reserve %")}:</span>
+              <input
+                type="number"
+                min={0}
+                max={99}
+                step={1}
+                value={reserveDraft}
+                disabled={!canChange || savePool.isPending}
+                style={{ width: 64 }}
+                onChange={(e) => setReserveDraft(e.target.value)}
+                onBlur={() => {
+                  const n = Number(reserveDraft);
+                  if (!Number.isNaN(n)) {
+                    const clamped = Math.min(99, Math.max(0, Math.round(n)));
+                    if (clamped !== reservePct) {
+                      commitSlots(slots, { minRemaining: clamped / 100 });
+                    }
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+              <span className="muted">%</span>
+            </label>
+            <span className="spacer" />
+            {canChange && !adding && (
+              <button
+                type="button"
+                className="primary sm"
+                onClick={() => {
+                  setNewId(nextBackupId(slots));
+                  setAdding(true);
+                }}
+              >
+                <Icon name="plus" size={13} />
+                {t("Add backup account")}
+              </button>
+            )}
+          </div>
+
+          <span className="small muted">
+            {t(
+              "Backup CLI accounts stay isolated on this host and are tried in priority order when higher-priority accounts hit quota, auth errors, or the reserve threshold.",
+            )}
+          </span>
+
+          {adding && (
+            <form
+              className="card stack"
+              style={{ gap: 8, padding: 10, background: "var(--surface)" }}
+              onSubmit={addBackup}
+            >
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <label className="stack small" style={{ gap: 2, flex: "1 1 0", minWidth: 0 }}>
+                  <span className="muted">{t("Account ID")}</span>
+                  <input
+                    value={newId}
+                    onChange={(e) => setNewId(e.target.value)}
+                    placeholder="backup-1"
+                    title={t("Lowercase letters, digits, and hyphens (e.g. backup-1)")}
+                    required
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                </label>
+                <label className="stack small" style={{ gap: 2, flex: "2 1 0", minWidth: 0 }}>
+                  <span className="muted">{t("Display label")}</span>
+                  <input
+                    value={newLabel}
+                    onChange={(e) => setNewLabel(e.target.value)}
+                    placeholder={t("Optional note (e.g. Team Pro #2)")}
+                  />
+                </label>
+                <label className="stack small" style={{ gap: 2, flex: "1 1 0", minWidth: 0 }}>
+                  <span className="muted">{t("Account type")}</span>
+                  <select value={newProvider} onChange={(e) => setNewProvider(e.target.value)}>
+                    <option value="">{t("CLI sign-in")}</option>
+                    {compatibleProviders.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {t("Provider")}: {p.name || p.id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {newProvider && (
+                  <label className="stack small" style={{ gap: 2, flex: "1 1 0", minWidth: 0 }}>
+                    <span className="muted">{t("Model")}</span>
+                    <input
+                      value={newModel}
+                      onChange={(e) => setNewModel(e.target.value)}
+                      placeholder={t("Default")}
+                      spellCheck={false}
+                    />
+                  </label>
+                )}
+                <label className="stack small" style={{ gap: 2, width: 88 }}>
+                  <span className="muted">{t("Reserve %")}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={99}
+                    value={newReserve}
+                    onChange={(e) => setNewReserve(e.target.value)}
+                    placeholder={String(reservePct)}
+                  />
+                </label>
+              </div>
+              <div className="row" style={{ gap: 6 }}>
+                <button type="submit" className="primary sm" disabled={!newId.trim() || savePool.isPending}>
+                  {t("Save")}
+                </button>
+                <button type="button" className="ghost sm" onClick={() => setAdding(false)}>
+                  {t("Cancel")}
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="stack" style={{ gap: 8 }}>
+            {slots.map((slot, idx) => {
+              const st = agentStatuses[slot.id];
+              const breaker = st?.breaker ?? slot.breaker;
+              const isActive = st?.active ?? slot.active;
+              const login = activeLogins[slot.id] ?? st?.login ?? null;
+              const provider = slot.provider ? providers.find((p) => p.id === slot.provider) : null;
+              const effReserve = Math.round(slot.effective_min_remaining * 100);
+              return (
+                <div
+                  key={slot.id}
+                  className="card stack"
+                  style={{
+                    gap: 8,
+                    padding: 10,
+                    background: "var(--surface)",
+                    opacity: slot.enabled ? 1 : 0.65,
+                  }}
+                >
+                  <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <span className="pill small mono">#{idx + 1}</span>
+                    <span style={{ fontWeight: 600 }}>
+                      {slot.label || (slot.is_default ? t("Default host account") : slot.id)}
+                    </span>
+                    <span className="small mono muted">{slot.id}</span>
+                    {provider ? (
+                      <span className="pill small">
+                        {t("Provider")}: {provider.name || provider.id}
+                        {slot.model ? ` (${slot.model})` : ""}
+                      </span>
+                    ) : (
+                      <span className="pill small">{t("CLI sign-in")}</span>
+                    )}
+                    {slot.min_remaining != null && (
+                      <span className="pill small">
+                        {t("Reserve quota")}: {effReserve}%
+                      </span>
+                    )}
+                    {!slot.enabled && <Status value="cancelled" label={t("Off")} />}
+                    {slot.enabled && isActive && <Status value="executed" label={t("Active")} />}
+                    {slot.enabled && !slot.provider && st?.signed_in === true && (
+                      <Status value="executed" label={t("Signed in")} />
+                    )}
+                    {slot.enabled && !slot.provider && st?.signed_in === false && (
+                      <Status value="pending" label={t("Not signed in")} />
+                    )}
+                    {breaker && (
+                      <span
+                        className="row"
+                        style={{ gap: 4 }}
+                        title={`${breaker.reason} (${t("Until")} ${formatResetTime(breaker.open_until)})`}
+                      >
+                        <Status
+                          value="failed"
+                          label={`${t("Cooling down")}: ${breaker.reason} (${t("Until")} ${formatResetTime(breaker.open_until)})`}
+                        />
+                        {canChange && (
+                          <button
+                            type="button"
+                            className="ghost sm"
+                            disabled={resetBreaker.isPending}
+                            onClick={() =>
+                              resetBreaker.mutate(slot.id, {
+                                onSuccess: () => toast({ title: t("Breaker reset"), icon: "check" }),
+                              })
+                            }
+                          >
+                            {t("Reset breaker")}
+                          </button>
+                        )}
+                      </span>
+                    )}
+                    {!breaker && st?.below_reserve && (
+                      <span className="pill status-warn small" title={st.below_reserve}>
+                        {t("Reserved")} (≤{effReserve}%)
+                      </span>
+                    )}
+                    <span className="spacer" />
+                    {canChange && (
+                      <span className="row" style={{ gap: 4 }}>
+                        <button
+                          type="button"
+                          className="ghost sm"
+                          disabled={idx === 0 || savePool.isPending}
+                          title={t("Move up")}
+                          onClick={() => move(idx, -1)}
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost sm"
+                          disabled={idx === slots.length - 1 || savePool.isPending}
+                          title={t("Move down")}
+                          onClick={() => move(idx, 1)}
+                        >
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost sm"
+                          disabled={savePool.isPending}
+                          title={slot.enabled ? t("Disable account") : t("Enable account")}
+                          onClick={() => toggleEnabled(idx)}
+                        >
+                          {slot.enabled ? t("Disable") : t("Enable")}
+                        </button>
+                        {!slot.is_default && (
+                          <button
+                            type="button"
+                            className="ghost sm"
+                            disabled={savePool.isPending}
+                            title={t("Remove account")}
+                            onClick={() => removeSlot(idx)}
+                          >
+                            <Icon name="x" size={13} />
+                          </button>
+                        )}
+                      </span>
+                    )}
+                  </div>
+
+                  {!slot.provider && (
+                    <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                      <CompactQuota quota={st?.quota} />
+                      <button
+                        type="button"
+                        className="ghost sm"
+                        disabled={refreshingId === slot.id}
+                        title={t("Refresh quota")}
+                        onClick={() => void refreshQuota(slot.id)}
+                      >
+                        <Icon name="refresh" size={13} />
+                      </button>
+                      <span className="spacer" />
+                      {canChange && agent.can_sign_in && (
+                        <StartSignIn
+                          url={`/api/settings/agents/${agent.name}/accounts/${slot.id}/sign-in`}
+                          options={agent.sign_in_options}
+                          signed={st?.signed_in}
+                          title={t("Sign this agent in for the service")}
+                          onStarted={(l) => setActiveLogins((prev) => ({ ...prev, [slot.id]: l }))}
+                        />
+                      )}
+                      {canChange && !slot.is_default && st?.signed_in === true && (
+                        <button
+                          type="button"
+                          className="ghost sm"
+                          disabled={signOutAccount.isPending}
+                          onClick={() =>
+                            signOutAccount.mutate(slot.id, {
+                              onSuccess: () => toast({ title: t("Signed out"), icon: "check" }),
+                            })
+                          }
+                        >
+                          {t("Sign out")}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {login && (
+                    <SignInFlow
+                      login={login}
+                      onEnd={() =>
+                        setActiveLogins((prev) => {
+                          const copy = { ...prev };
+                          delete copy[slot.id];
+                          return copy;
+                        })
+                      }
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <ErrorBox error={savePool.error || resetBreaker.error || signOutAccount.error || statusQ.error} />
+        </div>
+      )}
+    </div>
   );
 }
 
