@@ -280,6 +280,8 @@ class ReviewPostPayload(_Payload):
     kind: Literal["review", "followup"] = "review"
     result: dict[str, Any] | None = None
     """The structured review result, kept for follow-ups; never posted."""
+    own_format: bool | None = None
+    """Whether the repository's own review skill format rendered ``body``."""
     post_language: str | None = None
     """Explicit posting language chosen by the approver (defaults to repo public)."""
 

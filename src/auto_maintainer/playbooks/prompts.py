@@ -344,6 +344,16 @@ FOLLOWUP_FORM = """Now reconcile your independent full review above with the ear
 - `summary`: what changed since the last reviewed commit (if applicable) and whether the PR is ready now, in two or three sentences.
 - `recommendation`: the closest of: {recommendations}. Use ready whenever no blocking (`critical`/`major`) earlier or new finding remains open; an empty `new_findings` list with `Ready` is an ideal outcome."""
 
+FOLLOWUP_DELTA_FORM = """Now put your follow-up review above into the JSON your task expects, for the service to post. Copy what you already found; do not review again or run commands.
+{since_line}- `statuses`: one entry per open earlier finding below, keeping its exact `id`: `resolved` (with the fixing commit SHA in `fixed_in`), `partial` (say what remains in `note`), or `open` (say why in `note`). If there are no open earlier findings below, return `[]`.
+- `new_findings`: every confirmed non-duplicate finding from your follow-up review above, applying convergence discipline:
+  - Keep every confirmed `critical` or `major` issue and any real issue introduced since the last reviewed commit.
+  - Drop pre-existing `minor`/`nit`, stylistic, naming, or optional refactor suggestions from unchanged areas.
+  - Calibrate severity strictly: `major` requires a reachable trigger and concrete failure/contract break; speculative edges and defensive checks are at most `minor`/`nit`. Fold updates to an earlier finding into its `statuses` entry instead of duplicating it here.
+  - Number `new_findings` sequentially starting at `F{next_id}`. For each finding, `body` is its comment exactly as it is to be posted; `path` and `line` (and optional `start_line` / `suggestion`) name the line of the PR's diff that carries it, when one does.
+- `summary`: what changed since the last reviewed commit and whether the PR is ready now, in two or three sentences.
+- `recommendation`: the closest of: {recommendations}. Use ready whenever no blocking (`critical`/`major`) earlier or new finding remains open; an empty `new_findings` list with `Ready` is an ideal outcome."""
+
 
 def recommendations_line(profile: RepoProfile) -> str:
     return ", ".join(

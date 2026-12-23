@@ -90,6 +90,7 @@ from ..domain.codeowners import (
     OwnerRule,
     code_owner_report,
 )
+from ..domain.diffs import commentable
 from ..domain.dispatch import is_bot_login
 from ..domain.events import Event, EventKind
 from ..domain.forges import all_infos, default_forge
@@ -395,7 +396,6 @@ async def review_setup(
 
 
 MAX_DIFF = 2_000_000
-_DIFFS: dict[tuple[str, int, str], str] = {}
 """Recent PR diffs by (repo, number, head SHA); a head never changes its diff."""
 
 
@@ -1649,6 +1649,10 @@ class ReviewGuidesBody(BaseModel):
     quick_quality: bool = True
     suggest_ci_gate: bool | None = None
     """Whether a ready first review suggests the ``ci_gate`` label; None leaves it as it is."""
+    followup_mode: Literal["auto", "blind_full", "delta"] | None = None
+    """How follow-up reviews audit new pushes: ``auto`` (default: focused delta for
+    small pushes, blind full review for large ones), ``blind_full``, or ``delta``;
+    omitted leaves it as it is."""
     reproduce_mode: Literal["propose", "auto", "manual"] | None = None
     """How review-triggered reproductions (``lab --reproduce``) run: ``propose``
     (default), ``auto``, or ``manual``; omitted leaves it as it is."""
@@ -2271,6 +2275,7 @@ def build_router() -> APIRouter:
             "quality_guide": profile.review.quality_guide,
             "quick_quality": profile.review.quick_quality,
             "suggest_ci_gate": profile.review.suggest_ci_gate,
+            "followup_mode": profile.review.followup_mode,
             "reproduce_mode": profile.review.reproduce_mode,
             "reproduce_guide": profile.review.reproduce_guide,
             "reproduce_min_score": profile.review.reproduce_min_score,
@@ -2339,6 +2344,11 @@ def build_router() -> APIRouter:
                 review["suggest_ci_gate"] = True
             else:
                 review.pop("suggest_ci_gate", None)
+        if "followup_mode" in body.model_fields_set and body.followup_mode is not None:
+            if body.followup_mode == Review.model_fields["followup_mode"].default:
+                review.pop("followup_mode", None)
+            else:
+                review["followup_mode"] = body.followup_mode
         if (
             "reproduce_mode" in body.model_fields_set
             and body.reproduce_mode is not None
@@ -3540,6 +3550,19 @@ def build_router() -> APIRouter:
             ],
         }
 
+    diffs: dict[tuple[str, int, str], str] = {}
+
+    async def _pr_diff_text(service: Service, pr: Any) -> str:
+        key = (pr.repo, pr.number, pr.head_sha)
+        text = diffs.get(key)
+        if text is None:
+            text = (await service.a.forge.get_pr_diff(pr.repo, pr.number)) or ""
+            text = text[:MAX_DIFF]
+            diffs[key] = text
+            while len(diffs) > 64:
+                diffs.pop(next(iter(diffs)))
+        return text
+
     @r.get("/prs/{repo:path}/{number:int}/diff")
     async def pr_diff(
         request: Request,
@@ -3554,14 +3577,7 @@ def build_router() -> APIRouter:
         pr = await service.store.get_snapshot(repo, number)
         if pr is None:
             raise HTTPException(404, f"{repo}#{number} is not known yet")
-        key = (repo, number, pr.head_sha)
-        text = _DIFFS.get(key)
-        if text is None:
-            text = (await service.a.forge.get_pr_diff(repo, number)) or ""
-            text = text[:MAX_DIFF]
-            _DIFFS[key] = text
-            while len(_DIFFS) > 64:
-                _DIFFS.pop(next(iter(_DIFFS)))
+        text = await _pr_diff_text(service, pr)
         return {"sha": pr.head_sha, "diff": text, "truncated": len(text) >= MAX_DIFF}
 
     @r.post("/prs/{repo:path}/{number:int}/override")
@@ -4678,16 +4694,60 @@ def build_router() -> APIRouter:
         profile = await service.profiles.active(record.action.repo)
         if profile is None:
             raise HTTPException(409, "repository has no active profile")
-        pr = (
-            await service.store.get_snapshot(record.action.repo, record.action.number)
-            if record.action.number is not None
-            else None
-        )
-        diff_paths = set(pr.paths) if pr is not None else set()
+        pr = None
+        if record.action.number is not None:
+            pr = await service.store.get_snapshot(
+                record.action.repo, record.action.number
+            )
+            if pr is None:
+                try:
+                    pr = await service.a.forge.get_pr(
+                        record.action.repo, record.action.number
+                    )
+                except Exception:
+                    pr = None
+        diff_paths = set(pr.paths) if pr is not None else None
+        ranges = None
+        if pr is not None:
+            try:
+                diff_text = await _pr_diff_text(service, pr)
+                if diff_text and len(diff_text) < MAX_DIFF:
+                    ranges = commentable(diff_text)
+            except Exception:
+                ranges = None
         keep_ids = {str(fid).strip() for fid in body.keep_ids if str(fid).strip()}
         if payload.get("kind") == "followup":
             parsed_fu = FollowupResult.model_validate(raw_result)
-            filtered_fu = filter_followup_findings(parsed_fu, keep_ids, profile)
+            blocking_prior_ids: set[str] | None = None
+            if record.action.number is not None:
+                prior_records = await service.store.list_review_records(
+                    record.action.repo, record.action.number
+                )
+                sev_map: dict[str, str] = {}
+                for rec in prior_records:
+                    if not isinstance(rec.result, dict):
+                        continue
+                    for item in (rec.result.get("findings") or []) + (
+                        rec.result.get("new_findings") or []
+                    ):
+                        if (
+                            isinstance(item, dict)
+                            and item.get("id")
+                            and item.get("severity")
+                        ):
+                            sev_map[str(item["id"])] = str(item["severity"])
+                if sev_map:
+                    blocking_prior_ids = {
+                        fid
+                        for fid, sev in sev_map.items()
+                        if sev in ("critical", "major")
+                    }
+            filtered_fu = filter_followup_findings(
+                parsed_fu,
+                keep_ids,
+                profile,
+                blocking_prior_ids=blocking_prior_ids,
+            )
             previous_sha = raw_result.get("previous_sha")
             rendered = render_followup(
                 filtered_fu,
@@ -4695,6 +4755,7 @@ def build_router() -> APIRouter:
                 str(previous_sha) if previous_sha else None,
                 profile,
                 diff_paths=diff_paths if pr is not None else None,
+                ranges=ranges,
             )
             new_result = {
                 **filtered_fu.model_dump(mode="json"),
@@ -4704,14 +4765,27 @@ def build_router() -> APIRouter:
         else:
             parsed_rev = ReviewResult.model_validate(raw_result)
             filtered_rev = filter_review_findings(parsed_rev, keep_ids, profile)
-            own_format = bool(filtered_rev.sections) and not set(
-                filtered_rev.sections
-            ).issubset(set(profile.review.template))
+            stored_own = payload.get("own_format")
+            if isinstance(stored_own, bool):
+                own_format = stored_own
+            else:
+                # Backward-compatible inference for drafts saved before ``own_format``
+                # was persisted: skill-owned sections may have keys that happen to be a
+                # subset of ``profile.review.template`` (e.g. Summary + Findings).
+                orig_body = str(payload.get("body") or "")
+                template_set = set(profile.review.template)
+                own_format = bool(filtered_rev.sections) and (
+                    not set(filtered_rev.sections).issubset(template_set)
+                    or any(
+                        f"### {sec}" not in orig_body for sec in profile.review.template
+                    )
+                )
             rendered = render_review(
                 filtered_rev,
                 profile,
                 diff_paths,
                 own_format=own_format,
+                ranges=ranges,
             )
             new_result = filtered_rev.model_dump(mode="json")
             rec_label = filtered_rev.recommendation
@@ -4721,6 +4795,7 @@ def build_router() -> APIRouter:
             "comments": [c.model_dump(mode="json") for c in rendered.comments],
             "recommendation": rec_label,
             "result": new_result,
+            **({"own_format": own_format} if payload.get("kind") != "followup" else {}),
         }
         try:
             proposal = await service.pipeline.save_edits(
@@ -4728,6 +4803,11 @@ def build_router() -> APIRouter:
             )
         except ValueError as e:
             raise HTTPException(409, str(e)) from e
+        from .translate import schedule_pretranslate_stored_action
+
+        await schedule_pretranslate_stored_action(
+            service, proposal.action_id, requested_by=user.login
+        )
         updated = await service.store.get_action(proposal.action_id)
         return {
             **proposal.model_dump(mode="json"),

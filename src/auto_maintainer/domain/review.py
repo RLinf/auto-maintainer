@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -329,9 +330,14 @@ def _finding_heading(f: Finding) -> str:
 
 def _inline_body(f: Finding, own_format: bool = False) -> str:
     """An inline comment: the finding's heading and body, or, when the repository's
-    skill sets the format, the body as the agent wrote it to that format."""
+    skill sets the format (or ``f.body`` already starts with the finding heading),
+    the body as the agent wrote it."""
+    text = f.body.strip()
+    already_headed = bool(
+        f.id and re.match(rf"^\*\*{re.escape(f.id)}\s*[·:]", text, re.IGNORECASE)
+    )
     parts = (
-        [f.body.strip()] if own_format else [_finding_heading(f), "", f.body.strip()]
+        [text] if (own_format or already_headed) else [_finding_heading(f), "", text]
     )
     if f.suggestion:
         parts += ["", "```suggestion", f.suggestion.rstrip("\n"), "```"]
@@ -399,17 +405,154 @@ def converged_recommendation(
     return recommendation, meaning
 
 
+_ADVISORY_DETAILS_RE = re.compile(
+    r"\n*<details>\s*<summary>Non-blocking\b[\s\S]*?</details>\s*",
+    re.IGNORECASE,
+)
+_TABLE_FINDING_ROW_RE = re.compile(
+    r"^\s*\|\s*(?:\*\*)?(F\d+)(?:\*\*)?\s*\|",
+    re.IGNORECASE,
+)
+_TABLE_SEP_ROW_RE = re.compile(r"^\s*\|(?:\s*:?-+:?\s*\|)+\s*$")
+_SUBHEADING_FINDING_RE = re.compile(
+    r"^(#{3,6})\s+(?:\*\*)?(F\d+)(?:\*\*)?(?:\s*[·:\-—–\s]|$)",
+    re.IGNORECASE,
+)
+_BULLET_FINDING_RE = re.compile(
+    r"^-\s+(?:\*\*)?(F\d+)(?:\*\*)?(?:\s*[·:\-—–\s]|$)",
+    re.IGNORECASE,
+)
+_VERDICT_LINE_RE = re.compile(
+    r"^(\*\*)(.+?)(\*\*\s*·\s*)([^·\n]*?(?:critical|major|minor|nit|no findings)[^·\n]*?)(\s*·.*)?$",
+    re.IGNORECASE,
+)
+
+
+def _has_finding_detail(text: str, finding_id: str) -> bool:
+    """Whether ``text`` already contains a detail heading or bullet for ``finding_id``."""
+    if not finding_id:
+        return False
+    pat = re.compile(
+        rf"(?:^#{{3,6}}\s+|^-\s+)(?:\*\*)?{re.escape(finding_id)}(?:\*\*)?(?:\s*[·:\-—–\s]|$)",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    return bool(pat.search(text))
+
+
+def _severity_summary(findings: list[Finding]) -> str:
+    counts = {
+        sev: sum(1 for f in findings if f.severity == sev)
+        for sev in ("critical", "major", "minor", "nit")
+    }
+    parts = [f"{n} {sev}" for sev, n in counts.items() if n > 0]
+    return ", ".join(parts) if parts else "no findings"
+
+
+def _prune_markdown_for_findings(
+    text: str,
+    dropped_ids: set[str],
+    kept: list[Finding],
+    recommendation: str,
+    *,
+    is_findings_section: bool = False,
+) -> str:
+    """Remove dropped finding rows, subsections, and bullets from skill-rendered
+    Markdown sections and keep any leading verdict/count line in sync."""
+    cleaned = _ADVISORY_DETAILS_RE.sub("\n\n", text)
+    lines = cleaned.splitlines()
+    out: list[str] = []
+    skip_heading_level: int | None = None
+    skip_bullet = False
+
+    for line in lines:
+        stripped = line.strip()
+        if skip_heading_level is not None:
+            m_any_h = re.match(r"^(#{1,6})\s+", line)
+            if m_any_h and len(m_any_h.group(1)) <= skip_heading_level:
+                skip_heading_level = None
+            else:
+                continue
+        if skip_bullet:
+            if not stripped or line.startswith(("  ", "\t")):
+                continue
+            skip_bullet = False
+
+        if dropped_ids:
+            m_sub = _SUBHEADING_FINDING_RE.match(line)
+            if m_sub and m_sub.group(2).upper() in dropped_ids:
+                skip_heading_level = len(m_sub.group(1))
+                continue
+            m_row = _TABLE_FINDING_ROW_RE.match(line)
+            if m_row and m_row.group(1).upper() in dropped_ids:
+                continue
+            m_bul = _BULLET_FINDING_RE.match(line)
+            if m_bul and m_bul.group(1).upper() in dropped_ids:
+                skip_bullet = True
+                continue
+
+        m_verdict = _VERDICT_LINE_RE.match(line)
+        if m_verdict:
+            line = (
+                f"{m_verdict.group(1)}{recommendation}{m_verdict.group(3)}"
+                f"{_severity_summary(kept)}{m_verdict.group(5) or ''}"
+            )
+        out.append(line)
+
+    # Drop any Markdown table that lost all of its data rows.
+    compact: list[str] = []
+    i = 0
+    while i < len(out):
+        if (
+            i + 1 < len(out)
+            and out[i].lstrip().startswith("|")
+            and _TABLE_SEP_ROW_RE.match(out[i + 1])
+        ):
+            j = i + 2
+            while j < len(out) and out[j].lstrip().startswith("|"):
+                j += 1
+            if j == i + 2:
+                i = j
+                continue
+            compact.extend(out[i:j])
+            i = j
+            continue
+        compact.append(out[i])
+        i += 1
+
+    result_text = re.sub(r"\n{3,}", "\n\n", "\n".join(compact)).strip()
+    if is_findings_section and not result_text and not kept:
+        return "No findings."
+    return result_text
+
+
 def filter_review_findings(
     result: ReviewResult, keep_ids: set[str], profile: RepoProfile
 ) -> ReviewResult:
-    """Keep only findings in ``keep_ids`` and recalculate recommendation if no
-    blocking findings remain."""
+    """Keep only findings in ``keep_ids``, prune dropped findings from skill-owned
+    ``sections``, and recalculate recommendation when no blocking findings remain."""
     kept = [f for f in result.findings if f.id in keep_ids]
+    dropped_ids = {f.id.upper() for f in result.findings if f.id} - {
+        f.id.upper() for f in kept if f.id
+    }
     has_blocking = any(f.severity in BLOCKING_SEVERITIES for f in kept)
     rec, _ = converged_recommendation(
         result.recommendation, profile, has_blocking=has_blocking
     )
-    return result.model_copy(update={"findings": kept, "recommendation": rec})
+    new_sections = result.sections
+    if result.sections:
+        new_sections = {
+            k: _prune_markdown_for_findings(
+                v,
+                dropped_ids,
+                kept,
+                rec,
+                is_findings_section=k.strip().lstrip("#").strip().lower() == "findings",
+            )
+            for k, v in result.sections.items()
+        }
+    return result.model_copy(
+        update={"findings": kept, "recommendation": rec, "sections": new_sections}
+    )
 
 
 def filter_followup_findings(
@@ -440,7 +583,7 @@ def filter_followup_findings(
 def render_review(
     result: ReviewResult,
     profile: RepoProfile,
-    diff_paths: set[str],
+    diff_paths: set[str] | None,
     *,
     own_format: bool = False,
     ranges: Ranges | None = None,
@@ -503,15 +646,21 @@ def render_review(
             parts.append(_advisory_block(advisory))
         return "\n\n".join(parts)
 
-    def dropped_text() -> str:
+    def dropped_text(items: list[Finding] | None = None) -> str:
         blocks = []
-        for f in dropped:
-            loc = (
-                f"{f.start_line}-{f.line}"
-                if f.start_line and f.line is not None and f.start_line < f.line
-                else str(f.line)
-            )
-            parts = [f"- {_finding_heading(f)} (`{f.path}:{loc}`)"]
+        for f in dropped if items is None else items:
+            if f.path and f.line is not None:
+                loc = (
+                    f"{f.start_line}-{f.line}"
+                    if f.start_line and f.start_line < f.line
+                    else str(f.line)
+                )
+                where = f" (`{f.path}:{loc}`)"
+            elif f.path:
+                where = f" (`{f.path}`)"
+            else:
+                where = ""
+            parts = [f"- {_finding_heading(f)}{where}"]
             if text := f.body.strip():
                 parts.append(
                     "\n".join(f"  {line}" if line else "" for line in text.splitlines())
@@ -572,17 +721,28 @@ def render_review(
             headings.append((listed, findings_text()))
         elif findings_idx is not None:
             heading, text = headings[findings_idx]
+            unplaced_blocking = [
+                f
+                for f in blocking
+                if id(f) not in placed_keys and not _has_finding_detail(text, f.id)
+            ]
+            undetailed_advisory = [
+                f for f in advisory if not _has_finding_detail(text, f.id)
+            ]
             extra_parts: list[str] = []
-            if dropped:
-                extra_parts.append(dropped_text())
-            if advisory:
-                extra_parts.append(_advisory_block(advisory))
+            if unplaced_blocking:
+                extra_parts.append(dropped_text(unplaced_blocking))
+            if undetailed_advisory:
+                extra_parts.append(_advisory_block(undetailed_advisory))
             if extra_parts:
                 headings[findings_idx] = (
                     heading,
                     "\n\n".join([text, *extra_parts]),
                 )
-        body = "\n\n".join(f"### {heading}\n\n{text}" for heading, text in headings)
+        body = "\n\n".join(
+            f"### {heading}\n\n{text}" if heading else text
+            for heading, text in headings
+        )
         return RenderedReview(body=body, comments=comments)
     blocks = []
     for section in profile.review.template:

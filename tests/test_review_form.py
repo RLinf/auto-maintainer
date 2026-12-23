@@ -103,6 +103,8 @@ async def test_the_reviewer_is_asked_as_a_person_asks_and_fills_in_its_report(
 
     [form] = _tasks(h, "form")
     assert form.resume_session == "session-1", "the agent that wrote it fills it in"
+    assert form.budget == "quick" and form.mode == "read_only"
+    assert form.fresh_prompt == form.prompt
     assert REPORT in form.prompt, "an agent that starts afresh has the report"
     assert "Fill `quality`" in form.prompt, "scored once the review is written"
     [draft] = await h.store.list_actions(
@@ -156,6 +158,9 @@ async def _post_first_review(h: Harness, form_result: dict | None = None) -> Non
 async def test_followup_runs_blind_full_review_then_reconciles_in_same_session(
     h: Harness,
 ) -> None:
+    profile = await h.service.profiles.active(REPO)
+    assert profile is not None
+    profile.review.followup_mode = "blind_full"
     await _post_first_review(h)
     pr = await h.forge.get_pr(REPO, 42)
     h.forge.put_pr(pr.model_copy(update={"head_sha": "b" * 40}))
@@ -247,7 +252,11 @@ async def test_followup_runs_blind_full_review_then_reconciles_in_same_session(
 
 
 async def test_approved_new_commits_also_uses_blind_full_review(h: Harness) -> None:
-    """Commits after an approval run the exact same blind full review + reconcile flow."""
+    """Commits after an approval run the exact same blind full review + reconcile flow
+    when ``review.followup_mode == 'blind_full'``."""
+    profile = await h.service.profiles.active(REPO)
+    assert profile is not None
+    profile.review.followup_mode = "blind_full"
     bot = h.forge.login
     pr = await h.forge.get_pr(REPO, 42)
     h.forge.put_pr(
@@ -323,6 +332,9 @@ async def test_followup_excludes_previously_resolved_findings_and_advances_next_
 ) -> None:
     """On round 3, findings already resolved in round 2 are omitted from Stage 2's open
     list, while ``next_id`` advances past all prior IDs (including resolved ones)."""
+    profile = await h.service.profiles.active(REPO)
+    assert profile is not None
+    profile.review.followup_mode = "blind_full"
     bot = h.forge.login
     pr = await h.forge.get_pr(REPO, 42)
     h.forge.put_pr(
@@ -628,3 +640,201 @@ async def test_filter_proposal_findings_endpoint_updates_draft_and_converges(
         assert [f["id"] for f in updated["result"]["findings"]] == ["F2"]
         assert "Real bug" not in updated["body"]
         assert "Nitpick" in updated["body"]
+
+
+async def test_filter_proposal_findings_preserves_own_format_and_diff_ranges(
+    h: Harness, tmp_path: Path
+) -> None:
+    """POST /api/proposals/{id}/findings preserves own_format (even when section
+    keys are a subset of template or for pre-existing drafts without own_format),
+    prunes dropped findings from sections, honors diff hunk ranges so out-of-hunk
+    findings don't become invalid inline comments, and re-warms translation."""
+    from httpx import ASGITransport, AsyncClient
+
+    from auto_maintainer.playbooks.translate import drain_pretranslations
+    from auto_maintainer.web.app import create_app
+
+    profile = await h.service.profiles.active(REPO)
+    assert profile is not None
+    profile.languages.internal = "zh"
+    profile.review.skill = "repo:.agents/skills/review-pr/SKILL.md"
+    h.forge.diffs[(REPO, 42)] = h.service.a.workspace.diff_text
+
+    # Provide a skill-owned review whose section keys ("Summary", "Findings") are a
+    # subset of the default template, plus an out-of-hunk finding (line=99) and a
+    # valid in-hunk finding (line=1).
+    h.runner.on(
+        "form",
+        lambda t: {
+            "summary": "Skill review.",
+            "sections": {
+                "Summary": "**Changes requested** · 2 major · head `aaaaaaa`",
+                "Findings": (
+                    "| ID | Severity | Title |\n"
+                    "|---|---|---|\n"
+                    "| F1 | Major | In-hunk bug |\n"
+                    "| F2 | Major | Out-of-hunk bug |\n\n"
+                    "#### F2 — Out-of-hunk bug\n\n"
+                    "Out of hunk detail."
+                ),
+            },
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "major",
+                    "category": "correctness",
+                    "title": "In-hunk bug",
+                    "body": "**F1 · major · correctness: In-hunk bug**\n\nFix line 1.",
+                    "path": "src/loader.py",
+                    "line": 1,
+                },
+                {
+                    "id": "F2",
+                    "severity": "major",
+                    "category": "correctness",
+                    "title": "Out-of-hunk bug",
+                    "body": "Out of hunk detail.",
+                    "path": "src/loader.py",
+                    "line": 99,
+                },
+            ],
+            "recommendation": "Changes requested",
+        },
+    )
+    h.runner.on(
+        "translate",
+        lambda t: {"body": "*(中文)* 译文", "comments": ["*(中文)* 行内"]},
+    )
+    await _ask(h)
+    await drain_pretranslations()
+
+    proposals = await h.store.list_proposals(ProposalState.PENDING)
+    review_prop = None
+    for p in proposals:
+        rec = await h.store.get_action(p.action_id)
+        if rec is not None and rec.action.kind == ActionKind.REVIEW_POST:
+            review_prop = p
+            break
+    assert review_prop is not None
+    # Simulate a legacy draft created before own_format was persisted in payload.
+    orig_rec = await h.store.get_action(review_prop.action_id)
+    assert orig_rec is not None
+    assert orig_rec.action.payload.get("own_format") is True
+    legacy_payload = {
+        k: v for k, v in orig_rec.action.payload.items() if k != "own_format"
+    }
+    await h.service.pipeline.save_edits(review_prop.id, "maria", legacy_payload)
+    tr_before = len([t for t in h.runner.tasks if t.kind == "translate"])
+
+    app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.get("/auth/dev?login=maria")
+        csrf = client.cookies.get("am_csrf", "")
+        # Keep both F1 and F2 first: F2 (line 99, out of hunk) must NOT become inline,
+        # and own_format must be inferred cleanly without injecting "### Tests and docs".
+        res_both = await client.post(
+            f"/api/proposals/{review_prop.id}/findings",
+            json={"keep_ids": ["F1", "F2"]},
+            headers={"x-am-csrf": csrf},
+        )
+        assert res_both.status_code == 200, res_both.text
+        p_both = res_both.json()["action"]["action"]["payload"]
+        assert p_both["own_format"] is True
+        assert "### Tests and docs" not in p_both["body"]
+        assert [(c["path"], c["line"]) for c in p_both["comments"]] == [
+            ("src/loader.py", 1)
+        ]
+        assert p_both["comments"][0]["body"].count("**F1") == 1
+
+        # Now drop F2 and keep only F1.
+        res_one = await client.post(
+            f"/api/proposals/{review_prop.id}/findings",
+            json={"keep_ids": ["F1"]},
+            headers={"x-am-csrf": csrf},
+        )
+        assert res_one.status_code == 200, res_one.text
+        p_one = res_one.json()["action"]["action"]["payload"]
+        assert "**Changes requested** · 1 major · head `aaaaaaa`" in p_one["body"]
+        assert "| F2 |" not in p_one["body"]
+        assert "#### F2" not in p_one["body"]
+        assert "### Tests and docs" not in p_one["body"]
+
+    await drain_pretranslations()
+    assert len([t for t in h.runner.tasks if t.kind == "translate"]) > tr_before
+
+
+async def test_adaptive_followup_uses_delta_for_small_push_and_escalates_for_large_or_force_push(
+    h: Harness,
+) -> None:
+    """Default ``review.followup_mode='auto'`` runs a fast focused delta follow-up
+    for small pushes (<= 5 files, <= 150 changed lines), escalates to a blind full
+    review for larger pushes, and falls back to blind full when ``previous_sha`` is
+    unreachable after a force-push."""
+    await _post_first_review(h)
+    pr = await h.forge.get_pr(REPO, 42)
+    h.forge.put_pr(pr.model_copy(update={"head_sha": "b" * 40}))
+
+    # 1. Small push (1 file, 2 changed lines) -> focused delta follow-up.
+    h.runner.on(
+        "followup",
+        lambda t: AgentResult(
+            runtime="scripted", ok=True, text="# Delta follow-up", session="s-delta"
+        ),
+    )
+    h.runner.on(
+        "form",
+        lambda t: {
+            "statuses": [{"id": "F1", "status": "resolved", "fixed_in": "b" * 40}],
+            "new_findings": [],
+            "summary": "Fixed F1.",
+            "recommendation": "Ready",
+        },
+    )
+    await _ask(h)
+
+    [fu_delta] = _tasks(h, "followup")
+    assert "focused delta follow-up" in fu_delta.prompt
+    assert f"git diff {'a' * 40}..HEAD" in fu_delta.prompt
+    assert "The last batch is skipped" in fu_delta.prompt
+    form_delta = _tasks(h, "form")[-1]
+    assert form_delta.budget == "quick"
+    assert "do not review again or run commands" in form_delta.prompt
+    delta_jobs = [
+        j
+        for j in await h.store.list_jobs()
+        if j.playbook == "followup" and not (j.result or {}).get("handed_to")
+    ]
+    assert delta_jobs[-1].result["followup_scope"] == "delta"
+    assert delta_jobs[-1].result["delta_files"] == 1
+    assert delta_jobs[-1].result["delta_lines"] == 2
+
+    # 2. Large push (>150 changed lines) -> escalates automatically to blind_full.
+    big_diff = (
+        "diff --git a/src/loader.py b/src/loader.py\n"
+        "--- a/src/loader.py\n+++ b/src/loader.py\n"
+        "@@ -1,1 +1,160 @@\n" + "".join(f"+line_{i} = {i}\n" for i in range(160))
+    )
+    h.service.a.workspace.diffs_by_range[("a" * 40, "c" * 40)] = big_diff
+    h.forge.put_pr(pr.model_copy(update={"head_sha": "c" * 40}))
+    await _ask(h)
+
+    fu_big = _tasks(h, "followup")[-1]
+    assert "fresh, independent full review" in fu_big.prompt
+    assert "The last batch is skipped" not in fu_big.prompt
+    big_jobs = [
+        j
+        for j in await h.store.list_jobs()
+        if j.playbook == "followup" and not (j.result or {}).get("handed_to")
+    ]
+    assert any(j.result.get("followup_scope") == "blind_full" for j in big_jobs)
+
+    # 3. Force-push where previous_sha is unreachable (diff None) -> falls back to blind_full.
+    h.service.a.workspace.diffs_by_range[("a" * 40, "d" * 40)] = None
+    h.forge.put_pr(pr.model_copy(update={"head_sha": "d" * 40}))
+    await _ask(h)
+
+    fu_force = _tasks(h, "followup")[-1]
+    assert "fresh, independent full review" in fu_force.prompt
+    assert "The last batch is skipped" not in fu_force.prompt

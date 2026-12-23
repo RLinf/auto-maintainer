@@ -595,6 +595,118 @@ def test_dropped_inline_findings_stay_in_the_main_comment_with_own_findings_sect
     )
 
 
+def test_filter_review_findings_prunes_own_format_sections_and_verdict() -> None:
+    """Filtering findings on a skill-owned review prunes dropped table rows and
+    #### F<n> subsections, updates leading verdict/count lines, avoids stray empty
+    headings or duplicate advisory blocks, and preserves unplaced no-line findings."""
+    from auto_maintainer.domain.review import filter_review_findings
+
+    profile = RepoProfile(repo="acme/widget")
+    result = ReviewResult.model_validate(
+        {
+            "summary": "Skill review.",
+            "recommendation": "Changes requested",
+            "sections": {
+                "": "**Changes requested** · 1 critical, 1 major, 1 minor · head `abc1234`",
+                "Reproduction": "Not run.",
+                "Findings": (
+                    "| ID | Severity | Category | Title | Location | Posted |\n"
+                    "|---|---|---|---|---|---|\n"
+                    "| F1 | Critical | correctness | Race condition | `x.py:12` | inline |\n"
+                    "| F2 | Major | design | Missing guard | `x.py:99` | here |\n"
+                    "| F3 | Minor | style | Rename var | `x.py:13` | here |\n\n"
+                    "#### F2 — Missing guard\n\n"
+                    "Long detail for F2 that must be pruned when unchecked.\n\n"
+                    "#### F3 — Rename var\n\n"
+                    "Detailed note for F3 that should stay without a duplicate details block."
+                ),
+            },
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "critical",
+                    "category": "correctness",
+                    "title": "Race condition",
+                    "body": "**F1 · critical · correctness: Race condition**\n\nUnsafe shared dict.",
+                    "path": "x.py",
+                    "line": 12,
+                },
+                {
+                    "id": "F2",
+                    "severity": "major",
+                    "category": "design",
+                    "title": "Missing guard",
+                    "body": "Long detail for F2.",
+                    "path": "x.py",
+                    "line": None,
+                },
+                {
+                    "id": "F3",
+                    "severity": "minor",
+                    "category": "style",
+                    "title": "Rename var",
+                    "body": "Detailed note for F3.",
+                    "path": "x.py",
+                    "line": 13,
+                },
+            ],
+        }
+    )
+
+    # Initial render: no stray "### " for empty preamble key, F1 heading isn't doubled,
+    # and F3 isn't duplicated into <details> because #### F3 is already in Findings.
+    initial = render_review(result, profile, {"x.py"}, own_format=True)
+    assert initial.body.startswith(
+        "**Changes requested** · 1 critical, 1 major, 1 minor · head `abc1234`"
+    )
+    assert "### \n" not in initial.body
+    assert len(initial.comments) == 1
+    assert initial.comments[0].body.count("**F1") == 1
+    assert "<details>" not in initial.body
+
+    # Uncheck F1 and F2, keep only F3 (minor).
+    filtered = filter_review_findings(result, {"F3"}, profile)
+    assert filtered.recommendation == "Ready"
+    rendered = render_review(filtered, profile, {"x.py"}, own_format=True)
+    assert rendered.comments == []
+    assert rendered.body.startswith("**Ready** · 1 minor · head `abc1234`")
+    assert "| F1 |" not in rendered.body
+    assert "| F2 |" not in rendered.body
+    assert "| F3 |" in rendered.body
+    assert "#### F2" not in rendered.body
+    assert "Long detail for F2" not in rendered.body
+    assert "#### F3 — Rename var" in rendered.body
+    assert "<details>" not in rendered.body
+
+    # Uncheck every finding -> empty table collapses to "No findings.".
+    empty = filter_review_findings(result, set(), profile)
+    rendered_empty = render_review(empty, profile, {"x.py"}, own_format=True)
+    assert rendered_empty.body.startswith("**Ready** · no findings · head `abc1234`")
+    assert "| ID |" not in rendered_empty.body
+    assert "No findings." in rendered_empty.body
+
+    # Unplaced blocking finding with line=None not detailed in Findings is still shown.
+    no_line = ReviewResult.model_validate(
+        {
+            "summary": "s",
+            "recommendation": "Changes requested",
+            "sections": {"Findings": "| ID | Severity |\n|---|---|\n| F1 | Major |"},
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "major",
+                    "category": "design",
+                    "title": "Cross-file contract",
+                    "body": "Needs alignment across modules.",
+                }
+            ],
+        }
+    )
+    rendered_no_line = render_review(no_line, profile, {"x.py"}, own_format=True)
+    assert "**F1 · major · design: Cross-file contract**" in rendered_no_line.body
+    assert "Needs alignment across modules." in rendered_no_line.body
+
+
 def test_scoring_boosts_are_capped_and_expire() -> None:
     goals = [
         StageGoal(id="A", title="a", keywords=["ascend"], boost=4),

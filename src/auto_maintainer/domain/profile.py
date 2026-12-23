@@ -241,6 +241,15 @@ class Review(_Section):
     """How the reviewing agent judges the PR's quality from 0 to 100, once its review
     is written; ``None`` uses the service's default
     (``playbooks.prompts.DEFAULT_QUALITY_GUIDE``)."""
+    followup_mode: Literal["auto", "blind_full", "delta"] = "auto"
+    """How follow-up reviews audit commits pushed after an earlier review.
+    ``auto`` (default): small, targeted fix pushes (at most 5 non-generated files
+    and 150 changed lines since the last reviewed commit) run a fast focused delta
+    follow-up checking earlier open findings and the touched modules; larger pushes
+    (or force-pushes where the prior commit is unreachable) escalate to a blind
+    independent full review + reconciliation. ``blind_full`` always runs a blind
+    full review; ``delta`` always runs a focused delta follow-up when the prior
+    commit is reachable."""
     reproduce_mode: Literal["propose", "auto", "manual"] = "propose"
     """How heavy end-to-end reproductions requested by a review agent
     (``lab --reproduce``) are handled (in-review ad-hoc testing via ``lab -- '...'``

@@ -92,10 +92,14 @@ async def fill_form(
     model: type[M],
     prompt: str,
     workdir: Path,
+    *,
+    quick: bool = True,
 ) -> M:
     """The report in ``answer`` as ``model``: the agent that wrote it fills the form
     in its own session (another agent of the route, from ``prompt`` alone, when it
-    cannot)."""
+    cannot). Runs read-only with ``budget="quick"`` (low effort and the agent's
+    ``quick_model`` when configured) so structured extraction never spends heavy
+    review reasoning time."""
     done = answered(answer, model)
     if done is not None:
         return done
@@ -103,7 +107,10 @@ async def fill_form(
         AgentTask(
             kind=TaskKind.FORM,
             prompt=prompt,
+            fresh_prompt=prompt,
             workdir=workdir,
+            mode="read_only",
+            budget="quick" if quick else "normal",
             output_schema=model.model_json_schema(),
             repo=ctx.repo,
         ),

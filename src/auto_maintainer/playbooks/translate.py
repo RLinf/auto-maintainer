@@ -78,6 +78,7 @@ _QUOTED_RE = re.compile(r'"[^"\n]{1,200}"|“[^”\n]{1,200}”|「[^」\n]{1,20
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 
 _IN_FLIGHT: dict[tuple[int, str], asyncio.Task[dict[str, Any]]] = {}
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
 
 
 class TranslationError(RuntimeError):
@@ -211,27 +212,29 @@ async def translate_texts_core(
         res = await existing_task
         return {**res, "cached": True}
 
-    async def _run() -> dict[str, Any]:
+    async def _translate_chunk(
+        chunk_body: str, chunk_comments: list[str]
+    ) -> Translation:
         workdir = scratch_dir / "translate"
         workdir.mkdir(parents=True, exist_ok=True)
         prompt = "\n\n".join(
             [
                 TRANSLATE.format(language=language),
-                untrusted("review.body", body, 60_000),
+                untrusted("review.body", chunk_body, 60_000),
                 *(
                     [
                         untrusted(
                             "review.inline_comments",
                             "\n\n".join(
-                                f"[{i + 1}]\n{c}" for i, c in enumerate(comments)
+                                f"[{i + 1}]\n{c}" for i, c in enumerate(chunk_comments)
                             ),
                             40_000,
                         )
                     ]
-                    if comments
+                    if chunk_comments
                     else []
                 ),
-                f"There are {len(comments)} inline comments; return exactly that many.",
+                f"There are {len(chunk_comments)} inline comments; return exactly that many.",
                 schema_hint(Translation.model_json_schema()),
             ]
         )
@@ -255,12 +258,34 @@ async def translate_texts_core(
         if not result.ok or result.structured is None:
             raise TranslationError(f"the translation failed: {result.error}")
         out = Translation.model_validate(result.structured)
-        if len(out.comments) != len(comments):
+        if len(out.comments) != len(chunk_comments):
             # A comment the agent dropped or merged reads as its original.
             out.comments = [
                 out.comments[i] if i < len(out.comments) else c
-                for i, c in enumerate(comments)
+                for i, c in enumerate(chunk_comments)
             ]
+        return out
+
+    async def _run() -> dict[str, Any]:
+        total_chars = len(body) + sum(len(c) for c in comments)
+        if comments and total_chars > 10_000:
+            # Split long reviews into parallel body + inline-comment batches so
+            # fast/small models never hit output-token truncation at the end.
+            batch_size = 6
+            batches = [
+                comments[i : i + batch_size]
+                for i in range(0, len(comments), batch_size)
+            ]
+            body_part, *comment_parts = await asyncio.gather(
+                _translate_chunk(body, []),
+                *(_translate_chunk("", batch) for batch in batches),
+            )
+            merged_comments: list[str] = []
+            for part in comment_parts:
+                merged_comments.extend(part.comments)
+            out = Translation(body=body_part.body, comments=merged_comments)
+        else:
+            out = await _translate_chunk(body, comments)
         saved = out.model_dump()
         await store.set_state(key, saved)
         return {**saved, "to": to, "cached": False, "unchanged": False}
@@ -403,3 +428,94 @@ async def pretranslate_action(
         requested_by=requested_by or ctx.requested_by or ctx.job.asked_by,
         report_step=ctx.report_step,
     )
+
+
+def schedule_pretranslate_payload(
+    store: Store,
+    agents: AgentRunner,
+    routing: dict[str, Route],
+    scratch_dir: Path,
+    *,
+    profile: RepoProfile | None,
+    action_id: str,
+    repo: str,
+    number: int | None,
+    payload: dict[str, Any],
+    requested_by: str | None = None,
+) -> asyncio.Task[list[str]] | None:
+    """Warm the translation cache for ``payload`` in the background without blocking
+    the calling playbook or request. Readers opening the draft early attach to the
+    same ``_IN_FLIGHT`` task instead of triggering a duplicate translation."""
+    body = payload.get("body")
+    if not isinstance(body, str) or not body.strip():
+        return None
+    snapshot = dict(payload)
+
+    async def _run() -> list[str]:
+        try:
+            return await pretranslate_payload(
+                store,
+                agents,
+                routing,
+                scratch_dir,
+                profile=profile,
+                action_id=action_id,
+                repo=repo,
+                number=number,
+                payload=snapshot,
+                requested_by=requested_by,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning(
+                "background pre-translation failed for %s (%s#%s)",
+                action_id,
+                repo,
+                number,
+                exc_info=True,
+            )
+            return []
+
+    task = asyncio.create_task(_run(), name=f"pretranslate:{action_id}")
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
+
+def schedule_pretranslate_action(
+    ctx: PlaybookContext,
+    action: Action,
+    profile: RepoProfile | None = None,
+    *,
+    requested_by: str | None = None,
+) -> asyncio.Task[list[str]] | None:
+    """Start background pre-translation for ``action`` so review/follow-up jobs
+    finish immediately and release their agent pool slot while the quick-model
+    translation warms the SQLite cache asynchronously."""
+    if action.kind not in POST_LANGUAGE_KINDS:
+        return None
+    return schedule_pretranslate_payload(
+        ctx.store,
+        ctx.agents,
+        ctx.service.routing,
+        ctx.service.scratch_dir,
+        profile=profile or ctx.profile,
+        action_id=action.id,
+        repo=action.repo,
+        number=action.number,
+        payload=action.payload,
+        requested_by=requested_by or ctx.requested_by or ctx.job.asked_by,
+    )
+
+
+async def drain_pretranslations(*, cancel: bool = False) -> None:
+    """Wait for (or cancel on shutdown) any in-flight background pre-translations."""
+    while _BACKGROUND_TASKS:
+        pending = list(_BACKGROUND_TASKS)
+        if cancel:
+            for t in pending:
+                t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        if cancel:
+            break

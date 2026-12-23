@@ -247,11 +247,14 @@ class Harness:
         await self.settle()
 
     async def settle(self) -> None:
+        from ..playbooks.translate import drain_pretranslations
+
         await self.service.bus.drain()
         await self.service.engine.run_until_idle()
         await self.service.actuator.drain()
         await self.service.bus.drain()
         await self.service.engine.run_until_idle()
+        await drain_pretranslations()
 
     async def poll(
         self, repo: str = "acme/widget", reconcile: bool = False

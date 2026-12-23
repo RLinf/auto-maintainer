@@ -113,6 +113,7 @@ QUICK_KINDS = frozenset(
         "ci_diagnose",
         "comment_check",
         "translate",
+        "form",
         "hygiene",
         "issue_comment_triage",
     }
@@ -474,6 +475,12 @@ class AgentRouter:
                     skipped.append(f"{name}: {reason}")
                     continue
                 model = (route.model or task.model) if name == route.primary else None
+                if (
+                    model is None
+                    and is_quick(task)
+                    and getattr(runtime, "provider", None) is None
+                ):
+                    model = getattr(runtime, "quick_model", None)
                 attempt = self._build_attempt(
                     runtime,
                     task,
@@ -527,6 +534,12 @@ class AgentRouter:
             tried_any_slot = False
             for idx, slot in enumerate(ordered):
                 model = (route.model or task.model) if name == route.primary else None
+                if (
+                    model is None
+                    and is_quick(task)
+                    and getattr(runtime, "provider", None) is None
+                ):
+                    model = getattr(runtime, "quick_model", None)
                 if model is None and is_quick(task):
                     model = slot.quick_model or getattr(runtime, "quick_model", None)
                 slot_reason = await self._slot_unusable(
@@ -1348,7 +1361,9 @@ class AgentRouter:
             return runtime, task
         if not setup.use_own:
             updates: dict[str, Any] = {}
-            if setup.model:
+            if setup.model and not (
+                is_quick(task) and (task.model or getattr(runtime, "quick_model", None))
+            ):
                 service_provider = getattr(runtime, "provider", None)
                 if (
                     service_provider is None
@@ -1403,7 +1418,11 @@ class AgentRouter:
             mine.model = model  # type: ignore[attr-defined]
             task = task.model_copy(update={"model": model, "effort": effort})
         else:
-            if setup.model and not setup.provider:
+            if (
+                setup.model
+                and not setup.provider
+                and not (is_quick(task) and getattr(runtime, "quick_model", None))
+            ):
                 mine.model = setup.model  # type: ignore[attr-defined]
                 task = task.model_copy(update={"model": setup.model, "effort": effort})
             else:

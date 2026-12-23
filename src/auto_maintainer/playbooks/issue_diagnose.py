@@ -62,7 +62,7 @@ from ..policy.leak_guard import mentioned
 from .base import Playbook, PlaybookContext, PlaybookResult
 from .issue_evaluate import issue_block, issue_haystack
 from .prompts import schema_hint, untrusted
-from .translate import pretranslate_action
+from .translate import schedule_pretranslate_action
 
 
 class CommentReplyAnswer(BaseModel):
@@ -347,7 +347,9 @@ class IssueDiagnosePlaybook(Playbook):
                 draft_for=requested_by,
             )
             comment.provenance.requested_by = requested_by
-            await pretranslate_action(ctx, comment, profile, requested_by=requested_by)
+            schedule_pretranslate_action(
+                ctx, comment, profile, requested_by=requested_by
+            )
             comment_action_id = comment.id
             actions.append(comment)
 
@@ -515,7 +517,9 @@ class IssueDiagnosePlaybook(Playbook):
                 draft_for=requested_by,
             )
             comment.provenance.requested_by = requested_by
-            await pretranslate_action(ctx, comment, profile, requested_by=requested_by)
+            schedule_pretranslate_action(
+                ctx, comment, profile, requested_by=requested_by
+            )
             comment_action_id = comment.id
             actions.append(comment)
 

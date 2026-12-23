@@ -416,19 +416,23 @@ export function ProposalCard({
   const [postLangOverride, setPostLangOverride] = useState<PostLanguageChoice | null>(null);
   const postLang: PostLanguageChoice = postLangOverride ?? me?.language_prefs?.post_language ?? "repo";
   const effectivePostLang: "en" | "zh" = postLang === "repo" ? repoPubLang : postLang;
+  const payloadComments = useMemo(
+    () => (Array.isArray(payload.comments) ? (payload.comments as InlineComment[]) : []),
+    [payload.comments],
+  );
   const tr = useAutoTranslateAction({
     actionId: action?.id ?? "",
     body: str(payload.body),
-    comments: comments.map((c) => c.body),
+    comments: payloadComments.map((c) => c.body),
     enabled: isTranslatable && !collapsed && (!compact || expanded) && !editing && !raw,
   });
   const displayBody = tr.showingTranslation && tr.translatedBody !== null ? tr.translatedBody : str(payload.body);
   const displayComments = useMemo(
     () =>
       tr.showingTranslation && tr.translatedComments
-        ? comments.map((c, i) => ({ ...c, body: tr.translatedComments?.[i] ?? c.body }))
-        : comments,
-    [comments, tr.showingTranslation, tr.translatedComments],
+        ? payloadComments.map((c, i) => ({ ...c, body: tr.translatedComments?.[i] ?? c.body }))
+        : payloadComments,
+    [payloadComments, tr.showingTranslation, tr.translatedComments],
   );
   const currentTextLang = useMemo(() => {
     if (!isTranslatable) return effectivePostLang;

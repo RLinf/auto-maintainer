@@ -109,7 +109,7 @@ from .fix_talk import fix_draft, fix_turn, pending
 from .jobs import ACTIVE, _job, _payload
 from .live_turns import LiveTurns, Stopped
 from .records import open_door, reading_line
-from .translate import pretranslate_stored_action
+from .translate import schedule_pretranslate_stored_action
 
 log = logging.getLogger(__name__)
 
@@ -1050,7 +1050,7 @@ async def _turn(
                 "not saved."
             )
     for rev_action_id in revised:
-        await pretranslate_stored_action(
+        await schedule_pretranslate_stored_action(
             service, rev_action_id, requested_by=user.login
         )
     changes = [

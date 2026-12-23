@@ -553,6 +553,7 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
   const [quality, setQuality] = useState("");
   const [quick, setQuick] = useState(true);
   const [suggestCiGate, setSuggestCiGate] = useState(false);
+  const [followupMode, setFollowupMode] = useState<"auto" | "blind_full" | "delta">("auto");
   const [reproduceMode, setReproduceMode] = useState<"propose" | "auto" | "manual">("propose");
   const [reproduceGuide, setReproduceGuide] = useState("");
   const [reproduceMinScore, setReproduceMinScore] = useState("");
@@ -564,6 +565,7 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
     setQuality(d.quality_guide ?? d.default_quality_guide);
     setQuick(d.quick_quality);
     setSuggestCiGate(d.suggest_ci_gate);
+    setFollowupMode(d.followup_mode ?? "auto");
     setReproduceMode(d.reproduce_mode ?? "propose");
     setReproduceGuide(d.reproduce_guide ?? "");
     setReproduceMinScore(d.reproduce_min_score == null ? "" : String(d.reproduce_min_score));
@@ -584,6 +586,7 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
         quality_guide: quality,
         quick_quality: quick,
         suggest_ci_gate: suggestCiGate,
+        followup_mode: followupMode,
         reproduce_mode: reproduceMode,
         reproduce_guide: reproduceGuide,
         reproduce_min_score: parsedMinScore.value,
@@ -599,6 +602,7 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
       quality.trim() !== (d.quality_guide ?? d.default_quality_guide).trim() ||
       quick !== d.quick_quality ||
       suggestCiGate !== d.suggest_ci_gate ||
+      followupMode !== (d.followup_mode ?? "auto") ||
       reproduceMode !== (d.reproduce_mode ?? "propose") ||
       reproduceGuide.trim() !== (d.reproduce_guide ?? "").trim() ||
       parsedMinScore.value !== d.reproduce_min_score);
@@ -673,6 +677,30 @@ function ReviewGuidesSection({ repo }: { repo: string }) {
             </span>
           </label>
           <div className="stack" style={{ gap: 10 }}>
+            <label className="stack" style={{ gap: 6 }}>
+              <span className="row" style={{ gap: 8 }}>
+                <strong>{t("Follow-up review scope")}</strong>
+                <span className={`pill ${followupMode === "blind_full" ? "status-warn" : "status-ok"}`}>
+                  {followupMode === "auto"
+                    ? t("Adaptive (auto)")
+                    : followupMode === "blind_full"
+                      ? t("Always blind full")
+                      : t("Focused delta")}
+                </span>
+              </span>
+              <span className="small muted">
+                {t("Adaptive mode runs a fast focused delta follow-up for small fix pushes (at most 5 files and 150 changed lines) and automatically escalates larger pushes to a full blind review. Use Full review on a PR page whenever you want a full pass.")}
+              </span>
+              <select
+                value={followupMode}
+                onChange={(e) => setFollowupMode(e.target.value as "auto" | "blind_full" | "delta")}
+                style={{ maxWidth: 360 }}
+              >
+                <option value="auto">{t("Adaptive — delta for small pushes, blind full for large (recommended)")}</option>
+                <option value="blind_full">{t("Always blind full review")}</option>
+                <option value="delta">{t("Always focused delta")}</option>
+              </select>
+            </label>
             <label className="stack" style={{ gap: 6 }}>
               <span className="row" style={{ gap: 8 }}>
                 <strong>{t("Full end-to-end reproduction during reviews")}</strong>

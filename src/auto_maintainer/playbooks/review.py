@@ -111,7 +111,7 @@ from .review_session import (
     stop_processes,
     testing_block,
 )
-from .translate import pretranslate_action
+from .translate import schedule_pretranslate_action
 
 
 class Verdict(BaseModel):
@@ -367,6 +367,7 @@ class ReviewPlaybook(Playbook):
                 runtime=runtime,
                 kind="review",
                 result=result.model_dump(mode="json"),
+                own_format=own_format,
             ),
             number=pr.number,
             head_sha=pr.head_sha,
@@ -375,7 +376,7 @@ class ReviewPlaybook(Playbook):
             hints=hints,
             draft_for=request.by if request else None,
         )
-        await pretranslate_action(
+        schedule_pretranslate_action(
             ctx, review_action, profile, requested_by=request.by if request else None
         )
         actions = [review_action]

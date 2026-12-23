@@ -144,3 +144,144 @@ async def test_pretranslation_failure_never_blocks_review_draft(demo) -> None:
             if p["action"]["action"]["kind"] == "review.post"
         ]
         assert len(drafts) == 1
+
+
+async def test_background_pretranslation_does_not_block_review_job_and_dedups(
+    demo,
+) -> None:
+    """Review jobs finish and create their proposal immediately without waiting on
+    pre-translation; a reader opening the draft while background translation is in
+    flight shares that single translation run."""
+    import asyncio
+
+    from auto_maintainer.domain.agents import AgentResult, TaskKind
+    from auto_maintainer.playbooks.translate import drain_pretranslations
+
+    h, app = demo
+    profile = await h.service.profiles.active(REPO)
+    assert profile is not None
+    profile.languages.internal = "zh"
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_translate(task):
+        started.set()
+        await release.wait()
+        return AgentResult(
+            runtime="fake",
+            ok=True,
+            structured={
+                "body": "*(中文)* 慢速后台翻译结果",
+                "comments": ["*(中文)* 行内评论"],
+            },
+        )
+
+    h.runner.on(TaskKind.TRANSLATE, slow_translate)
+
+    async with _as(app, "maria") as maria:
+        await maria.post("/api/reviews", json={"prs": [{"repo": REPO, "number": 42}]})
+        # Run engine & actuator WITHOUT draining background pre-translations:
+        # the review job must already be DONE and the proposal must already exist!
+        await h.service.bus.drain()
+        await h.service.engine.run_until_idle()
+        await h.service.actuator.drain()
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        review_jobs = [j for j in await h.store.list_jobs() if j.playbook == "review"]
+        assert review_jobs and review_jobs[-1].status == "done"
+        [draft] = [
+            p
+            for p in (await maria.get("/api/proposals")).json()
+            if p["action"]["action"]["kind"] == "review.post"
+        ]
+        action_id = draft["action_id"]
+
+        # Browser requests translation while background pre-translation is still in flight:
+        # it attaches to the same in-flight task (no second translate call!).
+        req = asyncio.create_task(
+            maria.post(f"/api/actions/{action_id}/translate", json={"to": "zh"})
+        )
+        await asyncio.sleep(0.05)
+        release.set()
+        resp = await req
+        assert resp.status_code == 200
+        assert resp.json()["body"] == "*(中文)* 慢速后台翻译结果"
+        await drain_pretranslations()
+        assert len([t for t in h.runner.tasks if t.kind == "translate"]) == 1
+
+
+async def test_long_review_translation_splits_body_and_comment_batches_in_parallel(
+    demo,
+) -> None:
+    """Large reviews (>10,000 chars with inline comments) translate the main body
+    and inline-comment batches in parallel to prevent output truncation."""
+    from auto_maintainer.domain.agents import AgentResult, TaskKind
+    from auto_maintainer.playbooks.translate import translate_texts_core
+
+    h, _app = demo
+    calls: list[tuple[str, int]] = []
+
+    def handler(task):
+        has_body = "Detailed review finding explanation" in task.prompt
+        import re
+
+        m = re.search(r"There are (\d+) inline comments", task.prompt)
+        count = int(m.group(1)) if m else 0
+        calls.append(("body" if count == 0 and has_body else "comments", count))
+        if count == 0:
+            return AgentResult(
+                runtime="fake",
+                ok=True,
+                structured={"body": "*(中文)* 完整正文翻译", "comments": []},
+            )
+        # Echo translated versions of each inline comment in the batch in order.
+        markers = re.findall(r"\[(\d+)\]\n(Comment #\d+[^\n]*)", task.prompt)
+        return AgentResult(
+            runtime="fake",
+            ok=True,
+            structured={
+                "body": "",
+                "comments": [f"*(中文)* {text}" for _, text in markers],
+            },
+        )
+
+    h.runner.on(TaskKind.TRANSLATE, handler)
+
+    long_body = ("Detailed review finding explanation in English.\n" * 240).strip()
+    comments = [f"Comment #{i + 1}: check edge case {i + 1}." for i in range(8)]
+    assert len(long_body) > 10_000
+
+    route = h.service.settings.routing["translate"]
+    out = await translate_texts_core(
+        h.store,
+        h.runner,
+        route,
+        h.service.settings.scratch_dir,
+        repo=REPO,
+        number=42,
+        body=long_body,
+        comments=comments,
+        to="zh",
+        cache_scope="act-long",
+    )
+    assert out["body"] == "*(中文)* 完整正文翻译"
+    assert out["comments"] == [f"*(中文)* {c}" for c in comments]
+    assert sorted(calls) == [("body", 0), ("comments", 2), ("comments", 6)]
+
+    # Second call hits SQLite cache with 0 extra translate runs.
+    again = await translate_texts_core(
+        h.store,
+        h.runner,
+        route,
+        h.service.settings.scratch_dir,
+        repo=REPO,
+        number=42,
+        body=long_body,
+        comments=comments,
+        to="zh",
+        cache_scope="act-long",
+    )
+    assert again["cached"] is True
+    assert again["comments"] == out["comments"]
+    assert len(calls) == 3

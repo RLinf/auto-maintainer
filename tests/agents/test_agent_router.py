@@ -623,10 +623,12 @@ async def test_a_person_without_the_services_agents_runs_on_their_own_only() -> 
 
 
 async def test_quick_tasks_run_on_an_agents_quick_model() -> None:
-    """The service settings' ``quick_model`` takes triage, scores, and other short
-    answers, unless the route names a model; other work keeps the agent's model."""
+    """The service settings' ``quick_model`` takes triage, scores, form, translate,
+    and other short answers, unless the route names a model; other work keeps the
+    agent's model."""
     a = ScriptedAgentRuntime("a", default={"ok": True})
     a.quick_model = "fast"  # type: ignore[attr-defined]
+    a.effort = "high"  # type: ignore[attr-defined]
     router, _ = _router(a)
     route = Route(primary="a")
     for task in (
@@ -634,10 +636,103 @@ async def test_quick_tasks_run_on_an_agents_quick_model() -> None:
         _task(kind=TaskKind.REVIEW),
         _task(kind=TaskKind.REVIEW, budget="quick"),
         _task(kind=TaskKind.CI_DIAGNOSE),
+        _task(kind=TaskKind.FORM, budget="quick"),
+        _task(kind=TaskKind.TRANSLATE, budget="quick"),
     ):
         await router.run(task, route)
     await router.run(_task(kind=TaskKind.TRIAGE), Route(primary="a", model="named"))
-    assert [t.model for t in a.tasks] == ["fast", None, "fast", "fast", "named"]
+    assert [t.model for t in a.tasks] == [
+        "fast",
+        None,
+        "fast",
+        "fast",
+        "fast",
+        "fast",
+        "named",
+    ]
+    # budget="quick" forces low effort even when the runtime itself defaults to high.
+    assert a.tasks[1].effort == "high"
+    assert a.tasks[4].effort == "low"
+    assert a.tasks[5].effort == "low"
+
+
+async def test_personal_heavy_model_does_not_override_quick_model_for_translate_or_form() -> (
+    None
+):
+    """A user's personal model choice (e.g. a heavy review model on the service
+    account or their own CLI sign-in) applies to normal tasks such as review, but
+    quick tasks (translate, form) still use ``quick_model`` and low effort."""
+    from auto_maintainer.domain.agents import PersonalAgent
+
+    svc_rt = ScriptedAgentRuntime("a", default={"ok": True})
+    svc_rt.quick_model = "fast-mini"  # type: ignore[attr-defined]
+    svc_rt.effort = "high"  # type: ignore[attr-defined]
+
+    own_rt = _own("b", [])
+    own_rt.quick_model = "fast-mini"  # type: ignore[attr-defined]
+    own_rt.effort = "high"  # type: ignore[attr-defined]
+
+    class People(_People):
+        async def get(self, login: str) -> dict[str, object]:
+            return {
+                "a": PersonalAgent(
+                    agent="a", use_own=False, model="heavy-pro", effort="high"
+                ),
+                "b": PersonalAgent(
+                    agent="b", use_own=True, model="heavy-pro", effort="high"
+                ),
+            }
+
+    router, _ = _router(svc_rt, own_rt)
+    router.people = People()  # type: ignore[assignment]
+
+    # Service account: review gets heavy-pro/high; translate & form get fast-mini/low.
+    route_a = Route(primary="a")
+    await router.run(
+        _task(kind=TaskKind.REVIEW, requested_by="maria", agent_chosen=True), route_a
+    )
+    await router.run(
+        _task(
+            kind=TaskKind.TRANSLATE,
+            budget="quick",
+            requested_by="maria",
+            agent_chosen=True,
+        ),
+        route_a,
+    )
+    await router.run(
+        _task(
+            kind=TaskKind.FORM,
+            budget="quick",
+            requested_by="maria",
+            agent_chosen=True,
+        ),
+        route_a,
+    )
+    assert [(t.model, t.effort) for t in svc_rt.tasks] == [
+        ("heavy-pro", "high"),
+        ("fast-mini", "low"),
+        ("fast-mini", "low"),
+    ]
+
+    # Personal CLI sign-in (no custom API): review gets heavy-pro/high; translate gets fast-mini/low.
+    route_b = Route(primary="b")
+    await router.run(
+        _task(kind=TaskKind.REVIEW, requested_by="maria", agent_chosen=True), route_b
+    )
+    await router.run(
+        _task(
+            kind=TaskKind.TRANSLATE,
+            budget="quick",
+            requested_by="maria",
+            agent_chosen=True,
+        ),
+        route_b,
+    )
+    assert [(t.model, t.effort) for t in own_rt.tasks] == [
+        ("heavy-pro", "high"),
+        ("fast-mini", "low"),
+    ]
 
 
 async def test_a_runtime_that_answered_is_not_probed_on_every_page() -> None:

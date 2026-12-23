@@ -1077,6 +1077,8 @@ export interface ReviewGuides {
   quick_quality: boolean;
   /** Whether a ready first review proposes the repository's ci_gate label. */
   suggest_ci_gate: boolean;
+  /** How follow-up reviews audit new pushes: auto (default), blind_full, or delta. */
+  followup_mode?: "auto" | "blind_full" | "delta";
   /** How review-triggered reproductions (lab --reproduce) run: propose (default), auto, or manual. */
   reproduce_mode: "propose" | "auto" | "manual";
   /** Natural-language guidance on which PRs warrant full end-to-end reproduction. */

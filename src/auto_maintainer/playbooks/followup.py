@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from ..domain.actions import (
     ActionHints,
@@ -65,6 +66,7 @@ from .base import (
 from .feedback import declined_labels, rejections_block, rejections_on
 from .person_notes import load_notes, notes_block
 from .prompts import (
+    FOLLOWUP_DELTA_FORM,
     FOLLOWUP_FORM,
     NOTHING_RUNS,
     accepted_labels,
@@ -107,10 +109,32 @@ from .review_session import (
     stop_processes,
     testing_block,
 )
-from .translate import pretranslate_action
+from .translate import schedule_pretranslate_action
 
 _FINDING_ID_RE = re.compile(r"^F(\d+)$", re.IGNORECASE)
 _MARKER_ID_RE = re.compile(r"\*\*F(\d+)\s*·", re.IGNORECASE)
+
+FOLLOWUP_DELTA_MAX_FILES = 5
+"""Maximum non-generated files changed since ``previous_sha`` for
+``review.followup_mode: auto`` to run a fast focused delta follow-up."""
+FOLLOWUP_DELTA_MAX_LINES = 150
+"""Maximum added+removed non-generated lines since ``previous_sha`` for
+``review.followup_mode: auto`` to run a fast focused delta follow-up."""
+
+
+def delta_diff_stats(diff_text: str) -> tuple[int, int]:
+    """Count ``(files, changed_lines)`` in a unified diff (already filtered by
+    ``without_generated``)."""
+    files = 0
+    lines = 0
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            files += 1
+        elif (line.startswith("+") and not line.startswith("+++")) or (
+            line.startswith("-") and not line.startswith("---")
+        ):
+            lines += 1
+    return files, lines
 
 
 @dataclass(frozen=True)
@@ -254,11 +278,17 @@ class Followup(Playbook):
             pr.repo, pr.number, pr.head_sha, info.default_branch
         )
         succeeded = False
+        followup_scope: Literal["delta", "blind_full"] = "blind_full"
+        delta_files: int | None = None
+        delta_lines: int | None = None
         try:
             diff = without_generated(
                 await ctx.workspace.diff(
                     workdir, f"origin/{info.default_branch}", pr.head_sha
                 )
+            )
+            followup_scope, delta_files, delta_lines = await self._choose_scope(
+                ctx, workdir, previous_sha, pr.head_sha, profile
             )
             if answer is None:
                 answer = await ctx.ask(
@@ -271,6 +301,12 @@ class Followup(Playbook):
                             info.default_branch,
                             workdir,
                             machine,
+                            scope=followup_scope,
+                            previous_sha=previous_sha,
+                            prior=prior,
+                            approved=cls.state == ReviewState.APPROVED_NEW_COMMITS,
+                            delta_files=delta_files,
+                            delta_lines=delta_lines,
                             allow_auto_reproduce=bool(request and request.reproduce),
                         ),
                         workdir=workdir,
@@ -309,7 +345,7 @@ class Followup(Playbook):
                 prior_block = (
                     "Earlier open findings to reconcile:\n"
                     "(none — no earlier findings remain open; leave `statuses` empty "
-                    "and put every confirmed finding from your independent review into "
+                    "and put every confirmed finding from your review into "
                     "`new_findings`.)"
                 )
             else:
@@ -319,12 +355,15 @@ class Followup(Playbook):
                     "the PR have open findings, include their statuses, otherwise "
                     "leave `statuses` empty.)"
                 )
+            form_template = (
+                FOLLOWUP_DELTA_FORM if followup_scope == "delta" else FOLLOWUP_FORM
+            )
             result = await fill_form(
                 ctx,
                 answer,
                 FollowupResult,
                 form_prompt(
-                    FOLLOWUP_FORM.format(
+                    form_template.format(
                         since_line=since_line,
                         next_id=prior.next_id,
                         recommendations=recommendations_line(profile),
@@ -407,7 +446,7 @@ class Followup(Playbook):
             hints=hints,
             draft_for=request.by if request else None,
         )
-        await pretranslate_action(
+        schedule_pretranslate_action(
             ctx, followup_action, profile, requested_by=request.by if request else None
         )
         actions = [followup_action]
@@ -479,10 +518,46 @@ class Followup(Playbook):
                 "statuses": len(result.statuses),
                 "new": len(result.new_findings),
                 "labels": result.labels,
+                "followup_scope": followup_scope,
+                **(
+                    {"delta_files": delta_files, "delta_lines": delta_lines}
+                    if delta_files is not None and delta_lines is not None
+                    else {}
+                ),
                 **machine.summary(pr.head_sha),
                 **repro_summary,
             },
         )
+
+    async def _choose_scope(
+        self,
+        ctx: PlaybookContext,
+        workdir: Path,
+        previous_sha: str | None,
+        head_sha: str,
+        profile: RepoProfile,
+    ) -> tuple[Literal["delta", "blind_full"], int | None, int | None]:
+        """Decide whether this follow-up runs a fast focused ``delta`` audit or a
+        ``blind_full`` review of the whole PR."""
+        mode = profile.review.followup_mode
+        if mode == "blind_full" or not previous_sha:
+            return "blind_full", None, None
+        changed = await ctx.workspace.changed_files(workdir, previous_sha, head_sha)
+        if changed is None:
+            # Force-push or unreachable prior commit: fall back to blind full review.
+            return "blind_full", None, None
+        delta_diff = without_generated(
+            await ctx.workspace.diff(workdir, previous_sha, head_sha)
+        )
+        delta_files, delta_lines = delta_diff_stats(delta_diff)
+        if mode == "delta":
+            return "delta", delta_files, delta_lines
+        if (
+            delta_files <= FOLLOWUP_DELTA_MAX_FILES
+            and delta_lines <= FOLLOWUP_DELTA_MAX_LINES
+        ):
+            return "delta", delta_files, delta_lines
+        return "blind_full", delta_files, delta_lines
 
     async def _prompt(
         self,
@@ -493,21 +568,69 @@ class Followup(Playbook):
         workdir: Path,
         machine: ReviewMachine,
         *,
+        scope: Literal["delta", "blind_full"] = "blind_full",
+        previous_sha: str | None = None,
+        prior: _PriorFindings | None = None,
+        approved: bool = False,
+        delta_files: int | None = None,
+        delta_lines: int | None = None,
         allow_auto_reproduce: bool = False,
     ) -> str:
-        """Stage 1 of a follow-up review: a blind, independent full review of the
-        entire PR diff against ``origin/{base_ref}``. Earlier findings and prior
-        rejected proposals stay out of this turn so the agent does not anchor on
-        them; reconciling earlier findings happens in Stage 2 (``FOLLOWUP_FORM``)."""
-        blind_scope = (
-            f"Perform a fresh, independent full review of the entire PR diff "
-            f"(`origin/{base_ref}...HEAD`), not only the latest commits. Audit every "
-            "changed area thoroughly from scratch for bugs, regressions, "
-            "contract/invariant violations, and design issues without reading or "
-            "anchoring on earlier review comments or findings — even if earlier "
-            "reviews exist on the PR. Reconciling earlier findings against your "
-            "review happens in a separate step after you finish this report."
-        )
+        """Stage 1 of a follow-up review.
+
+        - ``blind_full``: a blind, independent full review of the entire PR diff
+          against ``origin/{base_ref}`` (unanchored by earlier findings; Stage 2
+          reconciles earlier findings).
+        - ``delta``: a fast focused follow-up for small incremental pushes, checking
+          earlier open findings against ``git diff {previous_sha}..HEAD`` and
+          auditing the changed hunks and their touched modules/callers without
+          re-reading untouched files across the whole PR.
+        """
+        extra_blocks: list[str] = []
+        if scope == "delta" and previous_sha:
+            size_hint = (
+                f" ({delta_files} files, {delta_lines} changed lines)"
+                if delta_files is not None and delta_lines is not None
+                else ""
+            )
+            if approved and not (prior and prior.text):
+                scope_block = (
+                    f"This is a focused delta follow-up of a small push since the "
+                    f"last approved review at `{short_sha(previous_sha)}`{size_hint}. "
+                    f"Inspect `git diff {previous_sha}..HEAD` and the touched modules/"
+                    "callers to check whether the new commits introduce any bug, "
+                    "regression, or contract violation. Do not re-audit unrelated "
+                    "unchanged files across the whole PR from scratch, and do not add "
+                    "fresh style nits to unchanged code."
+                )
+            else:
+                scope_block = (
+                    f"This is a focused delta follow-up of a small push since the "
+                    f"last reviewed commit `{short_sha(previous_sha)}`{size_hint}. "
+                    f"Inspect `git diff {previous_sha}..HEAD` (not the entire PR from "
+                    "scratch unless a fix reveals a wider design flaw in that module): "
+                    "(1) verify each open earlier finding below against the code at "
+                    "HEAD and note the fixing commit SHA when resolved, and "
+                    "(2) audit every changed hunk and its directly affected callers/"
+                    "modules for incomplete fixes, regressions, or newly introduced "
+                    "bugs. Skip re-reading unrelated unchanged files and do not pile "
+                    "fresh nits onto unchanged areas."
+                )
+                if prior and prior.text:
+                    extra_blocks.append(
+                        "Earlier open findings to verify at HEAD:\n"
+                        + untrusted("earlier.findings", prior.text, 30_000)
+                    )
+        else:
+            scope_block = (
+                f"Perform a fresh, independent full review of the entire PR diff "
+                f"(`origin/{base_ref}...HEAD`), not only the latest commits. Audit every "
+                "changed area thoroughly from scratch for bugs, regressions, "
+                "contract/invariant violations, and design issues without reading or "
+                "anchoring on earlier review comments or findings — even if earlier "
+                "reviews exist on the PR. Reconciling earlier findings against your "
+                "review happens in a separate step after you finish this report."
+            )
         if machine.token:
             testing = machine.testing(
                 ctx, reproduce=True, allow_auto_reproduce=allow_auto_reproduce
@@ -523,7 +646,8 @@ class Followup(Playbook):
             for part in [
                 review_call(profile, ctx.service.skills_dir, workdir, pr, "review"),
                 checkout_line(pr.head_sha, base_ref),
-                blind_scope,
+                scope_block,
+                *extra_blocks,
                 review_rules(profile, ctx.requested_by),
                 testing,
                 testing_block(await reproduction_record(ctx.store, pr.repo, pr.number)),

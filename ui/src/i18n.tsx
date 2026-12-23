@@ -4210,6 +4210,15 @@ const zh: Record<string, string> = {
   "{who} is reviewing with {agent}; click to review with {next}": "{who} 正在用 {agent} 评审；点击可用 {next} 评审",
   "A review is running with {agent}; click to start your own review": "当前有 {agent} 正在评审；点击可自己另起一份评审",
   "A review is running with {agent}; click to review with {next}": "当前有 {agent} 正在评审；点击可用 {next} 评审",
+  "Follow-up review mode": "跟进评审模式",
+  "Follow-up review scope": "跟进评审范围",
+  "Adaptive (auto)": "自适应分级",
+  "Always blind full": "总是全量盲审",
+  "Focused delta": "增量跟进",
+  "Adaptive mode runs a fast focused delta follow-up for small fix pushes (at most 5 files and 150 changed lines) and automatically escalates larger pushes to a full blind review. Use Full review on a PR page whenever you want a full pass.": "自适应模式对小幅修复提交（不超过 5 个文件且不超过 150 行变更）走快速增量跟进，较大改动自动升级为全量盲审；任意时候也可在 PR 页手动点击「完整评审」。",
+  "Adaptive — delta for small pushes, blind full for large (recommended)": "自适应 — 小改动增量跟进，大改动全量盲审（推荐）",
+  "Always blind full review": "始终全量盲审",
+  "Always focused delta": "始终增量跟进",
 };
 
 const LangContext = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: "zh", setLang: () => {} });

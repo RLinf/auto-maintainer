@@ -96,7 +96,7 @@ from .review_revise import (
     task_kind_of,
 )
 from .review_session import earlier_work, held_gpus, machine_facts
-from .translate import pretranslate_action, pretranslate_payload
+from .translate import schedule_pretranslate_action, schedule_pretranslate_payload
 
 WAIT_SECONDS = 7 * 24 * 3600
 
@@ -554,7 +554,7 @@ class ReproducePlaybook(Playbook):
             by,
             kept.get("runtime"),
         )
-        await pretranslate_action(ctx, comment_action, requested_by=by)
+        schedule_pretranslate_action(ctx, comment_action, requested_by=by)
         return PlaybookResult(
             actions=[comment_action],
             result=summary,
@@ -800,7 +800,7 @@ class ReproducePlaybook(Playbook):
             draft_for=by or record.approver,
         )
         action.provenance.requested_by = by
-        await pretranslate_action(ctx, action, requested_by=by)
+        schedule_pretranslate_action(ctx, action, requested_by=by)
         return action
 
     async def _revise(
@@ -832,7 +832,7 @@ class ReproducePlaybook(Playbook):
             )
         except ValueError:
             return None  # decided while the agent worked
-        await pretranslate_payload(
+        schedule_pretranslate_payload(
             ctx.store,
             ctx.agents,
             ctx.service.routing,
@@ -843,7 +843,6 @@ class ReproducePlaybook(Playbook):
             number=pr.number,
             payload=new_payload,
             requested_by=ctx.requested_by or ctx.job.asked_by,
-            report_step=ctx.report_step,
         )
         return record.action.id
 

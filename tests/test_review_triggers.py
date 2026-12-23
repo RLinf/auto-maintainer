@@ -355,7 +355,11 @@ async def test_a_recorded_review_makes_the_next_push_a_follow_up(
     from auto_maintainer.testing.fakes import report
 
     h = await Harness.create(
-        tmp_path, layer={"extends": ["dco"], "review": {"trigger": "events"}}
+        tmp_path,
+        layer={
+            "extends": ["dco"],
+            "review": {"trigger": "events", "followup_mode": "blind_full"},
+        },
     )
     try:
         _answers(h)

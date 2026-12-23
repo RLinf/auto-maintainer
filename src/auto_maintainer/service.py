@@ -1306,6 +1306,9 @@ class Service:
             task.cancel()
         if loose:
             await asyncio.gather(*loose, return_exceptions=True)
+        from .playbooks.translate import drain_pretranslations
+
+        await drain_pretranslations(cancel=True)
         await self.scheduler.stop()
         await self.engine.stop()
         await self.actuator.stop()

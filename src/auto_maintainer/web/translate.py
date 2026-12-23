@@ -45,6 +45,7 @@ from ..playbooks.translate import (
     normalize_lang_code,
     pretranslate_payload,
     save_user_language_prefs,
+    schedule_pretranslate_payload,
     translate_texts_core,
 )
 from ..service import Service
@@ -68,6 +69,7 @@ __all__ = [
     "prepare_post_language_payload",
     "pretranslate_stored_action",
     "save_user_language_prefs",
+    "schedule_pretranslate_stored_action",
     "translate_action",
     "translate_texts",
 ]
@@ -173,6 +175,32 @@ async def pretranslate_stored_action(
         return []
     profile = await service.profiles.active(record.action.repo)
     return await pretranslate_payload(
+        service.store,
+        service.a.agents,
+        service.info.routing,
+        service.settings.scratch_dir,
+        profile=profile,
+        action_id=record.action.id,
+        repo=record.action.repo,
+        number=record.action.number,
+        payload=record.action.payload,
+        requested_by=requested_by,
+    )
+
+
+async def schedule_pretranslate_stored_action(
+    service: Service,
+    action_id: str,
+    *,
+    requested_by: str | None = None,
+) -> None:
+    """Start background pre-translation for an already-stored action without
+    blocking the HTTP response."""
+    record = await service.store.get_action(action_id)
+    if record is None or record.action.kind not in POST_LANGUAGE_KINDS:
+        return
+    profile = await service.profiles.active(record.action.repo)
+    schedule_pretranslate_payload(
         service.store,
         service.a.agents,
         service.info.routing,

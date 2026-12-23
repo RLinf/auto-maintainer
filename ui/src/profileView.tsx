@@ -88,6 +88,7 @@ const LABELS: Record<string, string> = {
   "review.suggest_labels": "Suggest labels",
   "review.max_suggested_labels": "Most suggested labels",
   "review.suggest_ci_gate": "Suggest CI gate label",
+  "review.followup_mode": "Follow-up review mode",
   "review.reproduce_mode": "Review reproduction mode",
   "review.reproduce_guide": "Guidance for full reproduction",
   "review.reproduce_min_score": "Minimum quality score for automatic reproduction",
