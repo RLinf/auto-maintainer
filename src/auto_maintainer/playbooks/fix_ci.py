@@ -45,6 +45,8 @@ fix is proposed to the scheduler as usual. How it went is kept under
 
 from __future__ import annotations
 
+import re
+from pathlib import PurePosixPath
 from typing import Any
 
 from ..domain import forges
@@ -64,7 +66,7 @@ from ..domain.branch_ci import (
 )
 from ..domain.events import Event, EventKind
 from ..domain.ids import same_commit, short_sha
-from ..domain.merge_schedule import fix_key
+from ..domain.merge_schedule import RESOLVE_ALL_MAX_LINES, fix_key
 from ..domain.profile import RepoProfile
 from ..domain.records import ActionRecord, CiObservation
 from ..domain.run_ci import latest_checks
@@ -130,9 +132,20 @@ ON_MACHINE = """- Test your fix on test machine {lab}, never here: `lab --sync` 
 
 NO_MACHINE = """- Never run the repository's tests, builds, scripts, or the PR's code here: the repository's code runs only on its test machines, and none was chosen. Check what you changed by reading it and with the repository's static linters when it has them, and say which jobs and tests a run should cover."""
 
+SCHEDULED_FIX_CI = """You are fixing the failing CI of a pull request for {who}, inside an automated merge schedule. The working directory is a checkout of the PR's head commit.
+- Find why each failed job below fails: {read_log}, and the service's diagnosis when there is one.
+- Do not commit, push, or post, and never ask whether to.
+{test}
+- Write any text in {public_language}: plain and specific.
+- End with a short message: the cause of each failed job, what you changed for it (or why you left the checkout unchanged), what you ran to check it and what came out, and what you could not fix and why."""
+
 SCHEDULED_FIX = """- This fix is for the merge schedule, which pushes it onto the PR's branch as {who} without showing it to anyone first, so the rules above narrow: fix only what the static checks below report (linters, formatters, type checkers), with the smallest edit to the lines they name, keeping what the code does. Change no other line and no other file, never ask anything, and never run the repository's code or tests. A fix that changes another file, or more than {max_lines} lines, is not pushed."""
 
-SCHEDULED_FIX_ALL = """- This fix is for the merge schedule, which pushes it onto the PR's branch as {who} without showing it to anyone first. Fix every failed job below with the smallest sound change that makes CI pass and keeps the PR author's approach. Never ask anything: nobody waits on this."""
+SCHEDULED_FIX_ALL = """- This fix is for the merge schedule, which pushes it onto the PR's branch as {who} without showing it to anyone first.
+- Fix ONLY failures demonstrably caused by this PR's own changes, with the smallest sound change that keeps the PR author's approach.
+- NEVER modify unrelated subsystems or files outside this PR's scope to work around flaky tests, CI runner/infrastructure timeouts, or pre-existing base-branch failures.
+- If a failure is flaky, runner/infrastructure-related, unrelated to this PR's diff, or lacks clear diagnostic evidence (such as a silent timeout with no traceback in code untouched by this PR), leave the checkout completely unchanged and explain why so the schedule hands it to a maintainer instead of polluting the PR.
+- Keep the fix focused and minimal: fixes touching files outside the PR's scope or exceeding {max_lines} changed lines wait under Approvals instead of being pushed automatically. Never ask anything: nobody waits on this."""
 
 SERVICE_FIX_CI = """You are fixing failing CI checks on a self-improvement pull request for auto-maintainer itself (`{repo}` #{number}, branch `{branch}`), for {who}. This worktree is a checkout of the PR's head commit.
 - Read `AGENTS.md` first and follow it.
@@ -217,6 +230,9 @@ def diagnoses(observations: list[CiObservation], names: set[str]) -> str:
     return "\n".join(lines)
 
 
+_FAILING_PATH_RE = re.compile(r"([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?:::[A-Za-z0-9_.-]+)?")
+
+
 def static_files(observations: list[CiObservation], names: set[str]) -> set[str]:
     """The files that the static checks' findings among the failed jobs ``names``
     name (``RootCause.static``): all the schedule's own fix may change."""
@@ -226,6 +242,73 @@ def static_files(observations: list[CiObservation], names: set[str]) -> set[str]
         if o.check_name in names and o.root_cause is not None and o.root_cause.static
         for c in o.root_cause.culprits
     }
+
+
+def _is_test_path(path: str) -> bool:
+    parts = PurePosixPath(path).parts
+    return any(p.lower() in ("test", "tests") for p in parts[:-1])
+
+
+def resolve_all_out_of_scope(
+    changed_files: list[str],
+    pr_paths: list[str],
+    observations: list[CiObservation],
+    names: set[str],
+) -> list[str]:
+    """Files edited by a ``resolve_all`` fix that lie outside the PR's own scope.
+
+    Allowed for silent auto-push:
+    - Any file already modified by the PR itself;
+    - Any culprit file or failing test file named by an ``origin == 'change'`` root
+      cause for the targeted jobs;
+    - Any non-test sibling file in the same non-root directory as a non-test PR file
+      or confirmed ``origin == 'change'`` culprit (so a small helper alongside edited
+      code is allowed, while unrelated subsystems like ``pkg/scheduler/`` on a
+      ``session_server`` PR are blocked and routed to human Approvals).
+    """
+    change_culprits: set[str] = set()
+    failing_paths: set[str] = set()
+    for o in observations:
+        if o.check_name not in names or o.root_cause is None:
+            continue
+        if o.root_cause.origin != "change":
+            continue
+        for c in o.root_cause.culprits:
+            if c.path:
+                change_culprits.add(c.path.lstrip("./"))
+        for match in _FAILING_PATH_RE.findall(o.root_cause.failing or ""):
+            if "/" in match:
+                failing_paths.add(match.lstrip("./"))
+
+    exact = {p.lstrip("./") for p in pr_paths if p} | change_culprits | failing_paths
+    allowed_dirs = {
+        str(PurePosixPath(p).parent)
+        for p in ({p.lstrip("./") for p in pr_paths if p} | change_culprits)
+        if not _is_test_path(p) and str(PurePosixPath(p).parent) not in ("", ".")
+    }
+    beyond: list[str] = []
+    for raw in changed_files:
+        norm = raw.lstrip("./")
+        if norm in exact:
+            continue
+        parent = str(PurePosixPath(norm).parent)
+        if not _is_test_path(norm) and parent in allowed_dirs:
+            continue
+        beyond.append(raw)
+    return sorted(beyond)
+
+
+def has_confirmed_pr_cause(observations: list[CiObservation], names: set[str]) -> bool:
+    """Whether every targeted job with an observation has a confirmed
+    ``origin == 'change'`` root cause (and at least one such cause exists)."""
+    by_job = {
+        o.check_name: o.root_cause
+        for o in observations
+        if o.check_name in names and o.root_cause is not None
+    }
+    return bool(names) and all(
+        (c := by_job.get(name)) is not None and c.origin == "change" for name in names
+    )
 
 
 def changed_lines(patch: str) -> int:
@@ -336,7 +419,23 @@ class FixCiPlaybook(Playbook):
             if not chosen or c.name in chosen
         }
         observations = await ctx.store.list_ci_observations(pr.repo, sha=pr.head_sha)
+        if (
+            scheduled
+            and resolve_all
+            and not has_confirmed_pr_cause(observations, names)
+        ):
+            return await self._refused(
+                ctx,
+                pr,
+                "only CI failures with a confirmed PR root cause (origin=change) "
+                "are auto-fixed by the schedule",
+            )
         found = diagnoses(observations, names)
+        auto_push_max_lines = (
+            max(plan.max_lines, RESOLVE_ALL_MAX_LINES)
+            if resolve_all
+            else plan.max_lines
+        )
         info = await ctx.forge.get_repo(pr.repo)
         workdir = await ctx.prepare_workdir(
             pr.repo, pr.number, pr.head_sha, info.default_branch
@@ -354,10 +453,11 @@ class FixCiPlaybook(Playbook):
             lab = str(request.payload.get("lab") or "")
             note = str(request.payload.get("note") or "").strip()
             machine = ctx.service.machines.get(lab) if token else None
+            lead_prompt = SCHEDULED_FIX_CI if scheduled else FIX_CI
             prompt = "\n\n".join(
                 part
                 for part in [
-                    FIX_CI.format(
+                    lead_prompt.format(
                         who=f"{by}, the maintainer who scheduled it to merge"
                         if scheduled
                         else f"{by}, a maintainer",
@@ -366,7 +466,7 @@ class FixCiPlaybook(Playbook):
                         public_language=profile.languages.public,
                     ),
                     (
-                        SCHEDULED_FIX_ALL.format(who=by)
+                        SCHEDULED_FIX_ALL.format(who=by, max_lines=auto_push_max_lines)
                         if resolve_all
                         else SCHEDULED_FIX.format(who=by, max_lines=plan.max_lines)
                     )
@@ -518,12 +618,12 @@ class FixCiPlaybook(Playbook):
         }
         if scheduled:
             beyond = (
-                []
+                resolve_all_out_of_scope(changes.files, pr.paths, observations, names)
                 if resolve_all
                 else sorted(set(changes.files) - static_files(observations, names))
             )
             size = changed_lines(changes.patch)
-            if resolve_all or (not beyond and size <= plan.max_lines):
+            if not beyond and size <= auto_push_max_lines:
                 lines += [
                     "",
                     f"Pushed by the merge schedule for {by}, who scheduled the PR.",
@@ -547,6 +647,7 @@ class FixCiPlaybook(Playbook):
                         requested_by=by,
                         target="branch",
                         schedule_fix=True,
+                        target_jobs=sorted(names),
                     ),
                     number=pr.number,
                     head_sha=pr.head_sha,
@@ -567,11 +668,15 @@ class FixCiPlaybook(Playbook):
                     actions=[action], events=[self._wake(pr)], result=outcome
                 )
             why = (
-                f"its fix also changes {', '.join(beyond[:5])}, which the static "
-                "checks do not name"
+                (
+                    f"its fix touches files outside the PR's scope ({', '.join(beyond[:5])})"
+                    if resolve_all
+                    else f"its fix also changes {', '.join(beyond[:5])}, which the static "
+                    "checks do not name"
+                )
                 if beyond
                 else f"its fix changes {size} lines, more than the "
-                f"{plan.max_lines} the schedule pushes by itself"
+                f"{auto_push_max_lines} the schedule pushes by itself"
             )
             await self._noted(
                 ctx, pr, "refused", f"{why}; it waits for {by} under Approvals"

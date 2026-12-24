@@ -616,10 +616,11 @@ class MergeSchedule(_Section):
     """CI failures the schedule fixes by itself: static checks' findings."""
     resolve_all: bool = False
     """Automatically resolve every conflict with the base (except files that steer
-    coding agents) and fix every non-infrastructure CI failure on a scheduled PR's
-    turn, pushing each resolution or fix onto the PR's branch as the maintainer who
-    scheduled it without the file-kind, union-only, static-check, file-list, or
-    line-count limits of ``resolve`` and ``fix``."""
+    coding agents) and fix CI failures whose root cause is confirmed to come from
+    this PR's own changes (``origin == 'change'``) on a scheduled PR's turn.
+    Flaky, infrastructure, base-branch, and unclear failures are never auto-fixed;
+    small in-scope fixes are pushed onto the PR's branch as the scheduler, while
+    large or out-of-scope fixes wait under Approvals."""
 
 
 class Merge(_Section):

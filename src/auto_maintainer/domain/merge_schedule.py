@@ -98,9 +98,12 @@ agent to its push showing on the forge, before the schedule takes it to have fai
 FIXES_PER_SCHEDULE = 2
 """How many fixes of its static checks the schedule pushes onto one scheduled PR: a
 fix that fails the checks again goes to a person after that."""
-RESOLVE_ALL_FIXES_PER_SCHEDULE = 5
+RESOLVE_ALL_FIXES_PER_SCHEDULE = 2
 """How many CI fixes the schedule pushes onto one scheduled PR when
-``merge.schedule.resolve_all`` is enabled."""
+``merge.schedule.resolve_all`` is enabled (and at most one per failing job)."""
+RESOLVE_ALL_MAX_LINES = 120
+"""Maximum added+removed lines a ``merge.schedule.resolve_all`` fix may push onto
+a PR branch without approval; larger fixes wait under Approvals."""
 RESOLVE_SECONDS = 3600
 """How long the schedule's resolution of a PR's conflict may take, from starting the
 agent to its push showing on the forge, before the schedule takes it to have failed."""

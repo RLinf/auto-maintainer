@@ -525,7 +525,7 @@ function Controls({ v }: { v: MergeView }) {
           <strong className="small">{t("Automatically resolve all PR issues")}</strong>
           <span className="small muted">
             {v.resolve_all
-              ? t("On: on its turn, an agent resolves any conflict with the base (except agent instruction files) and fixes any failing CI job, pushed as the maintainer who scheduled the PR. Approvals and review rules still apply.")
+              ? t("On: on its turn, an agent resolves conflicts with the base (except agent instruction files) and fixes CI failures confirmed to be caused by this PR (pushed up to 120 lines in scope; flaky/external failures are skipped, and larger or out-of-scope fixes wait under Approvals).")
               : t("Off: the schedule handles only the minor conflicts and lint failures allowed below.")}
           </span>
         </span>
@@ -1948,7 +1948,7 @@ function LintFixCard({ v }: { v: MergeView }) {
           {v.resolve_all && (
             <span className="small">
               <Icon name="check" size={12} />{" "}
-              {t("Automatically resolve all PR issues is on: every non-infrastructure CI failure is fixed without the static-check, file-list, or line-count limits below.")}
+              {t("Automatically resolve all PR issues is on: CI failures confirmed to be caused by this PR are fixed automatically (up to 120 lines within the PR's scope; flaky/external failures are skipped, and larger or out-of-scope fixes wait under Approvals).")}
             </span>
           )}
           <span className="small">

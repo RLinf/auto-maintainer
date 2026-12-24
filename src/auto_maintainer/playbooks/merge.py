@@ -1934,21 +1934,25 @@ class MergePlaybook(Playbook):
             return None
         by_job = {job: c for c in causes or [] for job in c.jobs}
         if resolve_all:
-            targets = sorted(
-                {
-                    f.check.name
-                    for f in failures
-                    if f.real
-                    and f.diagnosis.category != "infra"
-                    and ((c := by_job.get(f.check.name)) is None or c.origin != "infra")
-                }
-            )
-            if not targets:
+            real_failures = [f for f in failures if f.real]
+            real_names = sorted({f.check.name for f in real_failures})
+            if not real_names:
                 return None
+            # Only auto-fix when EVERY failing real job has a confirmed root cause
+            # caused by THIS PR's own changes (origin == "change"). Never push code
+            # for flaky, infra, base-branch, unclear, or undiagnosed failures.
+            if any(
+                f.diagnosis.category in ("flaky", "infra")
+                or (c := by_job.get(f.check.name)) is None
+                or c.origin != "change"
+                for f in real_failures
+            ):
+                return None
+            targets = real_names
         else:
             real = sorted({f.check.name for f in failures if f.real})
             if not real or any(
-                (c := by_job.get(name)) is None or not c.static or c.origin == "infra"
+                (c := by_job.get(name)) is None or not c.static or c.origin != "change"
                 for name in real
             ):
                 return None
@@ -1969,11 +1973,25 @@ class MergePlaybook(Playbook):
                 kinds=[ActionKind.PR_FIX],
                 since=arm.armed_at,
             )
-            if r.action.payload.get("schedule_fix")
+            if r.action.payload.get("schedule_fix") and r.status != ActionStatus.DENIED
         ]
         limit = RESOLVE_ALL_FIXES_PER_SCHEDULE if resolve_all else FIXES_PER_SCHEDULE
         if len(pushed) >= limit:
             return None
+        if resolve_all:
+            # Never auto-push a second fix for a job that still failed after an
+            # earlier schedule_fix push: escalate to a human instead of snowballing.
+            previously_fixed_jobs = {
+                str(j)
+                for r in pushed
+                for j in (
+                    r.action.payload.get("target_jobs")
+                    or r.action.payload.get("findings")
+                    or []
+                )
+            }
+            if any(t in previously_fixed_jobs for t in targets):
+                return None
         await self._fix_noted(ctx, pr, "started")
         info = await ctx.forge.get_repo(pr.repo)
         await self._set(

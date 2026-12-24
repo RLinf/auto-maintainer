@@ -5085,6 +5085,306 @@ async def test_resolve_all_skips_pure_infra_ci_failures(tmp_path: Path) -> None:
         await h.close()
 
 
+@pytest.mark.parametrize("origin", ["unclear", "base", "flaky"])
+async def test_resolve_all_skips_unclear_base_and_exhausted_flaky_failures(
+    tmp_path: Path, origin: str
+) -> None:
+    """With ``merge.schedule.resolve_all`` enabled, failures whose root cause is
+    ``unclear`` (such as an unexplained step timeout), ``base``, or ``flaky`` are
+    never sent to ``fix_ci``."""
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "ci": {"required_workflows": ["CI"], "rerun": {"max_per_sha": 0}},
+            "merge": {"enabled": True, "schedule": {"resolve_all": True}},
+        },
+    )
+    try:
+        await h.service.a.user_tokens.set("maria", UserToken(token="m"))
+        h.forge.set_permission(REPO, "bob", Permission.WRITE)
+        h.runner.on(
+            "ci_diagnose",
+            lambda t: {
+                "category": "unknown",
+                "confidence": 0.6,
+                "explanation": "30-minute silent timeout in unrelated e2e test",
+            },
+        )
+        h.runner.on(
+            "ci_root_cause",
+            lambda t: {
+                "causes": [
+                    {
+                        "jobs": ["e2e-rocm"],
+                        "failing": "e2e_rocm",
+                        "origin": origin,
+                        "cause": "Unrelated to this PR's diff; missing stack traces.",
+                        "culprits": [{"path": "rlinf/scheduler/rendezvous.py"}],
+                        "fix": "Rerun with extra diagnostics.",
+                        "static": False,
+                    }
+                ]
+            },
+        )
+        h.forge.job_logs[420] = "The action has timed out after 30 minutes.\n"
+        h.forge.put_pr(
+            _ready(
+                42, "a" * 40, [_job(420, "e2e-rocm", "failure", 4200, workflow="CI")]
+            )
+        )
+        await _schedule(h, 42)
+        await h.settle()
+        assert (await _phase(h, 42)).phase == "failed"
+        assert not [t for t in h.runner.tasks if str(t.kind) == "fix"]
+        assert not await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+    finally:
+        await h.close()
+
+
+async def test_resolve_all_demotes_out_of_scope_and_oversized_fixes_to_approvals(
+    tmp_path: Path,
+) -> None:
+    """Even for a confirmed ``origin == 'change'`` failure, ``resolve_all`` never
+    silently pushes edits to unrelated subsystems or oversized diffs (>120 lines);
+    instead it proposes them under Approvals and routes the PR to the failure lane."""
+    from auto_maintainer.domain.agents import AgentResult
+
+    # Case 1: Agent edits an unrelated subsystem outside the PR's scope.
+    h_scope = await Harness.create(
+        tmp_path / "scope",
+        layer={
+            "ci": {"required_workflows": ["CI"]},
+            "merge": {"enabled": True, "schedule": {"resolve_all": True}},
+        },
+    )
+    try:
+        await h_scope.service.a.user_tokens.set("maria", UserToken(token="m"))
+        h_scope.forge.set_permission(REPO, "bob", Permission.WRITE)
+        h_scope.runner.on(
+            "ci_diagnose",
+            lambda t: {
+                "category": "pr_caused",
+                "confidence": 0.9,
+                "explanation": "test failed",
+            },
+        )
+        h_scope.runner.on(
+            "ci_root_cause",
+            lambda t: {
+                "causes": [
+                    {
+                        "jobs": ["unit"],
+                        "failing": "tests/test_session_server.py::test_offload",
+                        "origin": "change",
+                        "cause": "offload path regression",
+                        "culprits": [{"path": "session_server/payload.py", "line": 10}],
+                        "fix": "Fix payload offload.",
+                        "static": False,
+                    }
+                ]
+            },
+        )
+
+        def unrelated_edit(task: Any) -> Any:
+            if task.mode == "read_only":
+                return {
+                    "title": "fix(scheduler): tweak rendezvous",
+                    "summary": "Speculative scheduler edit.",
+                    "fixed": [{"id": "unit", "change": "edited scheduler"}],
+                }
+            target = task.workdir / "scheduler" / "rendezvous.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("timeout = 50\n")
+            return AgentResult(runtime="scripted", ok=True, text="edited scheduler")
+
+        h_scope.runner.on("fix", unrelated_edit)
+        h_scope.forge.job_logs[420] = (
+            "FAILED tests/test_session_server.py::test_offload\n"
+        )
+        pr = _ready(42, "a" * 40, [_job(420, "unit", "failure", 4200, workflow="CI")])
+        pr = pr.model_copy(
+            update={"files": [PrFile(path="session_server/payload.py", additions=20)]}
+        )
+        h_scope.forge.put_pr(pr)
+        await _schedule(h_scope, 42)
+        await h_scope.settle()
+
+        [work, _] = [t for t in h_scope.runner.tasks if str(t.kind) == "fix"]
+        assert "whatever causes it" not in work.prompt
+        assert "NEVER modify unrelated subsystems" in work.prompt
+        [fix] = await h_scope.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+        assert fix.status == ActionStatus.PROPOSED
+        assert not fix.action.payload.get("schedule_fix")
+        assert fix.action.draft_for == "maria"
+        phase = await _phase(h_scope, 42)
+        assert phase.phase == "failed" and "outside the PR's scope" in phase.detail
+    finally:
+        await h_scope.close()
+
+    # Case 2: In-scope file, but diff exceeds RESOLVE_ALL_MAX_LINES (120 lines).
+    h_size = await Harness.create(
+        tmp_path / "size",
+        layer={
+            "ci": {"required_workflows": ["CI"]},
+            "merge": {"enabled": True, "schedule": {"resolve_all": True}},
+        },
+    )
+    try:
+        await h_size.service.a.user_tokens.set("maria", UserToken(token="m"))
+        h_size.forge.set_permission(REPO, "bob", Permission.WRITE)
+        h_size.runner.on(
+            "ci_diagnose",
+            lambda t: {
+                "category": "pr_caused",
+                "confidence": 0.9,
+                "explanation": "unit test failed",
+            },
+        )
+        h_size.runner.on(
+            "ci_root_cause",
+            lambda t: {
+                "causes": [
+                    {
+                        "jobs": ["unit"],
+                        "failing": "tests/test_m.py::test_x",
+                        "origin": "change",
+                        "cause": "logic bug in src/m42.py",
+                        "culprits": [{"path": "src/m42.py", "line": 10}],
+                        "fix": "Fix src/m42.py.",
+                        "static": False,
+                    }
+                ]
+            },
+        )
+
+        def huge_edit(task: Any) -> Any:
+            if task.mode == "read_only":
+                return {
+                    "title": "fix: massive rewrite",
+                    "summary": "Rewrote 150 lines.",
+                    "fixed": [{"id": "unit", "change": "rewrote module"}],
+                }
+            target = task.workdir / "src" / "m42.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("".join(f"+x_{i} = {i}\n" for i in range(150)))
+            return AgentResult(runtime="scripted", ok=True, text="rewrote 150 lines")
+
+        h_size.runner.on("fix", huge_edit)
+        h_size.forge.job_logs[420] = "FAILED tests/test_m.py::test_x\n"
+        h_size.forge.put_pr(
+            _ready(42, "a" * 40, [_job(420, "unit", "failure", 4200, workflow="CI")])
+        )
+        await _schedule(h_size, 42)
+        await h_size.settle()
+
+        [fix] = await h_size.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+        assert fix.status == ActionStatus.PROPOSED
+        assert not fix.action.payload.get("schedule_fix")
+        phase = await _phase(h_size, 42)
+        assert phase.phase == "failed" and "more than the 120" in phase.detail
+    finally:
+        await h_size.close()
+
+
+async def test_resolve_all_never_auto_pushes_second_fix_for_same_failing_job(
+    tmp_path: Path,
+) -> None:
+    """If the same CI job still fails after one ``resolve_all`` auto-push, the
+    schedule stops auto-fixing and escalates to a maintainer instead of piling on
+    a second speculative commit."""
+    from auto_maintainer.domain.agents import AgentResult
+
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "ci": {"required_workflows": ["CI"]},
+            "merge": {"enabled": True, "schedule": {"resolve_all": True}},
+        },
+    )
+    try:
+        await h.service.a.user_tokens.set("maria", UserToken(token="m"))
+        h.forge.set_permission(REPO, "bob", Permission.WRITE)
+        h.runner.on(
+            "ci_diagnose",
+            lambda t: {
+                "category": "pr_caused",
+                "confidence": 0.9,
+                "explanation": "unit test failed",
+            },
+        )
+        h.runner.on(
+            "ci_root_cause",
+            lambda t: {
+                "causes": [
+                    {
+                        "jobs": ["unit"],
+                        "failing": "tests/test_m.py::test_x",
+                        "origin": "change",
+                        "cause": "bug in src/m42.py",
+                        "culprits": [{"path": "src/m42.py", "line": 1}],
+                        "fix": "Fix src/m42.py.",
+                        "static": False,
+                    }
+                ]
+            },
+        )
+
+        def small_fix(task: Any) -> Any:
+            if task.mode == "read_only":
+                return {
+                    "title": "fix: guard empty input",
+                    "summary": "Fixed src/m42.py.",
+                    "fixed": [{"id": "unit", "change": "fixed"}],
+                }
+            target = task.workdir / "src" / "m42.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("value = 1\n")
+            return AgentResult(runtime="scripted", ok=True, text="fixed")
+
+        h.runner.on("fix", small_fix)
+        h.forge.job_logs[420] = "FAILED tests/test_m.py::test_x\n"
+        h.forge.job_logs[421] = "FAILED tests/test_m.py::test_x\n"
+        pr = _ready(42, "a" * 40, [_job(420, "unit", "failure", 4200, workflow="CI")])
+        h.forge.put_pr(pr)
+        await _schedule(h, 42)
+        await h.settle()
+
+        # First fix auto-pushes cleanly.
+        fixes1 = await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+        assert len(fixes1) == 1
+        assert fixes1[0].status == ActionStatus.EXECUTED
+        assert fixes1[0].action.payload["target_jobs"] == ["unit"]
+
+        # New head after auto-push still fails the exact same `unit` job -> must NOT
+        # auto-push a second commit; routes cleanly to failure lane.
+        h.forge.put_pr(
+            pr.model_copy(
+                update={
+                    "head_sha": "b" * 40,
+                    "commits": [
+                        *pr.commits,
+                        Commit(
+                            sha="b" * 40,
+                            message="fix: guard empty input",
+                            author_login="maria",
+                        ),
+                    ],
+                    "checks": [_job(421, "unit", "failure", 4201, workflow="CI")],
+                }
+            )
+        )
+        await h.emit(
+            Event(kind=EventKind.PR_SYNCHRONIZED, repo=REPO, number=42, sha="b" * 40)
+        )
+        await h.settle()
+
+        fixes2 = await h.store.list_actions(repo=REPO, kinds=[ActionKind.PR_FIX])
+        assert len(fixes2) == 1
+        assert (await _phase(h, 42)).phase == "failed"
+    finally:
+        await h.close()
+
+
 async def test_resolve_all_still_proposes_without_auto_push_on_automatic_schedule(
     tmp_path: Path,
 ) -> None:

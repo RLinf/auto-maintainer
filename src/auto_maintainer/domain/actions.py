@@ -477,6 +477,9 @@ class FixPrPayload(_Payload):
     """The merge schedule's own fix of failing CI (``merge.schedule.fix`` or
     ``merge.schedule.resolve_all``), pushed onto the branch as the PR's scheduler,
     whose scheduling approves it (``actuator/pipeline.py:SCHEDULED``)."""
+    target_jobs: list[str] = Field(default_factory=list)
+    """CI job names a scheduled fix targeted, so the schedule never auto-pushes a
+    second speculative fix for the same still-failing job."""
     merge_ref: str | None = None
     """When set, the commit merges this branch of the base repository, at
     ``merge_sha``, into the PR: a merge commit, with ``resolved`` and ``deleted``
