@@ -262,3 +262,75 @@ async def test_reviewers_talk_the_lessons_into_a_draft_a_maintainer_applies(
     assert not any("lessons" in str(t.get("id", "")) for t in mine), (
         "kept out of personal chats"
     )
+
+
+async def test_review_lessons_talk_audits_against_repo_docs_and_allows_full_prune(
+    demo,
+) -> None:
+    """For review lessons, the agent prompt instructs auditing against AGENTS.md and
+    .agents/skills/ and actively dropping single-module or tool-workaround items;
+    dropping every invalid bullet drafts an empty review lessons file when `dropped`
+    explains each removal, while accidental empty groups with no `dropped` stay
+    blocked."""
+    h, app = demo
+    await _learned(
+        h,
+        "# Review lessons\n"
+        "- In manifest.py, always check git branch before tag.\n"
+        "- In container, run sphinx with --no-build.\n",
+        "lessons",
+        "maria",
+    )
+    answers = iter(
+        [
+            # Accidental empty groups without listing dropped items -> rejected.
+            {"reply": "Oops.", "groups": [], "dropped": []},
+            # Intentional full audit prune listing every dropped item and destination.
+            {
+                "reply": "Dropped both out-of-scope rules.",
+                "groups": [],
+                "dropped": [
+                    {
+                        "lesson": "In manifest.py, always check git branch before tag.",
+                        "why": "Single-module detail: move to AGENTS.md / .agents/skills/.",
+                    },
+                    {
+                        "lesson": "In container, run sphinx with --no-build.",
+                        "why": "Container workaround: move to agent_lessons.md.",
+                    },
+                ],
+            },
+            # Priority lessons keep generic summarize prompt (not review audit).
+            {"reply": "Looks good.", "groups": None},
+        ]
+    )
+    h.runner.on("learn", lambda t: next(answers))
+    review_url = f"/api/repos/{REPO}/lessons/review/talk"
+    priority_url = f"/api/repos/{REPO}/lessons/priority/talk"
+    async with _as(app, "walt") as walt:
+        accidental = await walt.post(review_url, json={"text": "Audit."})
+        assert accidental.status_code == 200
+        assert accidental.json()["changes"] == []
+        assert "my revision left none" in accidental.json()["text"]
+
+        pruned = await walt.post(review_url, json={"text": "Audit and prune."})
+        assert pruned.status_code == 200
+        assert len(pruned.json()["changes"]) == 1
+
+        await walt.post(priority_url, json={"text": "Summarize priority lessons."})
+
+    tasks = [t for t in h.runner.tasks if t.activity == "lessons_talk"]
+    assert "Scope of review_lessons.md" in tasks[0].prompt
+    assert "AGENTS.md" in tasks[0].prompt and ".agents/skills/" in tasks[0].prompt
+    assert "agent_lessons.md" in tasks[0].prompt
+    assert "target <= 10" in tasks[0].prompt
+    assert "Scope of review_lessons.md" not in tasks[-1].prompt, (
+        "priority lessons use generic summarize prompt"
+    )
+    assert "target <= 10" not in tasks[-1].prompt
+
+    draft_id = pruned.json()["changes"][0]
+    async with _as(app, "maria") as maria:
+        applied = await maria.post(f"/api/memory/changes/{draft_id}/approve")
+        assert applied.json()["state"] == "merged"
+    assert await h.service.a.memory.read_text(PATH) == "# Review lessons\n"

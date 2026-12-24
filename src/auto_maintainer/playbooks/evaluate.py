@@ -280,14 +280,7 @@ class EvaluatePlaybook(Playbook):
             f"- {name} (weight {d.weight:.2f}): {d.rule}" for name, d in dims.items()
         )
         workdir = ctx.scratch()
-        lessons = "\n\n".join(
-            part
-            for part in [
-                await ctx.knowledge.priority_lessons(pr.repo, profile),
-                await ctx.knowledge.review_lessons(pr.repo, profile),
-            ]
-            if part
-        )
+        lessons = await ctx.knowledge.priority_lessons(pr.repo, profile)
         prompt = "\n\n".join(
             [
                 "Score this pull request for the maintainers' private review queue. "
@@ -295,10 +288,7 @@ class EvaluatePlaybook(Playbook):
                 "Judge only from what is given here: do not run commands, read files, or fetch anything.",
                 f"Dimensions:\n{rules}",
                 *(
-                    [
-                        "Lessons from this repository's maintainers; apply those about "
-                        f"priority when you score:\n{lessons}"
-                    ]
+                    [f"Priority lessons from this repository's maintainers:\n{lessons}"]
                     if lessons
                     else []
                 ),

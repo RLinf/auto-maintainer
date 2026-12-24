@@ -416,6 +416,8 @@ async def test_shared_lessons_are_scoped_per_repo_and_deduplicated(demo) -> None
     assert f"## {REPO}" in prompt and f"## {other}" in prompt
     assert "Check API migrations." in prompt
     assert "Always check lock ordering." in prompt, "open pending lesson shown"
+    assert "AGENTS.md" in prompt and ".agents/skills/" in prompt
+    assert "agent_lessons.md" in prompt
 
     proposed = [
         c

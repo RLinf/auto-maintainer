@@ -42,8 +42,8 @@ PR_TAXONOMY = "knowledge/pr_taxonomy.yaml"
 MAINLINES = "roadmap/mainlines.yaml"
 FLAKES = "ci/flake_signatures.yaml"
 LESSONS = "knowledge/review_lessons.md"
-"""What the maintainers taught about reviewing the repository's PRs: every review,
-follow-up, revision, triage, and quality score reads it."""
+"""What the maintainers taught about reviewing the repository's PRs (repo-wide
+calibration only): every review, follow-up, revision, and quality score reads it."""
 PRIORITY_LESSONS = "knowledge/priority_lessons.md"
 """What the maintainers taught about scoring the priority of its PRs: only priority
 scoring reads it, so reviews do not carry it."""

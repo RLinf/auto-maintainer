@@ -75,7 +75,13 @@ class ReviewRevision(BaseModel):
     )
     lessons: list[str] = Field(
         default_factory=list,
-        description="Rules for future reviews of this repository that the reviewer stated or agreed to.",
+        description=(
+            "Repo-wide review calibration rules for future PRs of this repository "
+            "that the reviewer explicitly asked to remember or agreed to save "
+            "(usually empty). Never put single-module/file implementation details "
+            "(those belong in AGENTS.md or .agents/skills/), tooling workarounds "
+            "(agent_lessons.md), or rules already in the review skill or existing lessons."
+        ),
     )
     reproduce: str | None = Field(
         default=None,
@@ -94,7 +100,13 @@ class FollowupRevision(BaseModel):
     )
     lessons: list[str] = Field(
         default_factory=list,
-        description="Rules for future reviews of this repository that the reviewer stated or agreed to.",
+        description=(
+            "Repo-wide review calibration rules for future PRs of this repository "
+            "that the reviewer explicitly asked to remember or agreed to save "
+            "(usually empty). Never put single-module/file implementation details "
+            "(those belong in AGENTS.md or .agents/skills/), tooling workarounds "
+            "(agent_lessons.md), or rules already in the review skill or existing lessons."
+        ),
     )
     reproduce: str | None = Field(
         default=None,

@@ -70,6 +70,7 @@ from ..domain.records import ActionRecord, ChatMessage, ChatThread, Job, JobStat
 from ..domain.secrets import redact_secrets
 from ..domain.snapshot import PrSnapshot
 from ..playbooks.base import author_is_team
+from ..playbooks.lessons import REVIEW_LESSONS_SCOPE
 from ..playbooks.person_notes import load_notes, notes_block, remember_said
 from ..playbooks.prompts import reproduction_block, schema_hint
 from ..playbooks.review import reproduction_record
@@ -93,13 +94,12 @@ from .api import (
 from .auth import User, current_user
 from .chat import (
     RESUMED_TURN,
-    ProposedAction,
     Resumed,
     apply_thread_agent,
     check_agent,
     keep_session,
     resumed_route,
-    save_lesson,
+    save_lessons,
     stopped_message,
     take_up_work,
     turn_route,
@@ -130,7 +130,8 @@ TALK = """You wrote the {what} of PR #{number} in {repo} given below, and {user}
 - Never run code on this machine: not the PR's code, its tests, builds, installs, or its workflow. A repository's code runs only on its test machines, through the service's reproduction. When {user} asks for a run, or agrees to one that would settle the question, put what it should check in `reproduce`: the service starts the review skill's reproduction agent on the repository's test machine at once, and its record is added to the {what}. Say so in `reply`.
 - When {user} asks for a change to the {what}, or what you check changes it, return the whole revised {what} in `{field}`: every finding, section, and line that should stay, word for word, including edits the reviewers made to the draft by hand. Leave `{field}` null when it stays as it is.
 - When only {user} can settle something that would change your answer, ask them with your tool for asking the user.
-- Put a rule in `lessons` only when {user} states one for future reviews of this repository or agrees to one.
+- Leave `lessons` empty unless {user} explicitly asks to remember a repo-wide calibration rule for all future reviews of this repository (or clearly agrees to save one). Never extract single-module, subsystem, or file-specific architecture/design/implementation conventions into `lessons` — tell {user} in `reply` that those belong in the repository's own `AGENTS.md` or `.agents/skills/` instead. Never extract CLI/container/tool workarounds (`agent_lessons.md`) or rules already covered by the review skill or existing lessons.
+{lessons_scope}
 - The {what} is public, in {public_language}; scores, tiers, and other internal priorities never go in it."""
 
 
@@ -896,6 +897,7 @@ async def _turn(
                 repo=job.repo,
                 user=user.login,
                 field=field,
+                lessons_scope=REVIEW_LESSONS_SCOPE,
                 public_language=profile.languages.public,
             ),
             # The reviewers' words come first: they are the task, and a CLI that
@@ -1053,13 +1055,17 @@ async def _turn(
         await schedule_pretranslate_stored_action(
             service, rev_action_id, requested_by=user.login
         )
-    changes = [
-        await save_lesson(
-            service, user, ProposedAction(kind="lesson", repo=job.repo, lesson=lesson)
+    changes: list[str] = []
+    if any(lesson.strip() for lesson in answer.lessons):
+        saved = await save_lessons(
+            service,
+            user,
+            job.repo,
+            answer.lessons,
+            auto_approve=False,
         )
-        for lesson in answer.lessons
-        if lesson.strip()
-    ]
+        if saved is not None:
+            changes.append(saved)
     jobs: list[str] = []
     if answer.reproduce and answer.reproduce.strip():
         repro_agent = thread.agent or (

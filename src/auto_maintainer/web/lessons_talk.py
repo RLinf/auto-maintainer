@@ -43,13 +43,12 @@ from ..domain.memory import MemoryChange, Tier
 from ..domain.records import ChatMessage, ChatThread
 from ..domain.secrets import redact_secrets
 from ..playbooks.lessons_summary import (
-    READERS,
     SUMMARY_TITLE,
-    TALK,
     LessonsTurn,
     base_lessons,
     lessons_path,
     revised_lessons,
+    talk_prompt,
     unchanged,
 )
 from ..playbooks.person_notes import load_notes, notes_block, remember_said
@@ -292,10 +291,10 @@ async def _turn(
     workdir = await _checkout(service, thread, repo)
     prompt = "\n\n".join(
         [
-            TALK.format(
+            talk_prompt(
+                kind,
                 heading=heading.lower(),
                 repo=repo,
-                readers=READERS[kind],
                 no_code=no_code_rule(repo),
                 language=profile.languages.internal,
             ),
@@ -386,7 +385,7 @@ async def _turn(
     changes: list[str] = []
     if answer.groups is not None:
         after = revised_lessons(current, answer.groups)
-        if not after.items():
+        if not after.items() and not answer.dropped:
             notes.append("I kept the lessons as they were: my revision left none.")
         elif not unchanged(current, after):
             changes.append(

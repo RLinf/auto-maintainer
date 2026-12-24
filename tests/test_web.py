@@ -438,6 +438,39 @@ async def test_a_priority_lesson_stays_out_of_reviews(demo) -> None:
     assert rule not in await h.service.knowledge.review_lessons("acme/widget", profile)
 
 
+async def test_duplicate_lesson_from_chat_is_not_appended_twice(demo) -> None:
+    from auto_maintainer.domain.memory import repo_dir
+
+    h, app = demo
+    path = f"{repo_dir('acme/widget')}/knowledge/review_lessons.md"
+    h.memory.files[path] = "# Review lessons\n- Keep reviews concise.\n"
+    h.runner.on(
+        "chat",
+        lambda task: {
+            "reply": "Checked.",
+            "proposals": [
+                {
+                    "kind": "lesson",
+                    "repo": "acme/widget",
+                    "lesson": "keep reviews concise",
+                }
+            ],
+        },
+    )
+    async with _client(app, "maria") as maria:
+        thread = (await maria.post("/api/chat/threads", json={"text": "hi"})).json()
+        base = f"/api/chat/threads/{thread['id']}"
+        sent = (
+            await maria.post(f"{base}/messages", json={"text": "keep reviews concise"})
+        ).json()
+        await app.state.live_turns.wait(sent["run"], timeout=5)
+        answer = (await maria.get(f"{base}/messages")).json()[-1]
+        await h.service.actuator.drain()
+    assert answer["changes"] == []
+    assert "already covered" in answer["text"]
+    assert h.memory.files[path].count("Keep reviews concise.") == 1
+
+
 async def test_edits_to_a_review_draft_are_saved_without_posting(demo) -> None:
     h, app = demo
     async with _client(app, "maria") as maria:

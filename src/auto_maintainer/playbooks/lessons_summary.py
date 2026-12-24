@@ -30,12 +30,13 @@ from ..domain.lessons import LessonsFile, Section, parse, render
 from ..domain.memory import MemoryChange, MemoryChangeState, repo_dir
 from ..domain.ports import Store
 from ..profiles.knowledge import LESSON_FILES
+from .lessons import MAX_REVIEW_LESSONS, REVIEW_LESSONS_SCOPE
 
 SUMMARY_TITLE = "lessons: summarize"
 """How the agent's drafts are titled, so the tab shows them as the agent's."""
 
 READERS = {
-    "review": "every review, follow-up, triage, and quality score",
+    "review": "every review, follow-up, revision, and quality score",
     "priority": "priority scoring",
     "agent": "the agents' work in it (reviews, reproductions, fixes, CI diagnoses)",
 }
@@ -54,6 +55,50 @@ TALK = (
     "maintainer applies your draft. {no_code} Write in {language}."
 )
 
+REVIEW_TALK = (
+    "You keep the {heading} of {repo}: repo-wide review calibration rules that "
+    "{readers} there reads. Its reviewers talk with you here to audit, prune, "
+    "summarize, reword, merge, regroup, add, or drop lessons.\n\n"
+    "{scope}\n\n"
+    "When asked to summarize or audit:\n"
+    "- Inspect the repository checkout in your working directory first — especially "
+    "`AGENTS.md`, `CLAUDE.md`, and `.agents/skills/` (such as `review-pr/SKILL.md`) "
+    "— to see what the repository already documents or enforces.\n"
+    f"- Rewrite the file into a lean, high-signal list (target <= {MAX_REVIEW_LESSONS} "
+    "bullets) grouped under short topics when helpful, wording each rule so it stands "
+    "on its own. Add no new rules of your own unless a reviewer states one.\n"
+    "- Actively drop (and list every dropped bullet in `dropped` with why and where "
+    "it belongs instead):\n"
+    "  1. Duplicates, near-duplicates, or superseded bullets.\n"
+    "  2. Single-module, subsystem, or file-specific architecture, API, config, or "
+    "validator conventions — tell the reviewer to move them into the repository's own "
+    "`AGENTS.md` or `.agents/skills/`.\n"
+    "  3. CLI, container, build, test-machine, or tooling workarounds — suggest "
+    "moving them to `agent_lessons.md`.\n"
+    "  4. Rules already covered by, or conflicting with, the repository's review "
+    "skill (`SKILL.md`), `AGENTS.md`, or service code.\n"
+    "  5. Generic truisms that bloat review prompts without changing behavior.\n"
+    "- When your answer changes the lessons, return the whole revised list in "
+    "`groups` (which may be `[]` if every bullet should be dropped, as long as "
+    "`dropped` explains each); when it does not, leave `groups` null. Nothing applies "
+    "until a maintainer applies your draft. {no_code} Write in {language}."
+)
+
+
+def talk_prompt(
+    kind: str, *, heading: str, repo: str, no_code: str, language: str
+) -> str:
+    """System prompt for the Lessons tab conversation on ``kind``."""
+    template = REVIEW_TALK if kind == "review" else TALK
+    return template.format(
+        heading=heading,
+        repo=repo,
+        readers=READERS[kind],
+        scope=REVIEW_LESSONS_SCOPE,
+        no_code=no_code,
+        language=language,
+    )
+
 
 class LessonGroup(BaseModel):
     title: str = Field(
@@ -69,7 +114,14 @@ class LessonGroup(BaseModel):
 
 class DroppedLesson(BaseModel):
     lesson: str = Field(description="The lesson as the file has it.")
-    why: str = Field(description="Which lesson says it, or replaces it, or who asked.")
+    why: str = Field(
+        description=(
+            "Why it was dropped (e.g. duplicate of another lesson, superseded, "
+            "single-module detail that belongs in AGENTS.md / .agents/skills/, "
+            "tool/container workaround that belongs in agent_lessons.md, already "
+            "covered by or conflicts with the review skill, or asked by a reviewer)."
+        )
+    )
 
 
 class LessonsTurn(BaseModel):

@@ -55,7 +55,7 @@ interface LessonsView {
 type Draft = { title: string; items: string[] }[];
 
 const READERS: Record<Kind, string> = {
-  review: "Every review, follow-up, triage, and quality score of this repository reads them.",
+  review: "Only repo-wide review calibration (<= 10 rules), read by reviews, follow-ups, revisions, and quality checks. Put single-module conventions in AGENTS.md / .agents/skills/.",
   priority: "Only priority scoring reads them.",
   agent: "What agents learned from trouble in their own work here; the agents' later work reads them.",
 };
@@ -83,7 +83,13 @@ function LessonsCard({ repo, file, canConfigure, hasProfile }: { repo: string; f
   const keys = [["lessons", repo], ["memory"]];
   const save = useAct((sections: Draft) => api.put<{ applied: boolean }>(`/api/repos/${repo}/lessons/${file.kind}`, { base: file.text, sections }), keys);
   const [talk, setTalk] = useState<{ open: boolean; seed: Seed | null }>({ open: false, seed: null });
-  const summarizeText = t("Summarize these lessons: merge the ones that say the same thing, group related ones under topics, and tell me which you drop and why.");
+  const minSummarize = file.kind === "review" ? 1 : 2;
+  const summarizeText =
+    file.kind === "review"
+      ? t(
+          "Audit and prune these review lessons against this repository's AGENTS.md and .agents/skills/: keep only concise repo-wide review calibration rules (target <= 10), merge duplicates, and drop single-module details (pointing to AGENTS.md / .agents/skills/), tool/container workarounds (pointing to agent_lessons.md), or rules already covered by / conflicting with the review skill — tell me each item you drop and why."
+        )
+      : t("Summarize these lessons: merge the ones that say the same thing, group related ones under topics, and tell me which you drop and why.");
   const summarize = () => setTalk({ open: true, seed: { text: summarizeText, n: Date.now(), send: true } });
   const edit = () => setDraft(file.sections.length ? file.sections.map((s) => ({ title: s.title, items: s.items.map((i) => i.text) })) : [{ title: "", items: [""] }]);
   const submit = () =>
@@ -103,8 +109,8 @@ function LessonsCard({ repo, file, canConfigure, hasProfile }: { repo: string; f
       aside={
         hasProfile && !draft ? (
           <div className="row" style={{ gap: 6 }}>
-            <button className="sm ghost" disabled={count < 2} title={count < 2 ? t("There is nothing to summarize yet.") : undefined} onClick={summarize}>
-              <Icon name="sparkles" size={13} /> {t("Summarize")}
+            <button className="sm ghost" disabled={count < minSummarize} title={count < minSummarize ? t("There is nothing to summarize yet.") : undefined} onClick={summarize}>
+              <Icon name="sparkles" size={13} /> {file.kind === "review" ? t("Audit & prune") : t("Summarize")}
             </button>
             <button className={`sm ghost ${talk.open ? "on" : ""}`} aria-expanded={talk.open} onClick={() => setTalk({ ...talk, open: !talk.open })}>
               <Icon name="message" size={13} /> {t("Talk with the agent")}
@@ -172,9 +178,9 @@ function LessonsCard({ repo, file, canConfigure, hasProfile }: { repo: string; f
         seed={talk.seed}
         actions={(send, busy) => (
           <>
-            <button className="sm" disabled={busy || count < 2 || !hasProfile} onClick={() => send(summarizeText)}>
+            <button className="sm" disabled={busy || count < minSummarize || !hasProfile} onClick={() => send(summarizeText)}>
               <Icon name="sparkles" size={13} />
-              {t("Summarize")}
+              {file.kind === "review" ? t("Audit & prune") : t("Summarize")}
             </button>
             <span className="small muted">{t("Nothing changes until a maintainer applies the draft.")}</span>
           </>

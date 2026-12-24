@@ -61,6 +61,8 @@ from ..domain.profile import RepoProfile
 from .base import Playbook, PlaybookContext, PlaybookResult
 from .lessons import (
     LESSONS_HEADER,
+    MAX_REVIEW_LESSONS,
+    REVIEW_LESSONS_SCOPE,
     apply_lessons,
     clean_lesson,
     global_lesson_items,
@@ -300,8 +302,12 @@ class SharedLesson(BaseModel):
         "lesson applies to."
     )
     lesson: str = Field(
-        description="One concise rule for every review of that repository, not "
-        "already covered by its current or pending review lessons."
+        description=(
+            "One concise, repo-wide review calibration rule for that repository, not "
+            "already covered by its current or pending review lessons. Never put "
+            "single-module/file conventions (AGENTS.md / .agents/skills/) or tool "
+            "workarounds (agent_lessons.md) here."
+        )
     )
     replaces: list[str] = Field(
         default_factory=list,
@@ -317,8 +323,11 @@ class NotesAnswer(BaseModel):
     )
     shared: list[SharedLesson] = Field(
         default_factory=list,
-        description="Notes of theirs about reviews that other people hold too and that "
-        "hold for every review of a specific repository, not as one person's taste.",
+        description=(
+            "Repo-wide review calibration rules that multiple people hold and that "
+            "apply across most PRs of a specific repository (not one person's taste, "
+            "not single-module/file details, not tool workarounds)."
+        ),
     )
 
 
@@ -329,7 +338,9 @@ LEARN = """Keep the notes on what {login} wants from an automated service that h
 - Update the learned notes below: keep those the evidence does not contradict (their support stands), merge duplicates, change those it contradicts, and add new ones. Return all of them, at most {limit}, strongest first, each with how much evidence backs it.
 - Do not repeat or contradict their own notes (they wrote those) or each repository's current and pending review lessons.
 - Write in the language they write in.
-- In `shared`, list notes of theirs about reviews that other people's notes below also hold and that state a rule for every review of a specific repository, rather than one person's taste. Name the repository (`repo`, one of the repositories listed below) that the evidence applies to. Never list a rule already covered—even with different wording—by that repository's current or pending review lessons. If the rule consolidates or supersedes redundant bullets in that repository's current review lessons, list those exact existing bullets in `replaces`. Usually `shared` is empty."""
+- In `shared`, list notes of theirs about reviews that other people's notes below also hold and that state a repo-wide review calibration rule for a specific repository, rather than one person's taste. Name the repository (`repo`, one of the repositories listed below) that the evidence applies to. Never promote single-module/file architecture or coding conventions (those belong in the repository's `AGENTS.md` or `.agents/skills/`), CLI/container/tool workarounds (`agent_lessons.md`), or rules already covered—even with different wording—by that repository's current or pending review lessons or review skill. When a repository's review lessons approach {max_lessons} bullets, consolidate redundant bullets via `replaces` instead of growing the list. Usually `shared` is empty.
+
+{review_lessons_scope}"""
 
 
 class LearnPersonNotes(Playbook):
@@ -382,7 +393,12 @@ class LearnPersonNotes(Playbook):
         prompt = "\n\n".join(
             part
             for part in [
-                LEARN.format(login=login, limit=max(1, MAX_NOTES - len(own))),
+                LEARN.format(
+                    login=login,
+                    limit=max(1, MAX_NOTES - len(own)),
+                    max_lessons=MAX_REVIEW_LESSONS,
+                    review_lessons_scope=REVIEW_LESSONS_SCOPE,
+                ),
                 "Their learned notes now:\n"
                 + untrusted(
                     "notes.learned",

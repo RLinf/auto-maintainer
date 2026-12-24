@@ -129,6 +129,12 @@ from ..domain.snapshot import PrState
 from ..playbooks.ci_automation import load_prior_failure
 from ..playbooks.ci_doctor import failing_checks
 from ..playbooks.dispatch_plan import load_digest_config
+from ..playbooks.lessons import (
+    MAX_REVIEW_LESSONS,
+    apply_lessons,
+    parse_lessons,
+    pending_lessons_for_path,
+)
 from ..playbooks.person_notes import (
     add_note,
     load_notes,
@@ -137,7 +143,12 @@ from ..playbooks.person_notes import (
 )
 from ..playbooks.prompts import schema_hint, untrusted
 from ..playbooks.quality import assessed_quality, quick_quality
-from ..profiles.knowledge import LESSONS, PRIORITY_LESSONS
+from ..profiles.knowledge import (
+    GLOBAL_LESSONS,
+    GLOBAL_PRIORITY_LESSONS,
+    LESSONS,
+    PRIORITY_LESSONS,
+)
 from ..profiles.layers import ProfileError, parse_yaml
 from ..service import Service
 from .api import (
@@ -875,9 +886,16 @@ class ProposedAction(BaseModel):
     )
     lesson: str = Field(
         default="",
-        description="For kind=lesson: a lesson to remember for this repository. "
-        "For kind=preference: what the person wants from the agents for themselves, "
-        "in one sentence.",
+        description=(
+            "For kind=lesson: a concise, repo-wide rule to remember for this repository. "
+            f"For lesson_for='reviews', ONLY repo-wide review calibration rules (target <= {MAX_REVIEW_LESSONS} "
+            "bullets total); NEVER single-module/file architecture or coding conventions "
+            "(those belong in the repository's AGENTS.md or .agents/skills/ — say so or "
+            "offer kind=change to add them there) and NEVER tooling/container workarounds "
+            "(agent_lessons.md). "
+            "For kind=preference: what the person wants from the agents for themselves, "
+            "in one sentence."
+        ),
     )
     lesson_for: Literal["reviews", "priority"] = Field(
         default="reviews",
@@ -1739,6 +1757,10 @@ async def _run_turn(
                 "edits a checkout, the conversation is told when its diff is ready, and the "
                 "person reads it and opens or pushes it as themselves (nothing is pushed "
                 "before); never edit the repository's code yourself; "
+                f"a lesson (kind=lesson) is only for concise, repo-wide review calibration (target <= {MAX_REVIEW_LESSONS} bullets) "
+                "or priority scoring rules — never put single-module/file architecture or coding conventions into review lessons "
+                "(they belong in the repository's own AGENTS.md or .agents/skills/, which you can suggest or open a PR for with kind=change) "
+                "and never put tool/container workarounds there (those belong in agent_lessons.md); "
                 "a lesson is saved at once when this maintainer may configure the repository, and otherwise waits for one "
                 "who may; a preference (what this person wants from the agents for themselves, about their reviews or how "
                 "you talk with them, not a rule for everyone) is saved to their own notes at once; an improve request and add_repo (onboard a repository: the service reads it and drafts its "
@@ -2616,52 +2638,107 @@ async def _evaluate(service: Any, user: User, p: ProposedAction) -> str:
     )
 
 
-async def save_lesson(service: Any, user: User, p: ProposedAction) -> str:
-    """Save a lesson for ``p.repo`` as a memory change and return its id: in its
-    review lessons, or its priority lessons, which only priority scoring reads. It
-    carries ``user``'s approval when they may configure the repository, so it merges
-    at once; otherwise it waits for a maintainer who may."""
-    name, header = (
-        (PRIORITY_LESSONS, "# Priority lessons\n")
-        if p.lesson_for == "priority"
-        else (LESSONS, "# Review lessons\n")
+async def save_lessons(
+    service: Any,
+    user: User,
+    repo: str,
+    lessons: list[str],
+    *,
+    lesson_for: Literal["reviews", "priority"] = "reviews",
+    auto_approve: bool = True,
+) -> str | None:
+    """Save one or more lessons for ``repo`` as a single deduplicated memory change
+    and return its id, or ``None`` when every lesson is already covered by current,
+    pending, or global lessons.
+
+    With ``auto_approve=True`` (an explicit chat instruction from ``user``), the
+    change carries ``user``'s approval when they may configure the repository and
+    records a ``CHAT_INSTRUCTION`` signal; with ``auto_approve=False`` (agent-
+    extracted lessons from a review discussion), it waits for a maintainer's approval.
+    """
+    name, header, global_path = (
+        (PRIORITY_LESSONS, "# Priority lessons\n", GLOBAL_PRIORITY_LESSONS)
+        if lesson_for == "priority"
+        else (LESSONS, "# Review lessons\n", GLOBAL_LESSONS)
     )
-    path = f"{repo_dir(p.repo)}/{name}"
-    current = await service.a.memory.read_text(path) or header
-    lesson = p.lesson.strip()
-    item = "\n  ".join(line.rstrip() for line in lesson.splitlines())
+    path = f"{repo_dir(repo)}/{name}"
+    current = await service.a.memory.read_text(path) or ""
+    pending = await pending_lessons_for_path(service.store, path, current)
+    profile = await service.profiles.active(repo)
+    global_items = (
+        parse_lessons(await service.a.memory.read_text(global_path))
+        if profile is not None and profile.memory.use_global
+        else []
+    )
+    updated, accepted = apply_lessons(
+        current,
+        [(text, ()) for text in lessons if text.strip()],
+        pending=pending,
+        global_lessons=global_items,
+        header=header,
+    )
+    if updated is None or not accepted:
+        return None
+    summary = (
+        accepted[0]
+        if len(accepted) == 1
+        else "\n".join(f"- {item}" for item in accepted)
+    )
     change = MemoryChange(
         tier=Tier.T1,
-        title=f"lesson from {user.login}",
-        description=lesson,
-        files={path: current.rstrip() + f"\n- {item}\n"},
-        repos=[p.repo],
+        title=(
+            f"lesson from {user.login}"
+            if len(accepted) == 1
+            else f"lessons from {user.login}"
+        ),
+        description=summary,
+        files={path: updated},
+        repos=[repo],
         requested_by=user.login,
         created_at=service.clock.now(),
     )
-    decision = await service.gate.check(
-        p.repo, user.login, await service.profiles.active(p.repo), person=True
-    )
-    if decision.allowed:
-        change.approvals = {p.repo: [user.login]}
+    if auto_approve:
+        decision = await service.gate.check(repo, user.login, profile, person=True)
+        if decision.allowed:
+            change.approvals = {repo: [user.login]}
     await service.store.save_memory_change(change)
-    await service.store.add_signal(
-        Signal(
-            kind=SignalKind.CHAT_INSTRUCTION,
-            repo=p.repo,
-            source=user.login,
-            payload={"lesson": p.lesson},
+    if auto_approve:
+        await service.store.add_signal(
+            Signal(
+                kind=SignalKind.CHAT_INSTRUCTION,
+                repo=repo,
+                source=user.login,
+                payload={"lesson": summary},
+            )
         )
-    )
     await service.pipeline.submit(
         make_action(
             ActionKind.MEMORY_CHANGE,
-            p.repo,
+            repo,
             MemoryChangePayload(change_id=change.id),
             discriminator=change.id,
         )
     )
     return change.id
+
+
+async def save_lesson(
+    service: Any,
+    user: User,
+    p: ProposedAction,
+    *,
+    auto_approve: bool = True,
+) -> str | None:
+    """Save one lesson from ``p`` for ``p.repo``; returns the memory change id, or
+    ``None`` when the lesson is already covered."""
+    return await save_lessons(
+        service,
+        user,
+        p.repo,
+        [p.lesson],
+        lesson_for=p.lesson_for,
+        auto_approve=auto_approve,
+    )
 
 
 async def _comment_action(
@@ -3760,7 +3837,13 @@ async def apply_chat_proposals(
             continue
         if p.kind == "lesson":
             if p.repo in repos and p.lesson.strip():
-                changes.append(await save_lesson(service, user, p))
+                saved = await save_lesson(service, user, p)
+                if saved is not None:
+                    changes.append(saved)
+                else:
+                    notes.append(
+                        f"That lesson is already covered in {p.repo}'s lessons."
+                    )
             continue
         if p.kind == "preference":
             if p.lesson.strip():

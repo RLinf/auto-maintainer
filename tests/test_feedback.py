@@ -212,7 +212,10 @@ async def test_rejection_learning_deduplicates_against_pending_and_consolidates(
     await h.service.pipeline.reject(proposal.id, "maria", REASON)
     await h.settle()
 
-    assert pending_lesson in _tasks(h, "learn")[-1].prompt
+    learn_prompt = _tasks(h, "learn")[-1].prompt
+    assert pending_lesson in learn_prompt
+    assert "AGENTS.md" in learn_prompt and ".agents/skills/" in learn_prompt
+    assert "agent_lessons.md" in learn_prompt
     lesson_changes = [
         c
         for c in await h.store.list_memory_changes(MemoryChangeState.OPEN)

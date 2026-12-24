@@ -88,12 +88,9 @@ class Triage(Playbook):
         if not summary or event.kind == EventKind.PR_OPENED:
             info = await ctx.forge.get_repo(pr.repo)
             taxonomy = sorted(({r.label for r in rules} or set(info.labels)) - declined)
-            notes = [
-                rejections_block(turned_down),
-                await ctx.knowledge.review_lessons(pr.repo, profile),
-            ]
+            rejected = rejections_block(turned_down)
             answer = await self._ask(
-                ctx, pr, taxonomy, profile.languages.internal, notes
+                ctx, pr, taxonomy, profile.languages.internal, rejected
             )
             if answer is not None:
                 summary = answer.summary
@@ -137,23 +134,20 @@ class Triage(Playbook):
         pr: PrSnapshot,
         taxonomy: list[str],
         language: str,
-        notes: list[str],
+        rejected: str,
     ) -> TriageAnswer | None:
-        """``notes``: what reviewers turned down on the PR, and the repository's
-        review lessons."""
-        rejected, lessons = notes
+        """``rejected``: what reviewers turned down on the PR."""
         workdir = ctx.scratch()
         prompt = "\n\n".join(
-            [
+            part
+            for part in [
                 "Summarize this pull request for the maintainers and pick labels.",
                 f"Write the summary in {language}. Pick labels only from this list: {taxonomy}.",
-                f"Review lessons from this repository's maintainers:\n{lessons}"
-                if lessons
-                else "",
                 rejected,
                 pr_block(pr),
                 schema_hint(TriageAnswer.model_json_schema()),
             ]
+            if part
         )
         task = AgentTask(
             kind=TaskKind.TRIAGE,

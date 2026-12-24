@@ -17,11 +17,11 @@ down becomes a review lesson when it holds for the whole repository.
 
 The PR itself already remembers every rejection (``playbooks.feedback``); this
 playbook asks an agent whether the reason says more than that. A lesson is T1
-knowledge in ``knowledge/review_lessons.md``, which every review, follow-up, triage,
-and quality agent of the repository reads. It carries nobody's approval: the agent
-wrote its words, so the memory gate merges it under the repository's T1 rules, after
-the notice window where the repository lets knowledge merge on its own, else once a
-maintainer approves it.
+knowledge in ``knowledge/review_lessons.md``, which every review, follow-up,
+revision, and quality agent of the repository reads. It carries nobody's approval:
+the agent wrote its words, so the memory gate merges it under the repository's T1
+rules, after the notice window where the repository lets knowledge merge on its
+own, else once a maintainer approves it.
 """
 
 from __future__ import annotations
@@ -40,6 +40,8 @@ from .base import Playbook, PlaybookContext, PlaybookResult
 from .feedback import EXCERPT_CHARS
 from .lessons import (
     LESSONS_HEADER,
+    MAX_REVIEW_LESSONS,
+    REVIEW_LESSONS_SCOPE,
     apply_lessons,
     global_lesson_items,
     pending_lesson_items,
@@ -50,10 +52,15 @@ from .prompts import schema_hint, untrusted
 
 class LearnResult(BaseModel):
     disposition: Literal["PR_SPECIFIC", "LESSON", "ALREADY_KNOWN"] = Field(
-        description="PR_SPECIFIC: the reason is about this PR only. LESSON: it states "
-        "a rule for this repository's future PRs not already covered. ALREADY_KNOWN: "
-        "a current, global, or pending lesson already says it (even with different "
-        "wording)."
+        description=(
+            "PR_SPECIFIC: the reason is about this PR, a single module/subsystem/file "
+            "convention (which belongs in the repo's AGENTS.md or .agents/skills/), "
+            "a CLI/container/tool workaround (agent_lessons.md), or one person's taste. "
+            "LESSON: it states a concise, repo-wide review calibration rule for future "
+            "PRs not already covered. ALREADY_KNOWN: a current, global, or pending "
+            "lesson—or the repository's review skill—already says it (even with "
+            "different wording)."
+        )
     )
     lesson: str = Field(
         "",
@@ -129,15 +136,21 @@ class LearnFromRejection(Playbook):
             for part in [
                 f"A reviewer of {event.repo} turned down something the service "
                 f"proposed on PR #{action.number} and said why. The PR remembers "
-                "this already. Decide whether the reason also teaches a rule for this "
-                "repository's future PRs, such as what a label means here.",
-                "Never turn a reason about this PR alone into a rule. Return "
-                "ALREADY_KNOWN if a current lesson, global lesson, or pending lesson "
-                "awaiting approval already covers the rule, even with different "
-                "wording. If a new lesson supersedes, narrows, or merges existing "
-                "redundant bullets in the repository's current review lessons, list "
-                "those exact existing bullets in `replaces` so they are consolidated "
-                f"instead of repeated. Write the lesson in {profile.languages.internal}.",
+                "this already. Decide whether the reason also teaches a concise, "
+                "repo-wide review calibration rule for this repository's future PRs, "
+                "such as severity thresholds or what a label means here.",
+                REVIEW_LESSONS_SCOPE,
+                "Return PR_SPECIFIC for anything about this PR alone, any single-module "
+                "or file-specific convention (those belong in the repository's `AGENTS.md` "
+                "or `.agents/skills/`), any tool/container workaround (`agent_lessons.md`), "
+                "or one person's taste. Return ALREADY_KNOWN if a current lesson, global "
+                "lesson, or pending lesson awaiting approval already covers the rule, "
+                "even with different wording. If a new lesson supersedes, narrows, or "
+                "merges existing redundant bullets in the repository's current review "
+                "lessons—especially when the file approaches "
+                f"{MAX_REVIEW_LESSONS} bullets—list those exact existing bullets in "
+                "`replaces` so they are consolidated instead of repeated. Write the "
+                f"lesson in {profile.languages.internal}.",
                 untrusted("pr.title", pr.title if pr else "", 300),
                 f"What was proposed: {untrusted('proposal', proposed, 2000)}",
                 f"The reviewer's reason: {untrusted('reviewer.reason', reason, 2000)}",

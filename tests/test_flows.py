@@ -838,8 +838,14 @@ async def test_a_maintainer_refreshes_and_scores_prs_again_on_request(
             "rationale": "r",
         }
 
+    triage_prompts: list[str] = []
+
+    def triage(task):
+        triage_prompts.append(task.prompt)
+        return {"summary": "s", "labels": []}
+
     harness.runner.on("evaluate", evaluate)
-    harness.runner.on("triage", lambda t: {"summary": "s", "labels": []})
+    harness.runner.on("triage", triage)
     harness.forge.put_pr(_pr())
     await harness.poll()
     first = await harness.store.get_evaluation("acme/widget", 42)
@@ -847,8 +853,11 @@ async def test_a_maintainer_refreshes_and_scores_prs_again_on_request(
     await harness.poll()
     assert len(prompts) == 1, "an unchanged PR is not scored again on its own"
 
+    harness.memory.files[f"{repo_dir('acme/widget')}/knowledge/priority_lessons.md"] = (
+        "# Priority lessons\n- Docs-only PRs are P3.\n"
+    )
     harness.memory.files[f"{repo_dir('acme/widget')}/knowledge/review_lessons.md"] = (
-        "# Review lessons\n- Docs-only PRs are P3.\n"
+        "# Review lessons\n- Keep review comments focused on blocking bugs.\n"
     )
     harness.forge.put_pr(_pr(title="fix(core): handle empty and short batches"))
     app = create_app(harness.service, data_dir=tmp_path, allow_dev_login=True)
@@ -881,6 +890,13 @@ async def test_a_maintainer_refreshes_and_scores_prs_again_on_request(
         }
     ]
     assert len(prompts) == 1 and "Docs-only PRs are P3." in prompts[0]
+    assert "Keep review comments focused on blocking bugs." not in prompts[0], (
+        "review lessons stay out of priority evaluation prompts"
+    )
+    assert all(
+        "Keep review comments focused on blocking bugs." not in p
+        for p in triage_prompts
+    ), "review lessons stay out of triage prompts"
     evaluated = [t for t in harness.runner.tasks if str(t.kind) == "evaluate"]
     assert all(Path(t.workdir).parts[-3:-1] == ("acme", "widget") for t in evaluated), (
         "each job works in its own repository's folder"

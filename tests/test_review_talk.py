@@ -28,6 +28,7 @@ import pytest
 
 from auto_maintainer.domain.actions import ReviewPostPayload
 from auto_maintainer.domain.agents import AgentResult
+from auto_maintainer.domain.memory import MemoryChangeState, repo_dir
 from auto_maintainer.domain.permissions import Permission
 from auto_maintainer.domain.profile import RepoProfile
 from auto_maintainer.domain.records import PrAssignee
@@ -431,6 +432,64 @@ async def test_a_decided_draft_is_not_revised_and_lessons_are_saved(demo) -> Non
     assert len(said["changes"]) == 1
     change = await h.store.get_memory_change(said["changes"][0])
     assert change is not None and "test_loader_one.py" in str(change.files)
+    assert change.state == MemoryChangeState.OPEN and not change.approvals, (
+        "agent-extracted review discussion lessons wait for maintainer approval"
+    )
+    talk_task = [t for t in h.runner.tasks if t.activity == "review_talk"][-1]
+    assert "AGENTS.md" in talk_task.prompt and ".agents/skills/" in talk_task.prompt
+    assert "agent_lessons.md" in talk_task.prompt
+
+
+async def test_review_talk_deduplicates_and_batches_extracted_lessons(demo) -> None:
+    h, app = demo
+    lessons_path = f"{repo_dir(REPO)}/knowledge/review_lessons.md"
+    h.memory.files[lessons_path] = "# Review lessons\n- Keep findings concise.\n"
+    answers = iter(
+        [
+            {
+                "reply": "Noted.",
+                "review": None,
+                "lessons": [
+                    "keep findings concise",
+                    "Flag missing error handling on public APIs.",
+                    "Flag missing error handling on public APIs",
+                ],
+            },
+            {
+                "reply": "Already queued.",
+                "review": None,
+                "lessons": ["Flag missing error handling on public APIs."],
+            },
+        ]
+    )
+    async with _as(app, "maria") as maria:
+        job = await _reviewed(h, maria, 42)
+        h.runner.on("review", lambda task: next(answers))
+        first = (
+            await maria.post(
+                f"/api/jobs/{job['id']}/talk",
+                json={
+                    "text": "Remember to flag missing error handling on public APIs."
+                },
+            )
+        ).json()
+        second = (
+            await maria.post(
+                f"/api/jobs/{job['id']}/talk",
+                json={"text": "Again: flag missing error handling on public APIs."},
+            )
+        ).json()
+    assert len(first["changes"]) == 1
+    assert second["changes"] == [], (
+        "duplicate of pending lesson creates no second change"
+    )
+    change = await h.store.get_memory_change(first["changes"][0])
+    assert change is not None
+    assert change.state == MemoryChangeState.OPEN and not change.approvals
+    text = change.files[lessons_path]
+    assert text is not None
+    assert text.count("Keep findings concise.") == 1
+    assert text.count("Flag missing error handling on public APIs.") == 1
 
 
 async def test_only_reviews_have_a_conversation(demo) -> None:

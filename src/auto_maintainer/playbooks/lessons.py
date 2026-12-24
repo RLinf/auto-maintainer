@@ -21,10 +21,30 @@ import re
 from collections.abc import Sequence
 
 from ..domain.memory import MemoryChangeState, repo_dir
+from ..domain.ports import Store
 from ..profiles.knowledge import GLOBAL_LESSONS, LESSONS
 from .base import PlaybookContext
 
 LESSONS_HEADER = "# Review lessons\n"
+MAX_REVIEW_LESSONS = 10
+"""Target cap on bullets in a repository's ``review_lessons.md`` so every review
+prompt stays lean and high-signal."""
+
+REVIEW_LESSONS_SCOPE = (
+    f"Scope of review_lessons.md (keep concise, target <= {MAX_REVIEW_LESSONS} bullets):\n"
+    "- ONLY keep repo-wide review calibration rules that apply across most PRs: "
+    "severity calibration, signal-to-noise / convergence thresholds, public tone or "
+    "language, repo-wide review scope, or label semantics.\n"
+    "- NEVER put single-module, subsystem, or file-specific architecture, API, "
+    "config, or implementation conventions here — those belong in the repository's "
+    "own `AGENTS.md` or `.agents/skills/`.\n"
+    "- NEVER put CLI, container, build, test-machine, or tooling workarounds here "
+    "— those belong in `agent_lessons.md`.\n"
+    "- NEVER repeat or contradict rules already enforced by the repository's review "
+    "skill (e.g. `.agents/skills/review-pr/SKILL.md`) or service code.\n"
+    "- NEVER store one-off PR context or a single reviewer's personal style taste "
+    "(personal preferences belong in that person's own notes)."
+)
 
 
 def review_lessons_path(repo: str) -> str:
@@ -85,15 +105,12 @@ def parse_lessons(text: str | None) -> list[str]:
     ]
 
 
-async def pending_lesson_items(
-    ctx: PlaybookContext, repo: str, existing: str
-) -> list[str]:
-    """Lessons proposed in open memory changes for ``repo``'s review lessons that are
-    not already present in ``existing``."""
-    path = review_lessons_path(repo)
+async def pending_lessons_for_path(store: Store, path: str, existing: str) -> list[str]:
+    """Lessons proposed in open memory changes for ``path`` that are not already
+    present in ``existing``."""
     seen = {k for item in parse_lessons(existing) if (k := normalize_lesson(item))}
     pending: list[str] = []
-    for change in await ctx.store.list_memory_changes(MemoryChangeState.OPEN):
+    for change in await store.list_memory_changes(MemoryChangeState.OPEN):
         text = change.files.get(path)
         if not text:
             continue
@@ -103,6 +120,16 @@ async def pending_lesson_items(
                 seen.add(key)
                 pending.append(item)
     return pending
+
+
+async def pending_lesson_items(
+    ctx: PlaybookContext, repo: str, existing: str
+) -> list[str]:
+    """Lessons proposed in open memory changes for ``repo``'s review lessons that are
+    not already present in ``existing``."""
+    return await pending_lessons_for_path(
+        ctx.store, review_lessons_path(repo), existing
+    )
 
 
 async def global_lesson_items(
