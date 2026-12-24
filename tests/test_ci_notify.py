@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,21 +27,24 @@ import httpx
 from auto_maintainer.domain.ci_notify import (
     FailedCheckSummary,
     approval_dedupe_key,
+    approval_settle_delay,
     build_feishu_ci_actionable_card,
     build_feishu_ci_failure_card,
+    effective_schedulable_ci_state,
     extract_log_error_line,
     failing_checks_for_alert,
     failure_dedupe_key,
+    is_blocked_by_forge_rules,
     is_ready_for_ci_gate,
     summarize_failed_check,
 )
 from auto_maintainer.domain.dispatch import MemberDispatchProfile
 from auto_maintainer.domain.events import Event, EventKind
 from auto_maintainer.domain.governance import Governance, Member, Role
-from auto_maintainer.domain.merge_gate import MergeArm
+from auto_maintainer.domain.merge_gate import GateItem, GateResult, MergeArm
 from auto_maintainer.domain.permissions import Permission
 from auto_maintainer.domain.profile import Ci, CiStart, Labels, RepoProfile
-from auto_maintainer.domain.records import CiObservation, RootCause
+from auto_maintainer.domain.records import CiObservation, JobStatus, RootCause
 from auto_maintainer.domain.run_ci import ci_view
 from auto_maintainer.domain.settings import UserToken
 from auto_maintainer.domain.snapshot import (
@@ -50,6 +53,8 @@ from auto_maintainer.domain.snapshot import (
     CheckStatus,
     Mergeable,
     PrFile,
+    PrState,
+    RepoInfo,
     Review,
     ReviewEventState,
 )
@@ -1706,3 +1711,464 @@ async def test_schedulable_notify_covers_no_gate_already_labeled_and_thread_reso
         assert len(h_gate.feishu.sent_user_cards) == 3
     finally:
         await h_gate.close()
+
+
+def test_effective_ci_state_and_forge_blocked_rules() -> None:
+    profile = RepoProfile(
+        repo=REPO,
+        ci=Ci(start=CiStart(optional_checks=["dco"])),
+    )
+    info = RepoInfo(name=REPO, required_checks=["Pre-commit", "simulator-ci"])
+    pr = make_pr(
+        number=701,
+        checks=[
+            _check(
+                1,
+                "Pre-commit",
+                CheckStatus.COMPLETED,
+                CheckConclusion.SUCCESS,
+                run_id=701,
+                workflow="Pre-commit",
+            )
+        ],
+        merge_state="BLOCKED",
+    )
+    view = ci_view(pr, None, profile.ci.start)
+    assert view.state == "passed"
+
+    # Missing required check downgrades "passed" -> "none".
+    gate_missing = GateResult(
+        outcome="wait",
+        items=[
+            GateItem(name="check:Pre-commit", ok=True),
+            GateItem(
+                name="check:simulator-ci",
+                ok=False,
+                pending=True,
+                detail="not reported yet",
+            ),
+        ],
+    )
+    assert effective_schedulable_ci_state(view, gate_missing) == "none"
+    # While CI is not passed, BLOCKED is explained by pending CI (not suppressed).
+    assert not is_blocked_by_forge_rules(pr, profile, info, "none")
+
+    # Skipped/failed required workflow downgrades "passed" -> "failed".
+    gate_skipped = GateResult(
+        outcome="wait",
+        items=[
+            GateItem(
+                name="workflow:Unit tests",
+                ok=False,
+                pending=True,
+                detail="failed: every job was skipped",
+            )
+        ],
+    )
+    assert effective_schedulable_ci_state(view, gate_skipped) == "failed"
+
+    # All required checks passed, yet GitHub still reports BLOCKED (and not behind):
+    # suppress false "CI passed, ready to merge" notifications.
+    gate_all_ok = GateResult(
+        outcome="merge",
+        items=[
+            GateItem(name="check:Pre-commit", ok=True),
+            GateItem(name="check:simulator-ci", ok=True),
+        ],
+    )
+    assert effective_schedulable_ci_state(view, gate_all_ok) == "passed"
+    assert is_blocked_by_forge_rules(pr, profile, info, "passed")
+
+    # Behind base on a strict repo explains BLOCKED -> allow scheduling alert.
+    pr_behind = pr.model_copy(update={"behind_base": True})
+    info_strict = info.model_copy(update={"requires_up_to_date": True})
+    assert not is_blocked_by_forge_rules(pr_behind, profile, info_strict, "passed")
+
+    # DIRTY / DRAFT always suppressed.
+    assert is_blocked_by_forge_rules(
+        pr.model_copy(update={"merge_state": "DIRTY"}), profile, info, "none"
+    )
+    assert is_blocked_by_forge_rules(
+        pr.model_copy(update={"merge_state": "DRAFT"}), profile, info, "none"
+    )
+
+    # Recent approval settle window applies only when CI already passed.
+    now = datetime(2026, 6, 10, 9, 0, 20, tzinfo=UTC)
+    pr_recent = pr.model_copy(
+        update={
+            "reviews": [
+                Review(
+                    id=1,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=datetime(2026, 6, 10, 9, 0, 5, tzinfo=UTC),
+                )
+            ]
+        }
+    )
+    assert approval_settle_delay(pr_recent, now, effective_ci_state="passed") == 45
+    assert approval_settle_delay(pr_recent, now, effective_ci_state="running") is None
+    assert (
+        approval_settle_delay(
+            pr_recent,
+            datetime(2026, 6, 10, 9, 1, 10, tzinfo=UTC),
+            effective_ci_state="passed",
+        )
+        is None
+    )
+
+
+async def test_ci_notify_downgrades_missing_required_check_and_suppresses_blocked(
+    tmp_path: Path,
+) -> None:
+    """PRs with missing required status checks never claim CI passed, and PRs
+    blocked by GitHub ruleset rules (merge_state=BLOCKED while checks passed)
+    do not trigger ready-to-merge alerts until the block clears."""
+    h = await Harness.create(tmp_path)
+    try:
+        await _bind_members(h)
+        h.forge.add_repo(
+            h.forge.repos[REPO].model_copy(
+                update={"required_checks": ["Pre-commit", "simulator-ci"]}
+            )
+        )
+
+        # 1. Pre-commit passed, simulator-ci not reported yet -> card must NOT claim
+        # "当前 CI 已通过" / "可调度合并提醒".
+        pr_missing_req = make_pr(
+            number=710,
+            title="RPent partial check",
+            reviews=[
+                Review(
+                    id=1,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=T0,
+                )
+            ],
+            checks=[
+                _check(
+                    710,
+                    "Pre-commit",
+                    CheckStatus.COMPLETED,
+                    CheckConclusion.SUCCESS,
+                    run_id=710,
+                    workflow="Pre-commit",
+                )
+            ],
+        )
+        h.forge.put_pr(pr_missing_req)
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.PR_REVIEW_SUBMITTED,
+                repo=REPO,
+                number=710,
+                sha=pr_missing_req.head_sha,
+            )
+        )
+        await h.settle()
+        assert len(h.feishu.sent_user_cards) == 1
+        card_710 = h.feishu.sent_user_cards[0][1]
+        assert "可调度 CI 提醒" in card_710["header"]["title"]["content"]
+        assert "当前 CI 已通过" not in _card_md(card_710)
+
+        # 2. Both required checks pass, but GitHub still reports merge_state=BLOCKED ->
+        # suppressed until merge_state clears to CLEAN.
+        pr_blocked = make_pr(
+            number=711,
+            title="Blocked by ruleset",
+            merge_state="BLOCKED",
+            reviews=[
+                Review(
+                    id=2,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=T0,
+                )
+            ],
+            checks=[
+                _check(
+                    711,
+                    "Pre-commit",
+                    CheckStatus.COMPLETED,
+                    CheckConclusion.SUCCESS,
+                    run_id=711,
+                    workflow="Pre-commit",
+                ),
+                _check(
+                    712,
+                    "simulator-ci",
+                    CheckStatus.COMPLETED,
+                    CheckConclusion.SUCCESS,
+                    run_id=712,
+                    workflow="Simulator CI",
+                ),
+            ],
+        )
+        h.forge.put_pr(pr_blocked)
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.PR_REVIEW_SUBMITTED,
+                repo=REPO,
+                number=711,
+                sha=pr_blocked.head_sha,
+            )
+        )
+        await h.settle()
+        assert len(h.feishu.sent_user_cards) == 1
+
+        # Once GitHub clears BLOCKED -> CLEAN, ready-to-merge alert fires.
+        h.forge.put_pr(pr_blocked.model_copy(update={"merge_state": "CLEAN"}))
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.PR_UPDATED,
+                repo=REPO,
+                number=711,
+                sha=pr_blocked.head_sha,
+            )
+        )
+        await h.settle()
+        assert len(h.feishu.sent_user_cards) == 2
+        card_711 = h.feishu.sent_user_cards[1][1]
+        assert "可调度合并提醒" in card_711["header"]["title"]["content"]
+        assert "当前 CI 已通过" in _card_md(card_711)
+    finally:
+        await h.close()
+
+
+async def test_ci_notify_defers_recent_approval_and_skips_if_merged(
+    tmp_path: Path,
+) -> None:
+    """A freshly approved green PR waits out the settle window so a reviewer who
+    immediately merges on GitHub never receives a post-merge notification; one
+    that stays open notifies once the settle window elapses."""
+    h = await Harness.create(tmp_path)
+    try:
+        await _bind_members(h)
+        recent = h.clock.now() - timedelta(seconds=10)
+
+        # Case A: Reviewer approves and merges 15 seconds later -> zero alert.
+        pr_fast_merge = make_pr(
+            number=720,
+            title="Quick approve and merge",
+            reviews=[
+                Review(
+                    id=1,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=recent,
+                )
+            ],
+            checks=[
+                _check(
+                    720,
+                    "commit-check",
+                    CheckStatus.COMPLETED,
+                    CheckConclusion.SUCCESS,
+                    run_id=720,
+                )
+            ],
+        )
+        h.forge.put_pr(pr_fast_merge)
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.PR_REVIEW_SUBMITTED,
+                repo=REPO,
+                number=720,
+                sha=pr_fast_merge.head_sha,
+            )
+        )
+        await h.settle()
+        assert h.feishu.sent_user_cards == []
+        jobs = [
+            j
+            for j in await h.service.store.list_jobs(playbooks=["ci_notify"], repo=REPO)
+            if j.number == 720
+        ]
+        assert len(jobs) == 1
+        assert jobs[0].status == JobStatus.QUEUED
+        assert jobs[0].not_before is not None
+
+        # PR merges before the settle window expires.
+        h.forge.put_pr(pr_fast_merge.model_copy(update={"state": PrState.MERGED}))
+        h.clock.advance(seconds=60)
+        await h.settle()
+        assert h.feishu.sent_user_cards == []
+
+        # Case B: Another freshly approved green PR stays open -> alerts after window.
+        recent2 = h.clock.now() - timedelta(seconds=5)
+        pr_stays_open = make_pr(
+            number=721,
+            title="Approved waiting for merge queue",
+            reviews=[
+                Review(
+                    id=2,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=recent2,
+                )
+            ],
+            checks=[
+                _check(
+                    721,
+                    "commit-check",
+                    CheckStatus.COMPLETED,
+                    CheckConclusion.SUCCESS,
+                    run_id=721,
+                )
+            ],
+        )
+        h.forge.put_pr(pr_stays_open)
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.PR_REVIEW_SUBMITTED,
+                repo=REPO,
+                number=721,
+                sha=pr_stays_open.head_sha,
+            )
+        )
+        await h.settle()
+        assert h.feishu.sent_user_cards == []
+
+        h.clock.advance(seconds=60)
+        await h.settle()
+        assert len(h.feishu.sent_user_cards) == 1
+        assert "721" in h.feishu.sent_user_cards[0][1]["header"]["title"]["content"]
+    finally:
+        await h.close()
+
+
+async def test_ci_notify_pre_send_recheck_aborts_when_pr_merges_mid_flight(
+    tmp_path: Path,
+) -> None:
+    """If a PR merges between initial evaluation and the final send, the fresh
+    pre-send re-check aborts delivery cleanly."""
+    h = await Harness.create(tmp_path)
+    try:
+        await _bind_members(h)
+        pr_open = make_pr(
+            number=730,
+            title="Merged during gate evaluation",
+            reviews=[
+                Review(
+                    id=1,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=T0,
+                )
+            ],
+            checks=[
+                _check(
+                    730,
+                    "commit-check",
+                    CheckStatus.COMPLETED,
+                    CheckConclusion.SUCCESS,
+                    run_id=730,
+                )
+            ],
+        )
+        h.forge.put_pr(pr_open)
+
+        orig_get_pr = h.forge.get_pr
+        calls = 0
+
+        async def _racing_get_pr(repo: str, number: int):
+            nonlocal calls
+            res = await orig_get_pr(repo, number)
+            if number == 730:
+                calls += 1
+                if calls >= 2 and res is not None:
+                    return res.model_copy(update={"state": PrState.MERGED})
+            return res
+
+        h.forge.get_pr = _racing_get_pr  # type: ignore[method-assign]
+
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.PR_REVIEW_SUBMITTED,
+                repo=REPO,
+                number=730,
+                sha=pr_open.head_sha,
+            )
+        )
+        await h.settle()
+        assert calls >= 2
+        assert h.feishu.sent_user_cards == []
+    finally:
+        await h.close()
+
+
+async def test_ci_group_alerts_persists_and_partial_digest_config_preserves_fields(
+    tmp_path: Path,
+) -> None:
+    """Disabling ci_group_alerts via PUT /dispatch/digest-config persists and
+    mutes group cards while still allowing maintainer DMs; partial updates
+    preserve unset fields."""
+    h = await Harness.create(tmp_path)
+    try:
+        await _bind_members(h)
+        await h.service.store.set_state(
+            "feishu_known_chats",
+            [{"chat_id": "oc_team_group", "last_seen_at": T0.isoformat()}],
+        )
+        h.feishu.chat_members["oc_team_group"] = [
+            {"open_id": "ou_maria", "name": "Maria"}
+        ]
+
+        # Partial update disables only ci_group_alerts while preserving defaults.
+        async with _client(h, tmp_path, "maria") as c:
+            res = await c.put(
+                f"/api/repos/{REPO}/dispatch/digest-config",
+                json={"ci_group_alerts": False},
+            )
+            assert res.status_code == 200, res.text
+            dcfg = res.json()["digest_config"]
+            assert dcfg["ci_dm_alerts"] is True
+            assert dcfg["ci_group_alerts"] is False
+
+        pr = make_pr(
+            number=740,
+            title="DM only alert",
+            reviews=[
+                Review(
+                    id=1,
+                    author="maria",
+                    state=ReviewEventState.APPROVED,
+                    submitted_at=T0,
+                )
+            ],
+            checks=[
+                _check(
+                    740,
+                    "commit-check",
+                    CheckStatus.COMPLETED,
+                    CheckConclusion.SUCCESS,
+                    run_id=740,
+                )
+            ],
+        )
+        h.forge.put_pr(pr)
+        await h.service.bus.publish(
+            Event(
+                kind=EventKind.PR_REVIEW_SUBMITTED,
+                repo=REPO,
+                number=740,
+                sha=pr.head_sha,
+            )
+        )
+        await h.settle()
+        assert [dest for dest, _ in h.feishu.sent_user_cards] == ["ou_maria"]
+        assert h.feishu.sent_cards == []
+
+        # Partial update disables ci_dm_alerts while preserving ci_group_alerts=False.
+        async with _client(h, tmp_path, "maria") as c:
+            res2 = await c.put(
+                f"/api/repos/{REPO}/dispatch/digest-config",
+                json={"ci_dm_alerts": False},
+            )
+            assert res2.status_code == 200, res2.text
+            dcfg2 = res2.json()["digest_config"]
+            assert dcfg2["ci_dm_alerts"] is False
+            assert dcfg2["ci_group_alerts"] is False
+    finally:
+        await h.close()

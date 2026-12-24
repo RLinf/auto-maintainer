@@ -1429,24 +1429,26 @@ export function RadarDigestTab({
     alert_on_sla: false,
     dm_reminders: true,
     ci_dm_alerts: true,
+    ci_group_alerts: true,
     language: "zh",
     reply_language: "auto",
     last_sent_at: null,
   });
-  const [syncedCfg, setSyncedCfg] = useState(false);
+  const [syncedRepo, setSyncedRepo] = useState<string>("");
 
   useEffect(() => {
-    if (q.data?.digest_config && !syncedCfg) {
+    if (q.data?.repo === repo && q.data?.digest_config && syncedRepo !== repo) {
       setCfg({
         ...q.data.digest_config,
         dm_reminders: q.data.digest_config.dm_reminders ?? true,
         ci_dm_alerts: q.data.digest_config.ci_dm_alerts ?? true,
+        ci_group_alerts: q.data.digest_config.ci_group_alerts ?? true,
         language: q.data.digest_config.language ?? "zh",
         reply_language: q.data.digest_config.reply_language ?? "auto",
       });
-      setSyncedCfg(true);
+      setSyncedRepo(repo);
     }
-  }, [q.data?.digest_config, syncedCfg]);
+  }, [q.data?.repo, q.data?.digest_config, repo, syncedRepo]);
 
   const saveCfg = useAct(
     (payload: {
@@ -1456,6 +1458,7 @@ export function RadarDigestTab({
       alert_on_sla: boolean;
       dm_reminders: boolean;
       ci_dm_alerts: boolean;
+      ci_group_alerts: boolean;
       language: "zh" | "en";
       reply_language: "auto" | "zh" | "en";
     }) => api.put(`/api/repos/${repo}/dispatch/digest-config`, payload),
@@ -1672,6 +1675,15 @@ export function RadarDigestTab({
               />
               {t("DM maintainers on actionable or failing CI")}
             </label>
+            <label className="row small" style={{ gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={(cfg.ci_dm_alerts ?? true) && (cfg.ci_group_alerts ?? true)}
+                disabled={!data.can_configure || !(cfg.ci_dm_alerts ?? true)}
+                onChange={(e) => setCfg({ ...cfg, ci_group_alerts: e.target.checked })}
+              />
+              {t("Also push CI & merge alerts to the Feishu group")}
+            </label>
           </div>
 
           <div className="dispatch-digest-grid">
@@ -1735,6 +1747,7 @@ export function RadarDigestTab({
                       alert_on_sla: cfg.alert_on_sla,
                       dm_reminders: cfg.dm_reminders ?? true,
                       ci_dm_alerts: cfg.ci_dm_alerts ?? true,
+                      ci_group_alerts: cfg.ci_group_alerts ?? true,
                       language: cfg.language ?? "zh",
                       reply_language: cfg.reply_language ?? "auto",
                     },

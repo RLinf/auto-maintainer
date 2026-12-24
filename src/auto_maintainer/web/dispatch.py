@@ -123,12 +123,25 @@ class DispatchPlanBody(BaseModel):
 
 
 class DigestConfigBody(BaseModel):
-    enabled: bool = False
-    chat_id: str = Field(default="", max_length=120)
+    enabled: bool = Field(
+        default=False, description="Enable scheduled Feishu digest for this repository"
+    )
+    chat_id: str = Field(
+        default="", max_length=120, description="Optional Feishu group chat_id (oc_...)"
+    )
     cadence: Literal["daily", "weekly"] = "daily"
     alert_on_sla: bool = False
-    dm_reminders: bool = True
-    ci_dm_alerts: bool = True
+    dm_reminders: bool = Field(
+        default=True, description="Send personal review reminder DMs with digests"
+    )
+    ci_dm_alerts: bool = Field(
+        default=True,
+        description="Enable proactive Feishu CI & merge-schedule alerts for this repository (set false to mute all repo CI/merge alerts)",
+    )
+    ci_group_alerts: bool = Field(
+        default=True,
+        description="Also push proactive CI & merge-schedule alerts to the Feishu group chat",
+    )
     language: Literal["zh", "en"] = "zh"
     reply_language: Literal["auto", "zh", "en"] = "auto"
 
@@ -847,6 +860,7 @@ def build_router() -> APIRouter:
         body: DigestConfigBody,
         user: User = Depends(current_user),
     ) -> dict[str, Any]:
+        """Update per-repository Feishu digest and proactive CI/merge notification settings (unset fields are preserved)."""
         service = service_of(request)
         repo = _repo(repo)
         await require_propose(service, user, repo)
@@ -858,15 +872,33 @@ def build_router() -> APIRouter:
         if not decision.allowed:
             raise HTTPException(403, decision.reason)
         prev = await load_digest_config(service.store, repo)
+        fields = body.model_fields_set
         cfg = {
-            "enabled": body.enabled,
-            "chat_id": body.chat_id.strip(),
-            "cadence": body.cadence,
-            "alert_on_sla": body.alert_on_sla,
-            "dm_reminders": body.dm_reminders,
-            "ci_dm_alerts": body.ci_dm_alerts,
-            "language": body.language,
-            "reply_language": body.reply_language,
+            "enabled": body.enabled if "enabled" in fields else prev["enabled"],
+            "chat_id": (
+                body.chat_id.strip() if "chat_id" in fields else prev["chat_id"]
+            ),
+            "cadence": body.cadence if "cadence" in fields else prev["cadence"],
+            "alert_on_sla": (
+                body.alert_on_sla if "alert_on_sla" in fields else prev["alert_on_sla"]
+            ),
+            "dm_reminders": (
+                body.dm_reminders if "dm_reminders" in fields else prev["dm_reminders"]
+            ),
+            "ci_dm_alerts": (
+                body.ci_dm_alerts if "ci_dm_alerts" in fields else prev["ci_dm_alerts"]
+            ),
+            "ci_group_alerts": (
+                body.ci_group_alerts
+                if "ci_group_alerts" in fields
+                else prev["ci_group_alerts"]
+            ),
+            "language": body.language if "language" in fields else prev["language"],
+            "reply_language": (
+                body.reply_language
+                if "reply_language" in fields
+                else prev["reply_language"]
+            ),
             "last_sent_at": prev.get("last_sent_at"),
         }
         await save_digest_config(service.store, repo, cfg)
@@ -876,8 +908,13 @@ def build_router() -> APIRouter:
                 kind="dispatch",
                 repo=repo,
                 actor=user.login,
-                summary=f"updated Feishu digest config ({'enabled' if body.enabled else 'disabled'})",
-                data={"cadence": body.cadence, "enabled": body.enabled},
+                summary=f"updated Feishu digest config ({'enabled' if cfg['enabled'] else 'disabled'})",
+                data={
+                    "cadence": cfg["cadence"],
+                    "enabled": cfg["enabled"],
+                    "ci_dm_alerts": cfg["ci_dm_alerts"],
+                    "ci_group_alerts": cfg["ci_group_alerts"],
+                },
             )
         )
         return {"digest_config": cfg}

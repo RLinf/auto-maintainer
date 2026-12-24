@@ -140,6 +140,8 @@ _QUERY_ALIASES: dict[str, tuple[str, ...]] = {
     "设置": ("settings", "policy", "config"),
     "权限": ("access", "governance", "people"),
     "飞书": ("feishu", "digest", "scrum"),
+    "通知": ("notify", "digest", "feishu", "alerts"),
+    "提醒": ("notify", "digest", "feishu", "alerts"),
     "部署": ("deploy", "service"),
     "优先级": ("override", "evaluate", "priority"),
     "刷新": ("refresh", "sync"),

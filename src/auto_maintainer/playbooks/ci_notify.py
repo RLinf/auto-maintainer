@@ -48,11 +48,14 @@ from ..domain.ci_notify import (
     CiNotifyState,
     FailedCheckSummary,
     approval_dedupe_key,
+    approval_settle_delay,
     build_feishu_ci_actionable_card,
     build_feishu_ci_failure_card,
     ci_notify_key,
+    effective_schedulable_ci_state,
     failing_checks_for_alert,
     failure_dedupe_key,
+    is_blocked_by_forge_rules,
     is_flaky_or_infra_observation,
     summarize_failed_check,
 )
@@ -76,7 +79,7 @@ from ..domain.ports import Store
 from ..domain.profile import RepoProfile
 from ..domain.records import AuditEntry, CiObservation
 from ..domain.run_ci import ci_view
-from ..domain.snapshot import CheckRun, PrSnapshot, PrState
+from ..domain.snapshot import CheckRun, Mergeable, PrSnapshot, PrState
 from .base import Playbook, PlaybookContext, PlaybookResult, in_scope
 from .ci_automation import _approved_runs_at_head, auto_approve_action
 from .dispatch_plan import load_digest_config, resolve_feishu_group_target
@@ -394,8 +397,24 @@ class CiNotify(Playbook):
                 fkey = failure_dedupe_key(pr.head_sha, failed)
                 if fkey and fkey != state.failure_key:
                     summaries = await _build_failure_summaries(ctx, pr, failed)
+                    fresh = await ctx.forge.get_pr(pr.repo, pr.number)
+                    fresh_arm = await ctx.store.get_arm(pr.repo, pr.number)
+                    if (
+                        fresh is None
+                        or fresh.state != PrState.OPEN
+                        or fresh.is_draft
+                        or fresh.head_sha != pr.head_sha
+                        or fresh_arm is None
+                    ):
+                        if state != before:
+                            await save_ci_notify_state(
+                                ctx.store, pr.repo, pr.number, state
+                            )
+                        return PlaybookResult(
+                            result={"skipped": "pr state changed before send"}
+                        )
                     card = build_feishu_ci_failure_card(
-                        pr,
+                        fresh,
                         summaries,
                         dashboard_url=dash_url,
                         author_open_id=author_open_id,
@@ -454,12 +473,28 @@ class CiNotify(Playbook):
                         akey = approval_dedupe_key(pr.head_sha, run_ids)
                         prev_sha = state.approval_key.split(":", 1)[0]
                         if akey and prev_sha != pr.head_sha:
+                            fresh = await ctx.forge.get_pr(pr.repo, pr.number)
+                            fresh_arm = await ctx.store.get_arm(pr.repo, pr.number)
+                            if (
+                                fresh is None
+                                or fresh.state != PrState.OPEN
+                                or fresh.is_draft
+                                or fresh.head_sha != pr.head_sha
+                                or fresh_arm is None
+                            ):
+                                if state != before:
+                                    await save_ci_notify_state(
+                                        ctx.store, pr.repo, pr.number, state
+                                    )
+                                return PlaybookResult(
+                                    result={"skipped": "pr state changed before send"}
+                                )
                             approve_url = next(
                                 (c.details_url for c in held if c.details_url),
                                 None,
-                            ) or (f"{pr.url}/checks" if pr.url else None)
+                            ) or (f"{fresh.url}/checks" if fresh.url else None)
                             card = build_feishu_ci_actionable_card(
-                                pr,
+                                fresh,
                                 kind="approval",
                                 workflows=workflows,
                                 approve_url=approve_url,
@@ -502,26 +537,82 @@ class CiNotify(Playbook):
             if arm is None and profile.merge.enabled:
                 info = await ctx.forge.get_repo(pr.repo)
                 gate = await gate_for(ctx, profile, info, pr, None)
-                schedulable = not holding_back(gate, ready_conditions(profile))
+                effective_ci_state = effective_schedulable_ci_state(view, gate)
+                schedulable = not holding_back(
+                    gate, ready_conditions(profile)
+                ) and not is_blocked_by_forge_rules(
+                    pr, profile, info, effective_ci_state
+                )
                 if not schedulable:
                     state.gated_notified = False
                     state.schedulable_notified = False
                 else:
-                    is_gated = view.state == "gated" and bool(gate_label)
+                    is_gated = effective_ci_state == "gated" and bool(gate_label)
                     should_send = (
                         not state.gated_notified
                         if is_gated
                         else not state.schedulable_notified
                     )
                     if should_send:
+                        settle_delay = approval_settle_delay(
+                            pr,
+                            ctx.clock.now(),
+                            effective_ci_state=effective_ci_state,
+                        )
+                        if settle_delay is not None:
+                            if state != before:
+                                await save_ci_notify_state(
+                                    ctx.store, pr.repo, pr.number, state
+                                )
+                            return PlaybookResult(
+                                retry_after=settle_delay,
+                                result={"deferred": "recent approval settle window"},
+                            )
+                        fresh = await ctx.forge.get_pr(pr.repo, pr.number)
+                        fresh_arm = await ctx.store.get_arm(pr.repo, pr.number)
+                        fresh_view = (
+                            ci_view(fresh, gate_label, profile.ci.start)
+                            if fresh is not None
+                            else None
+                        )
+                        if (
+                            fresh is None
+                            or fresh_view is None
+                            or fresh.state != PrState.OPEN
+                            or fresh.is_draft
+                            or fresh.head_sha != pr.head_sha
+                            or fresh_arm is not None
+                            or (
+                                fresh.mergeable == Mergeable.CONFLICTING
+                                and "no_conflict" in ready_conditions(profile)
+                            )
+                            or fresh.review_decision != pr.review_decision
+                            or (is_gated and gate_label and gate_label in fresh.labels)
+                            or (
+                                effective_ci_state == "passed"
+                                and fresh_view.state != "passed"
+                            )
+                            or is_blocked_by_forge_rules(
+                                fresh, profile, info, effective_ci_state
+                            )
+                        ):
+                            state.gated_notified = False
+                            state.schedulable_notified = False
+                            if state != before:
+                                await save_ci_notify_state(
+                                    ctx.store, pr.repo, pr.number, state
+                                )
+                            return PlaybookResult(
+                                result={"skipped": "pr state changed before send"}
+                            )
                         card_kind: Literal["gated", "schedulable"] = (
                             "gated" if is_gated else "schedulable"
                         )
                         card = build_feishu_ci_actionable_card(
-                            pr,
+                            fresh,
                             kind=card_kind,
                             gate_label=gate_label if is_gated else None,
-                            ci_state=view.state,
+                            ci_state=effective_ci_state,
                             dashboard_url=dash_url,
                             author_open_id=author_open_id,
                             language=lang,
@@ -538,7 +629,7 @@ class CiNotify(Playbook):
                             detail = (
                                 f"ready for {gate_label}"
                                 if is_gated
-                                else f"ready to schedule (ci={view.state})"
+                                else f"ready to schedule (ci={effective_ci_state})"
                             )
                             await ctx.store.add_audit(
                                 AuditEntry(
@@ -554,7 +645,7 @@ class CiNotify(Playbook):
                                     data={
                                         "kind": card_kind,
                                         "gate_label": gate_label if is_gated else None,
-                                        "ci_state": view.state,
+                                        "ci_state": effective_ci_state,
                                         "recipients": sent_to,
                                         "group_sent": sent_grp,
                                     },

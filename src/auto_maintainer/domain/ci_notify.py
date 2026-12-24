@@ -25,19 +25,31 @@ No I/O; imports only sibling ``domain`` modules.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from .clock import as_utc
 from .feishu_prefs import ci_action_buttons
 from .ids import short_sha
+from .merge_gate import AWAITING_APPROVAL, GateResult
+from .merge_schedule import ready_conditions
 from .profile import RepoProfile
 from .records import CiObservation
-from .run_ci import CiView
+from .run_ci import CiView, latest_checks
 from .secrets import redact_secrets
-from .snapshot import CheckRun, Mergeable, PrSnapshot, ReviewEventState
+from .snapshot import (
+    CheckConclusion,
+    CheckRun,
+    Mergeable,
+    PrSnapshot,
+    RepoInfo,
+    ReviewEventState,
+)
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _STAMP_RE = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z\s*")
@@ -55,6 +67,14 @@ _WS_RE = re.compile(r"\s+")
 
 MAX_CARD_FAILURES = 5
 MAX_SUMMARY_CHARS = 180
+APPROVE_MERGE_SETTLE_SECONDS = 60
+_PASSING_CONCLUSIONS = frozenset(
+    {
+        CheckConclusion.SUCCESS,
+        CheckConclusion.NEUTRAL,
+        CheckConclusion.SKIPPED,
+    }
+)
 
 
 def ci_notify_key(repo: str, number: int) -> str:
@@ -118,6 +138,100 @@ def is_ready_for_ci_gate(pr: PrSnapshot, profile: RepoProfile, view: CiView) -> 
     if blocking & set(pr.labels):
         return False
     return not _has_changes_requested(pr)
+
+
+def effective_schedulable_ci_state(view: CiView, gate: GateResult) -> str:
+    """Reconcile ``ci_view`` against the merge gate's required checks and workflows.
+
+    ``ci_view`` inspects only checks already present on ``pr.checks``, so a PR
+    whose lint job passed while a required check (e.g. ``simulator-ci``) has not
+    reported yet—or whose required workflow had every job skipped—can look
+    ``'passed'``. Downgrade ``'passed'`` whenever ``gate`` still has unmet
+    ``check:*`` or ``workflow:*`` items so proactive Feishu cards never falsely
+    claim CI has passed.
+    """
+    if view.state != "passed":
+        return view.state
+    ci_unmet = [
+        item
+        for item in gate.items
+        if not item.ok and item.name.startswith(("check:", "workflow:"))
+    ]
+    if not ci_unmet:
+        return "passed"
+    if any(item.detail == AWAITING_APPROVAL for item in ci_unmet):
+        return "approval"
+    if any("running" in item.detail for item in ci_unmet):
+        return "running"
+    if any(
+        item.detail == "failed" or item.detail.startswith("failed:")
+        for item in ci_unmet
+    ):
+        return "failed"
+    if gate.needs_ci_gate:
+        return "gated"
+    return "none"
+
+
+def is_blocked_by_forge_rules(
+    pr: PrSnapshot,
+    profile: RepoProfile,
+    info: RepoInfo,
+    effective_ci_state: str,
+) -> bool:
+    """Whether GitHub's own ``merge_state`` shows the PR cannot be merged/scheduled
+    for a reason beyond missing/pending CI or being behind the base branch.
+
+    Suppresses false 'ready to merge' alerts when GitHub reports ``BLOCKED``
+    even though every local check/workflow passed (e.g. an unconfigured ruleset
+    requirement, signed-commit rule, required deployment, or workflow-scope
+    restriction), as well as ``DIRTY`` or ``DRAFT`` states.
+    """
+    if pr.merge_state == "DRAFT":
+        return True
+    if pr.merge_state == "DIRTY" and "no_conflict" in ready_conditions(profile):
+        return True
+    if pr.merge_state != "BLOCKED" or info.merge_queue:
+        return False
+    if effective_ci_state != "passed":
+        return False
+    if pr.behind_base and (info.requires_up_to_date or profile.merge.update_branch):
+        return False
+    optional = {c.lower() for c in profile.ci.start.optional_checks}
+    return not (
+        optional
+        and any(
+            c.name.lower() in optional and c.conclusion not in _PASSING_CONCLUSIONS
+            for c in latest_checks(pr.checks)
+        )
+    )
+
+
+def approval_settle_delay(
+    pr: PrSnapshot,
+    now: datetime,
+    *,
+    effective_ci_state: str,
+    window_seconds: int = APPROVE_MERGE_SETTLE_SECONDS,
+) -> int | None:
+    """Return seconds to defer a 'CI passed, ready to merge' alert right after
+    an approval so a reviewer who clicks Approve and immediately merges does not
+    receive a stale post-merge notification."""
+    if effective_ci_state != "passed" or window_seconds <= 0:
+        return None
+    latest_approved: datetime | None = None
+    for r in pr.reviews:
+        if r.state != ReviewEventState.APPROVED or r.submitted_at is None:
+            continue
+        ts = as_utc(r.submitted_at)
+        if latest_approved is None or ts > latest_approved:
+            latest_approved = ts
+    if latest_approved is None:
+        return None
+    elapsed = (as_utc(now) - latest_approved).total_seconds()
+    if 0 <= elapsed < window_seconds:
+        return max(1, math.ceil(window_seconds - elapsed))
+    return None
 
 
 def failing_checks_for_alert(
