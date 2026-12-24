@@ -4145,6 +4145,8 @@ const zh: Record<string, string> = {
   "Blocking only (Critical / Major)": "仅保留阻塞项 (Critical / Major)",
   "Apply selection": "应用筛选",
   "Draft findings updated": "评审草稿意见已更新",
+  "Click Apply selection to update the table, body, and inline comments below.": "请点击「应用筛选」以同步更新下方表格、正文和行内评论。",
+  "Apply finding selection before posting": "请先点击「应用筛选」再发布评审",
   "Review reproduction mode": "评审复现模式",
   "Guidance for full reproduction": "完整复现指引",
   "Full end-to-end reproduction during reviews": "评审过程中的后台完整复现",

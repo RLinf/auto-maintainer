@@ -161,10 +161,12 @@ function FindingSelector({
   findings,
   busy,
   onApply,
+  onPendingChange,
 }: {
   findings: DraftFinding[];
   busy: boolean;
   onApply: (keepIds: string[]) => void;
+  onPendingChange?: (pending: boolean) => void;
 }) {
   const t = useT();
   const idsKey = findings.map((f) => f.id).join(",");
@@ -178,6 +180,10 @@ function FindingSelector({
     [findings],
   );
   const changed = kept.length !== findings.length;
+  useEffect(() => {
+    onPendingChange?.(changed);
+    return () => onPendingChange?.(false);
+  }, [changed, onPendingChange]);
   const hasAdvisory = blockingIds.length < findings.length;
 
   const toggle = (id: string) => {
@@ -231,6 +237,11 @@ function FindingSelector({
           </button>
         )}
       </div>
+      {changed && (
+        <span className="small" style={{ color: "var(--warn)" }}>
+          {t("Click Apply selection to update the table, body, and inline comments below.")}
+        </span>
+      )}
       <div className="stack" style={{ gap: 4 }}>
         {findings.map((f) => {
           const isBlocking = f.severity === "critical" || f.severity === "major";
@@ -377,6 +388,7 @@ export function ProposalCard({
   const [brief, setBrief] = useState(str(payload.brief));
   const [steps, setSteps] = useState(list(payload.steps).join("\n"));
   const [comments, setComments] = useState<InlineComment[]>(Array.isArray(payload.comments) ? (payload.comments as InlineComment[]) : []);
+  const [unappliedFindings, setUnappliedFindings] = useState(false);
   const [asMe, setAsMe] = useState(readAsMe);
   // Labels the reviewer leaves out of a label proposal before approving the rest.
   const [dropped, setDropped] = useState<string[]>([]);
@@ -728,14 +740,17 @@ export function ProposalCard({
                 <FindingSelector
                   findings={selectableFindings}
                   busy={filterFindings.isPending}
+                  onPendingChange={setUnappliedFindings}
                   onApply={(keepIds) =>
                     filterFindings.mutate(keepIds, {
-                      onSuccess: () =>
+                      onSuccess: () => {
+                        setUnappliedFindings(false);
                         toast({
                           title: t("Draft findings updated"),
                           body: `${keepIds.length}/${selectableFindings.length}`,
                           icon: "check",
-                        }),
+                        });
+                      },
                     })
                   }
                 />
@@ -791,9 +806,17 @@ export function ProposalCard({
           <div className="split-button" data-tour="draft-post">
             <button
               className="primary"
-              disabled={approve.isPending || ((isFix || onlyAsMe || !!reviewAuthor) && !me?.can_post_as_me) || notTheAuthor}
-              title={
+              disabled={
+                approve.isPending ||
+                filterFindings.isPending ||
+                unappliedFindings ||
+                ((isFix || onlyAsMe || !!reviewAuthor) && !me?.can_post_as_me) ||
                 notTheAuthor
+              }
+              title={
+                unappliedFindings
+                  ? t("Apply finding selection before posting")
+                  : notTheAuthor
                   ? `${t("Only the reviewer who posted it can change it:")} @${reviewAuthor}`
                   : isFix && !me?.can_post_as_me
                     ? t("Sign in with GitHub to open it as yourself.")
@@ -1097,13 +1120,14 @@ function KindBody({
       );
     }
   }
-  if (comments.length > 0) {
+  const visibleComments = editing || raw ? comments : displayComments;
+  if (visibleComments.length > 0) {
     parts.push(
       <div key="comments" className="stack" style={{ gap: 10 }}>
         <span className="small muted">
-          {comments.length} {t("inline comments")}
+          {visibleComments.length} {t("inline comments")}
         </span>
-        {(editing || raw ? comments : displayComments).map((c, i) => (
+        {visibleComments.map((c, i) => (
           <CommentOnDiff
             key={`${c.path}:${c.line}:${i}`}
             files={files}

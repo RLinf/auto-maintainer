@@ -707,6 +707,93 @@ def test_filter_review_findings_prunes_own_format_sections_and_verdict() -> None
     assert "Needs alignment across modules." in rendered_no_line.body
 
 
+def test_filter_and_render_drop_internal_sections_stale_rows_and_bold_blocks() -> None:
+    """Internal skill sections (Check summary (not posted), Inline comments) are
+    never posted, stale table rows / headings absent from result.findings are
+    pruned via kept_ids, and standalone bold finding blocks are pruned cleanly."""
+    from auto_maintainer.domain.review import (
+        _prune_markdown_for_findings,
+        filter_review_findings,
+    )
+
+    profile = RepoProfile(repo="acme/widget")
+    result = ReviewResult.model_validate(
+        {
+            "summary": "Skill review with internal sections and stale rows.",
+            "recommendation": "Changes requested",
+            "sections": {
+                "Reproduction": "- Result: **Passed**",
+                "Findings": (
+                    "| ID | Severity | Summary |\n"
+                    "|---|---|---|\n"
+                    "| `F1` | major | Real bug |\n"
+                    "| F2 | minor | Minor style |\n"
+                    "| F9 | minor | Stale row already absent from findings |\n\n"
+                    "#### F9 — Stale finding\n\n"
+                    "Leftover detail from earlier edit."
+                ),
+                "Inline comments": (
+                    "`x.py:20`\n\n"
+                    "**F2 · minor · style: Minor style**\n\n"
+                    "Duplicate inline dump."
+                ),
+                "Check summary (not posted)": "- Checks: preflight passed.",
+            },
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "major",
+                    "category": "correctness",
+                    "title": "Real bug",
+                    "body": "**F1 · major · correctness: Real bug**\n\nFix crash.",
+                    "path": "x.py",
+                    "line": 12,
+                },
+                {
+                    "id": "F2",
+                    "severity": "minor",
+                    "category": "style",
+                    "title": "Minor style",
+                    "body": "**F2 · minor · style: Minor style**\n\nRename local var.",
+                    "path": "x.py",
+                    "line": 20,
+                },
+            ],
+        }
+    )
+
+    initial = render_review(result, profile, {"x.py"}, own_format=True)
+    assert "Check summary" not in initial.body
+    assert "### Inline comments" not in initial.body
+    # F2 inside <details> must not repeat the **F2 · ...** heading twice.
+    assert initial.body.count("**F2 · minor · style: Minor style**") == 1
+
+    # Keeping only F1 removes F2 AND stale F9 from the table & subsections.
+    filtered = filter_review_findings(result, {"F1"}, profile)
+    assert "Check summary (not posted)" not in filtered.sections
+    assert "Inline comments" not in filtered.sections
+    rendered = render_review(filtered, profile, {"x.py"}, own_format=True)
+    assert "| `F1` |" in rendered.body
+    assert "| F2 |" not in rendered.body
+    assert "| F9 |" not in rendered.body
+    assert "Stale finding" not in rendered.body
+    assert "Leftover detail" not in rendered.body
+    assert "<details>" not in rendered.body
+
+    # Standalone bold finding block with preceding location line is pruned too.
+    pruned = _prune_markdown_for_findings(
+        "`x.py:12`\n\n**F1 · major · correctness: Keep me**\n\nKept body.\n\n"
+        "`x.py:20`\n\n**F2 · minor · style: Drop me**\n\nDropped body.",
+        {"F2"},
+        filtered.findings,
+        "Changes requested",
+        kept_ids={"F1"},
+    )
+    assert "Keep me" in pruned and "Kept body." in pruned
+    assert "Drop me" not in pruned and "Dropped body." not in pruned
+    assert "`x.py:20`" not in pruned
+
+
 def test_scoring_boosts_are_capped_and_expire() -> None:
     goals = [
         StageGoal(id="A", title="a", keywords=["ascend"], boost=4),

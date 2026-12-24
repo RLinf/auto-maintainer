@@ -373,8 +373,11 @@ def sections_rule(profile: RepoProfile, own_format: bool) -> str:
     write itself."""
     if own_format:
         return (
-            "the main comment, one entry per section, keyed by its heading word for "
-            "word as the skill writes it, in order, each holding the text under it."
+            "the main comment to post, one entry per section, keyed by its heading "
+            "word for word as the skill writes it, in order, each holding the text "
+            "under it. Leave out internal/unposted sections (such as `Check summary "
+            "(not posted)`) and any separate `Inline comments` section — inline "
+            "comments belong in `findings`."
         )
     extra = [s for s in profile.review.template if s.lower() not in SERVICE_SECTIONS]
     if not extra:
