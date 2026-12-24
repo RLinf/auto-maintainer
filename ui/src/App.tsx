@@ -8,7 +8,7 @@ import { Link, NavLink, Route, Routes, useLocation, useNavigate } from "react-ro
 import { api, ApiError, type Me } from "./api";
 import { AgentProvider, useAgent } from "./agent";
 import { Empty, ErrorBox } from "./components";
-import { useMe, useMemoryChanges, useNewBuild, useProposalSummary } from "./data";
+import { reloadForNewBuild, useAutoReloadNewBuild, useMe, useMemoryChanges, useProposalSummary } from "./data";
 import { ACTION_EVENT, QUESTION_EVENT, useLiveEvents, type ActionOutcome } from "./events";
 import { JobDrawer } from "./jobs";
 import { startTour, TourLayer } from "./tour";
@@ -85,7 +85,7 @@ function Shell({ me }: { me: Me }) {
   const toast = useToast();
   const client = useQueryClient();
   useLiveEvents(true, me.login);
-  const newBuild = useNewBuild();
+  const { newBuild, deferred: reloadDeferred } = useAutoReloadNewBuild(location.pathname);
   const proposals = useProposalSummary();
   const memory = useMemoryChanges();
   const [palette, setPalette] = useState(false);
@@ -352,9 +352,13 @@ function Shell({ me }: { me: Me }) {
         {newBuild && (
           <div className="strip dev" role="status">
             <Icon name="refresh" />
-            <span>{t("A newer version of the dashboard is ready.")}</span>
-            <button className="sm right" onClick={() => window.location.reload()}>
-              {t("Reload")}
+            <span>
+              {reloadDeferred
+                ? t("A newer version of the dashboard is ready and will reload automatically once you finish editing.")
+                : t("A newer version of the dashboard is ready.")}
+            </span>
+            <button className="sm right" onClick={() => reloadForNewBuild(null)}>
+              {reloadDeferred ? t("Reload now") : t("Reload")}
             </button>
           </div>
         )}

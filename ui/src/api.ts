@@ -16,6 +16,13 @@ function cookie(name: string): string {
 
 const CSRF_REFUSED = "missing or wrong CSRF token";
 
+let inflightWrites = 0;
+
+/** Whether any non-GET API request is currently in flight. */
+export function hasInflightWrites(): boolean {
+  return inflightWrites > 0;
+}
+
 async function send(method: string, path: string, body?: unknown): Promise<Response> {
   const headers: Record<string, string> = { Accept: "application/json" };
   const isBlob = typeof Blob !== "undefined" && body instanceof Blob;
@@ -31,35 +38,41 @@ async function send(method: string, path: string, body?: unknown): Promise<Respo
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
-  let res = await send(method, path, body);
-  if (res.status === 403 && method !== "GET" && (await res.clone().text()).includes(CSRF_REFUSED)) {
-    // The browser lost its token (a phone that closed its browser keeps the session
-    // but may drop it): any read gets a new one; try once more with it.
-    await fetch("/api/me", { credentials: "same-origin" });
-    res = await send(method, path, body);
-  }
-  const text = await res.text();
-  let data: unknown = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = text;
+  const isWrite = method !== "GET";
+  if (isWrite) inflightWrites += 1;
+  try {
+    let res = await send(method, path, body);
+    if (res.status === 403 && isWrite && (await res.clone().text()).includes(CSRF_REFUSED)) {
+      // The browser lost its token (a phone that closed its browser keeps the session
+      // but may drop it): any read gets a new one; try once more with it.
+      await fetch("/api/me", { credentials: "same-origin" });
+      res = await send(method, path, body);
     }
+    const text = await res.text();
+    let data: unknown = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = text;
+      }
+    }
+    if (!res.ok) {
+      const raw = data && typeof data === "object" && "detail" in data ? (data as { detail: unknown }).detail : data;
+      const detail =
+        raw && typeof raw === "object" && "message" in raw
+          ? [String((raw as { message: unknown }).message), ...(((raw as { problems?: string[] }).problems ?? []) as string[])].join(": ")
+          : typeof raw === "string"
+            ? raw
+            : raw
+              ? JSON.stringify(raw)
+              : res.statusText;
+      throw new ApiError(res.status, detail);
+    }
+    return data as T;
+  } finally {
+    if (isWrite) inflightWrites = Math.max(0, inflightWrites - 1);
   }
-  if (!res.ok) {
-    const raw = data && typeof data === "object" && "detail" in data ? (data as { detail: unknown }).detail : data;
-    const detail =
-      raw && typeof raw === "object" && "message" in raw
-        ? [String((raw as { message: unknown }).message), ...(((raw as { problems?: string[] }).problems ?? []) as string[])].join(": ")
-        : typeof raw === "string"
-          ? raw
-          : raw
-            ? JSON.stringify(raw)
-            : res.statusText;
-    throw new ApiError(res.status, detail);
-  }
-  return data as T;
 }
 
 export const api = {

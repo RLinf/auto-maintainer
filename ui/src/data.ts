@@ -1,12 +1,13 @@
 // Queries shared by several pages, so the header, the home page, the palette and the
 // pages read one cache entry each and the live event stream refreshes them all.
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
 import { openJob } from "./openJob";
 import { serviceNeedsPoll } from "./prActions";
 import {
   api,
+  hasInflightWrites,
   type AgentQuestion,
   type Me,
   type MemoryChange,
@@ -59,18 +60,155 @@ const OWN_BUILD =
         .map((s) => s.src.match(/\/assets\/(index-[\w-]+\.js)/)?.[1])
         .find(Boolean) ?? null);
 
-/** Whether the server serves a newer dashboard than this tab runs (a deploy since
- * it loaded): checked when the tab regains focus and every few minutes. */
-export function useNewBuild(): boolean {
+const RELOAD_BUILD_KEY = "am.reloaded_build";
+
+if (typeof window !== "undefined" && OWN_BUILD) {
+  try {
+    if (window.sessionStorage.getItem(RELOAD_BUILD_KEY) === OWN_BUILD) {
+      window.sessionStorage.removeItem(RELOAD_BUILD_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const dirtyEditors = new WeakSet<Element>();
+let editorTrackingInstalled = false;
+
+function ensureEditorTracking(): void {
+  if (editorTrackingInstalled || typeof document === "undefined") return;
+  editorTrackingInstalled = true;
+  document.addEventListener(
+    "input",
+    (e) => {
+      const target = e.target;
+      if (!(target instanceof HTMLElement)) return;
+      if (target instanceof HTMLTextAreaElement) {
+        if (target.value.trim().length > 0) dirtyEditors.add(target);
+        else dirtyEditors.delete(target);
+      } else if (target.isContentEditable) {
+        if ((target.textContent || "").trim().length > 0) dirtyEditors.add(target);
+        else dirtyEditors.delete(target);
+      }
+    },
+    true,
+  );
+  document.addEventListener(
+    "submit",
+    (e) => {
+      const form = e.target;
+      if (!(form instanceof HTMLFormElement)) return;
+      form.querySelectorAll("textarea, [contenteditable='true']").forEach((el) => dirtyEditors.delete(el));
+    },
+    true,
+  );
+}
+
+function isUserBusyEditing(client: QueryClient): boolean {
+  if (hasInflightWrites() || client.isMutating() > 0) return true;
+  const active = document.activeElement;
+  if (active instanceof HTMLElement) {
+    if (active.isContentEditable) return true;
+    const tag = active.tagName;
+    if (tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (tag === "INPUT") {
+      const type = ((active as HTMLInputElement).type || "text").toLowerCase();
+      if (!["checkbox", "radio", "button", "submit", "reset", "file"].includes(type)) return true;
+    }
+  }
+  if (document.querySelector("dialog[open], [role='dialog'][aria-modal='true']")) return true;
+  for (const el of document.querySelectorAll("textarea")) {
+    if (dirtyEditors.has(el) && el.value.trim().length > 0) return true;
+  }
+  for (const el of document.querySelectorAll("[contenteditable='true']")) {
+    if (dirtyEditors.has(el) && (el.textContent || "").trim().length > 0) return true;
+  }
+  return false;
+}
+
+export function reloadForNewBuild(targetBuild?: string | null): void {
+  try {
+    if (targetBuild) window.sessionStorage.setItem(RELOAD_BUILD_KEY, targetBuild);
+    else window.sessionStorage.removeItem(RELOAD_BUILD_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  window.location.reload();
+}
+
+/** Detect when the server serves a newer dashboard build and auto-reload as soon as
+ * the user is not actively editing or submitting a write request. Uses a per-build
+ * sessionStorage guard so a stale upstream cache can never trigger a reload loop. */
+export function useAutoReloadNewBuild(pathname: string): {
+  newBuild: string | null;
+  deferred: boolean;
+} {
+  const client = useQueryClient();
+  const [deferred, setDeferred] = useState(false);
   const served = useQuery({
     queryKey: ["version"],
     queryFn: () => api.get<{ build: string | null }>("/api/version"),
     enabled: !!OWN_BUILD,
-    refetchInterval: 3 * 60_000,
+    refetchInterval: 60_000,
     refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
   });
-  const build = served.data?.build;
-  return !!OWN_BUILD && !!build && build !== OWN_BUILD;
+  const build = served.data?.build ?? null;
+  const newBuild = !!OWN_BUILD && !!build && build !== OWN_BUILD ? build : null;
+
+  useEffect(() => {
+    ensureEditorTracking();
+  }, []);
+
+  useEffect(() => {
+    if (!newBuild) {
+      setDeferred(false);
+      return;
+    }
+    const alreadyTried = (() => {
+      try {
+        return window.sessionStorage.getItem(RELOAD_BUILD_KEY) === newBuild;
+      } catch {
+        return false;
+      }
+    })();
+    if (alreadyTried) {
+      setDeferred(false);
+      return;
+    }
+
+    let timer: number | null = null;
+    const attempt = () => {
+      if (isUserBusyEditing(client)) {
+        setDeferred(true);
+        return;
+      }
+      reloadForNewBuild(newBuild);
+    };
+
+    const scheduleAttempt = (delayMs: number) => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        attempt();
+      }, delayMs);
+    };
+
+    attempt();
+    const onFocusOut = () => scheduleAttempt(400);
+    const onVisibility = () => scheduleAttempt(150);
+    const poll = window.setInterval(attempt, 2000);
+    document.addEventListener("focusout", onFocusOut, true);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      window.clearInterval(poll);
+      document.removeEventListener("focusout", onFocusOut, true);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [newBuild, pathname, client]);
+
+  return { newBuild, deferred };
 }
 
 export interface ProposalSummary {
