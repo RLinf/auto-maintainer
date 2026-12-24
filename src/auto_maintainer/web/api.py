@@ -2753,11 +2753,24 @@ def build_router() -> APIRouter:
         arm = await service.store.get_arm(repo, number)
         gate = None
         if profile is not None and arm is not None:
-            info, known = await asyncio.gather(
+            info, known, (_, co_rules) = await asyncio.gather(
                 service.view_repo(repo),
                 permissions_of(service, repo, [r_.author for r_ in pr.reviews]),
+                service.view_codeowners(
+                    repo, profile.people.codeowners, pr.base_ref or None
+                ),
             )
             perms = {r_.author: known[r_.author.lower()] for r_ in pr.reviews}
+            on_default = (
+                not pr.base_ref
+                or not info.default_branch
+                or pr.base_ref == info.default_branch
+            )
+            owners_waiting = (
+                code_owner_report(co_rules, pr).waiting
+                if info.requires_code_owner_reviews and on_default and pr.files
+                else None
+            )
             gate = evaluate_merge_gate(
                 pr,
                 profile,
@@ -2768,6 +2781,7 @@ def build_router() -> APIRouter:
                 {},
                 False,
                 service.clock.now(),
+                code_owners_waiting=owners_waiting,
             ).model_dump(mode="json")
         cls = classify_review_state(
             pr,

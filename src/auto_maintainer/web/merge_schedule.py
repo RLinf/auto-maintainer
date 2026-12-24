@@ -37,6 +37,7 @@ from pydantic import BaseModel, Field
 
 from ..domain.access import Grant
 from ..domain.actions import ActionKind
+from ..domain.codeowners import OwnerRule, code_owner_report
 from ..domain.events import Event, EventKind
 from ..domain.ids import same_commit
 from ..domain.memory import profile_path
@@ -231,11 +232,13 @@ async def gate_of(
     *,
     hygiene: dict[str, Any] | None = _UNSET,
     paused: bool | None = None,
+    owner_rules: list[OwnerRule] | None = _UNSET,
 ) -> GateResult:
     """The merge gate for ``pr`` as the merge job reads it, from what the service
     has: reviewers' permissions cached for the views (``known``, by lowercase login,
     when the caller read them for many PRs at once; the rest read in parallel), the
-    hygiene results kept (pre-fetched in bulk by ``hygiene`` when given)."""
+    hygiene results kept (pre-fetched in bulk by ``hygiene`` when given), and the
+    repository's CODEOWNERS rules (pre-fetched in bulk by ``owner_rules`` when given)."""
     known = dict(known or {})
     missing = [r.author for r in pr.reviews if r.author.lower() not in known]
     if missing:
@@ -263,6 +266,20 @@ async def gate_of(
             blocking[s.id] = False
             blocking_details[s.id] = "not checked yet at this commit"
     is_paused = paused if paused is not None else await service.pipeline.paused(pr.repo)
+    on_default = (
+        not pr.base_ref or not info.default_branch or pr.base_ref == info.default_branch
+    )
+    owners_waiting: list[list[str]] | None = None
+    if info.requires_code_owner_reviews and on_default and pr.files:
+        if owner_rules is _UNSET:
+            _, rules = await service.view_codeowners(
+                pr.repo,
+                profile.people.codeowners,
+                pr.base_ref or info.default_branch,
+            )
+        else:
+            rules = owner_rules or []
+        owners_waiting = code_owner_report(rules, pr).waiting
     return evaluate_merge_gate(
         pr,
         profile,
@@ -274,6 +291,7 @@ async def gate_of(
         is_paused,
         service.clock.now(),
         blocking_details=blocking_details,
+        code_owners_waiting=owners_waiting,
     )
 
 
@@ -878,6 +896,18 @@ def build_router() -> APIRouter:
             known = await permissions_of(
                 service, repo, [r.author for pr in unarmed for r in pr.reviews]
             )
+            rules_by_base: dict[str, list[OwnerRule]] = {}
+            if info.requires_code_owner_reviews:
+                bases = sorted({pr.base_ref or info.default_branch for pr in unarmed})
+                loaded = await asyncio.gather(
+                    *(
+                        service.view_codeowners(repo, profile.people.codeowners, base)
+                        for base in bases
+                    )
+                )
+                rules_by_base = {
+                    base: rules for base, (_, rules) in zip(bases, loaded, strict=True)
+                }
             conds = ready_conditions(profile)
             for pr in unarmed:
                 raw_hyg = hygiene_states.get(hygiene_key(pr.repo, pr.number))
@@ -890,6 +920,11 @@ def build_router() -> APIRouter:
                     known,
                     hygiene=raw_hyg if isinstance(raw_hyg, dict) else {},
                     paused=paused,
+                    owner_rules=rules_by_base.get(
+                        pr.base_ref or info.default_branch, []
+                    )
+                    if info.requires_code_owner_reviews
+                    else None,
                 )
                 items = list(candidate_items(gate, conds))
                 if (

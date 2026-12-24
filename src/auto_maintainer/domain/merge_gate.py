@@ -105,17 +105,39 @@ def is_bot(login: str) -> bool:
     return low.endswith("[bot]") or low in _KNOWN_BOT_LOGINS
 
 
-def _latest_review_by_author(pr: PrSnapshot) -> dict[str, ReviewEventState]:
-    latest: dict[str, tuple[datetime | None, ReviewEventState]] = {}
+def _latest_review_by_author(
+    pr: PrSnapshot,
+) -> dict[str, tuple[ReviewEventState, str | None]]:
+    latest: dict[str, tuple[datetime | None, ReviewEventState, str | None]] = {}
     for r in pr.reviews:
         if r.state in (ReviewEventState.PENDING, ReviewEventState.COMMENTED):
             continue
         prev = latest.get(r.author)
-        if prev is None or (
-            r.submitted_at and (prev[0] is None or r.submitted_at >= prev[0])
+        if (
+            prev is None
+            or (r.submitted_at is None and prev[0] is None)
+            or (
+                r.submitted_at is not None
+                and (prev[0] is None or r.submitted_at >= prev[0])
+            )
         ):
-            latest[r.author] = (r.submitted_at, r.state)
-    return {a: s for a, (_, s) in latest.items()}
+            latest[r.author] = (r.submitted_at, r.state, r.commit_sha)
+    return {a: (s, sha) for a, (_, s, sha) in latest.items()}
+
+
+def _format_waiting_owners(waiting: list[list[str]]) -> str:
+    """Summarize missing code-owner groups concisely: drop any group that is a strict
+    superset of another waiting group (approving the stricter group already covers it)."""
+    groups: list[tuple[list[str], set[str]]] = []
+    for raw in waiting:
+        cleaned = [o for o in raw if o.strip()]
+        keys = {o.lower() for o in cleaned}
+        if cleaned and not any(keys == existing for _, existing in groups):
+            groups.append((cleaned, keys))
+    minimal = [
+        names for names, keys in groups if not any(other < keys for _, other in groups)
+    ]
+    return ", ".join("/".join(g) for g in minimal)
 
 
 def evaluate_merge_gate(
@@ -130,6 +152,7 @@ def evaluate_merge_gate(
     now: datetime,
     *,
     blocking_details: dict[str, str] | None = None,
+    code_owners_waiting: list[list[str]] | None = None,
 ) -> GateResult:
     """Decide whether ``pr`` can merge now, should update its branch, or must wait.
 
@@ -166,33 +189,82 @@ def evaluate_merge_gate(
 
     # 2. Human approvals, and no outstanding request for changes.
     latest = _latest_review_by_author(pr)
+    author_low = pr.author.lower()
     approvers = [
         a
-        for a, s in latest.items()
+        for a, (s, _) in latest.items()
         if s == ReviewEventState.APPROVED
+        and a.lower() != author_low
         and a.lower() not in ids
         and not is_bot(a)
         and reviewer_permissions.get(a, Permission.NONE).at_least(Permission.WRITE)
     ]
+    on_default = (
+        not pr.base_ref
+        or not repo_info.default_branch
+        or pr.base_ref == repo_info.default_branch
+    )
     needed = max(profile.merge.approvals, repo_info.required_approvals or 0)
     # GitHub's own verdict on the branch's review rules covers what the count does
-    # not: a code owner's review, an approval of the last push.
+    # not: a code owner's review, an approval of the last push. However, GitHub's
+    # ``reviewDecision`` enum gives ``CHANGES_REQUESTED`` precedence over
+    # ``REVIEW_REQUIRED``, masking missing code-owner or last-push approvals when
+    # someone requests changes; check those directly whenever GitHub has not
+    # returned ``APPROVED``.
     forge_waits = pr.review_decision == "REVIEW_REQUIRED"
+    owners_waits = False
+    if (
+        repo_info.requires_code_owner_reviews
+        and on_default
+        and pr.review_decision != "APPROVED"
+    ):
+        if code_owners_waiting is not None:
+            owners_waits = bool(code_owners_waiting)
+        elif pr.review_decision == "CHANGES_REQUESTED":
+            owners_waits = True
+    last_push_waits = bool(
+        repo_info.requires_last_push_approval
+        and on_default
+        and pr.review_decision != "APPROVED"
+        and not any(same_commit(latest[a][1], pr.head_sha) for a in approvers)
+    )
+    approvals_ok = (
+        len(approvers) >= needed
+        and not forge_waits
+        and not owners_waits
+        and not last_push_waits
+    )
+    extra = ""
+    if len(approvers) >= needed:
+        if owners_waits:
+            missing_owners = (
+                _format_waiting_owners(code_owners_waiting)
+                if code_owners_waiting is not None
+                else ""
+            )
+            extra = (
+                f"; waiting for a code owner's approval ({missing_owners})"
+                if missing_owners
+                else "; GitHub still waits for a review its rules require (a code owner's)"
+            )
+        elif last_push_waits:
+            extra = "; waiting for an approval of the latest commit"
+        elif forge_waits:
+            extra = "; GitHub still waits for a review its rules require" + (
+                " (a code owner's)" if repo_info.requires_code_owner_reviews else ""
+            )
     items.append(
         GateItem(
             name="approvals",
-            ok=len(approvers) >= needed and not forge_waits,
+            ok=approvals_ok,
             detail=f"{len(approvers)} of {needed} approvals"
             + (f" ({', '.join(sorted(approvers))})" if approvers else "")
-            + (
-                "; GitHub still waits for a review its rules require"
-                + (" (a code owner's)" if repo_info.requires_code_owner_reviews else "")
-                if forge_waits and len(approvers) >= needed
-                else ""
-            ),
+            + extra,
         )
     )
-    blockers = [a for a, s in latest.items() if s == ReviewEventState.CHANGES_REQUESTED]
+    blockers = [
+        a for a, (s, _) in latest.items() if s == ReviewEventState.CHANGES_REQUESTED
+    ]
     items.append(
         GateItem(
             name="no_changes_requested",

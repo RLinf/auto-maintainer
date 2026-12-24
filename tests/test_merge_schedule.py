@@ -198,6 +198,184 @@ def test_a_pr_is_schedulable_once_it_meets_the_repositorys_target() -> None:
     assert [i.name for i in left_for_merge(gate(pr, after_ci), ready)] == ["approvals"]
 
 
+def test_changes_requested_does_not_bypass_missing_code_owner_or_last_push_approvals() -> (
+    None
+):
+    """GitHub's ``reviewDecision`` enum returns ``CHANGES_REQUESTED`` instead of
+    ``REVIEW_REQUIRED`` when someone requests changes, masking missing code-owner
+    or last-push approvals. A repository that leaves ``no_changes_requested`` out of
+    ``merge.schedule.ready`` must still hold the PR on ``approvals`` until required
+    code owners (and last push, when configured) approve."""
+    from auto_maintainer.domain.codeowners import code_owner_report, parse_codeowners
+    from auto_maintainer.domain.merge_gate import evaluate_merge_gate
+    from auto_maintainer.domain.merge_schedule import holding_back, ready_conditions
+    from auto_maintainer.domain.profile import RepoProfile
+
+    info = RepoInfo(name=REPO, required_approvals=1, requires_code_owner_reviews=True)
+    profile = RepoProfile.model_validate(
+        {
+            "repo": REPO,
+            "merge": {
+                "schedule": {
+                    "ready": [
+                        "approvals",
+                        "threads_resolved",
+                        "not_draft",
+                        "no_blocking_labels",
+                        "hygiene",
+                    ]
+                }
+            },
+        }
+    )
+    rules = parse_codeowners(
+        "/.github @andylin-hao\n"
+        "/rlinf/envs @guozhen1997 @andylin-hao\n"
+        "/rlinf/models @guozhen1997\n"
+    )
+    pr = make_pr(
+        files=[
+            PrFile(path=".github/workflows/ci.yml"),
+            PrFile(path="rlinf/envs/bench.py"),
+            PrFile(path="rlinf/models/pi0.py"),
+        ],
+        reviews=[
+            Review(id=1, author="qurakchin", state=ReviewEventState.APPROVED),
+            Review(id=2, author="anHappyDog", state=ReviewEventState.APPROVED),
+            Review(
+                id=3, author="guozhen1997", state=ReviewEventState.CHANGES_REQUESTED
+            ),
+        ],
+        review_decision="CHANGES_REQUESTED",
+    )
+    perms = {
+        "qurakchin": Permission.WRITE,
+        "anHappyDog": Permission.WRITE,
+        "guozhen1997": Permission.ADMIN,
+        "andylin-hao": Permission.ADMIN,
+    }
+    waiting = code_owner_report(rules, pr).waiting
+    gate = evaluate_merge_gate(
+        pr,
+        profile,
+        info,
+        None,
+        perms,
+        set(),
+        {},
+        False,
+        T0,
+        code_owners_waiting=waiting,
+    )
+    back = holding_back(gate, ready_conditions(profile))
+    assert [i.name for i in back] == ["approvals"]
+    assert "andylin-hao, guozhen1997" in back[0].detail
+    assert "a code owner's" in back[0].detail
+
+    # Even without CODEOWNERS supplied, CHANGES_REQUESTED + requires_code_owner_reviews
+    # conservatively blocks approvals instead of trusting the masked reviewDecision.
+    fallback = evaluate_merge_gate(pr, profile, info, None, perms, set(), {}, False, T0)
+    assert [i.name for i in holding_back(fallback, ready_conditions(profile))] == [
+        "approvals"
+    ]
+
+    # Once all code owners approve (even if someone else still requests changes),
+    # ``approvals`` passes while ``no_changes_requested`` remains blocked.
+    owners_ok_pr = pr.model_copy(
+        update={
+            "reviews": [
+                Review(id=1, author="andylin-hao", state=ReviewEventState.APPROVED),
+                Review(id=2, author="guozhen1997", state=ReviewEventState.APPROVED),
+                Review(id=3, author="bob", state=ReviewEventState.CHANGES_REQUESTED),
+            ],
+            "review_decision": "CHANGES_REQUESTED",
+        }
+    )
+    owners_ok_gate = evaluate_merge_gate(
+        owners_ok_pr,
+        profile,
+        info,
+        None,
+        {**perms, "bob": Permission.WRITE},
+        set(),
+        {},
+        False,
+        T0,
+        code_owners_waiting=code_owner_report(rules, owners_ok_pr).waiting,
+    )
+    assert holding_back(owners_ok_gate, ready_conditions(profile)) == []
+    assert any(
+        i.name == "no_changes_requested" and not i.ok for i in owners_ok_gate.items
+    )
+
+    # GitHub's APPROVED decision is authoritative (e.g. team-owned CODEOWNERS).
+    team_approved = evaluate_merge_gate(
+        pr.model_copy(update={"review_decision": "APPROVED"}),
+        profile,
+        info,
+        None,
+        perms,
+        set(),
+        {},
+        False,
+        T0,
+        code_owners_waiting=[["RLinf/core-team"]],
+    )
+    assert holding_back(team_approved, ready_conditions(profile)) == []
+
+    # Last-push approval is also enforced when CHANGES_REQUESTED masks REVIEW_REQUIRED.
+    last_push_info = RepoInfo(
+        name=REPO, required_approvals=1, requires_last_push_approval=True
+    )
+    stale_pr = make_pr(
+        sha="b" * 40,
+        reviews=[
+            Review(
+                id=1,
+                author="qurakchin",
+                state=ReviewEventState.APPROVED,
+                commit_sha="a" * 40,
+            ),
+            Review(
+                id=2,
+                author="guozhen1997",
+                state=ReviewEventState.CHANGES_REQUESTED,
+                commit_sha="b" * 40,
+            ),
+        ],
+        review_decision="CHANGES_REQUESTED",
+    )
+    stale_gate = evaluate_merge_gate(
+        stale_pr, profile, last_push_info, None, perms, set(), {}, False, T0
+    )
+    stale_back = holding_back(stale_gate, ready_conditions(profile))
+    assert [i.name for i in stale_back] == ["approvals"]
+    assert "latest commit" in stale_back[0].detail
+
+    fresh_pr = stale_pr.model_copy(
+        update={
+            "reviews": [
+                Review(
+                    id=1,
+                    author="qurakchin",
+                    state=ReviewEventState.APPROVED,
+                    commit_sha="b" * 40,
+                ),
+                Review(
+                    id=2,
+                    author="guozhen1997",
+                    state=ReviewEventState.CHANGES_REQUESTED,
+                    commit_sha="b" * 40,
+                ),
+            ]
+        }
+    )
+    fresh_gate = evaluate_merge_gate(
+        fresh_pr, profile, last_push_info, None, perms, set(), {}, False, T0
+    )
+    assert holding_back(fresh_gate, ready_conditions(profile)) == []
+
+
 def test_a_check_that_only_warns_may_stay_unpassed() -> None:
     from auto_maintainer.domain.merge_gate import evaluate_merge_gate
     from auto_maintainer.domain.profile import RepoProfile
@@ -5133,3 +5311,81 @@ async def test_superseded_merge_step_continues_on_new_head(
     arm_43 = await h.store.get_arm(REPO, 43)
     assert arm_43 is not None and arm_43.sha == "d" * 40
     assert [w for w in h.forge.writes_of("add_labels") if w["number"] == 43]
+
+
+async def test_merge_schedule_api_blocks_unapproved_codeowners_under_changes_requested(
+    tmp_path: Path,
+) -> None:
+    """End-to-end check on ``GET`` and ``POST /api/repos/{repo}/merge-schedule``:
+    even when ``no_changes_requested`` is omitted from ``merge.schedule.ready``, a PR
+    whose CODEOWNERS have not approved stays in ``not_ready`` (not ``candidates``)
+    and non-force scheduling is refused with 409 naming the missing code owners."""
+    h = await Harness.create(
+        tmp_path,
+        layer={
+            "extends": ["github-actions"],
+            "merge": {
+                "enabled": True,
+                "schedule": {
+                    "ready": [
+                        "approvals",
+                        "threads_resolved",
+                        "not_draft",
+                        "no_blocking_labels",
+                        "hygiene",
+                    ]
+                },
+            },
+        },
+    )
+    try:
+        h.forge.repos[REPO] = RepoInfo(
+            name=REPO,
+            required_approvals=1,
+            requires_code_owner_reviews=True,
+        )
+        h.forge.files[(REPO, ".github/CODEOWNERS")] = (
+            "/.github @andylin-hao\n/rlinf/models @guozhen1997\n"
+        )
+        h.forge.set_permission(REPO, "qurakchin", Permission.WRITE)
+        h.forge.set_permission(REPO, "guozhen1997", Permission.ADMIN)
+        h.forge.set_permission(REPO, "andylin-hao", Permission.ADMIN)
+        from auto_maintainer.domain.snapshot import Mergeable
+
+        pr = make_pr(
+            number=1717,
+            sha="a" * 40,
+            mergeable=Mergeable.MERGEABLE,
+            files=[
+                PrFile(path=".github/workflows/ci.yml"),
+                PrFile(path="rlinf/models/pi0.py"),
+            ],
+            reviews=[
+                Review(id=1, author="qurakchin", state=ReviewEventState.APPROVED),
+                Review(
+                    id=2,
+                    author="guozhen1997",
+                    state=ReviewEventState.CHANGES_REQUESTED,
+                ),
+            ],
+            review_decision="CHANGES_REQUESTED",
+        )
+        h.forge.put_pr(pr)
+        await h.store.save_snapshot(pr)
+
+        app = create_app(h.service, data_dir=tmp_path, allow_dev_login=True)
+        async with _as(app, "maria") as maria:
+            page = (await maria.get(f"/api/merge-schedule/{REPO}/view")).json()
+            assert [r["number"] for r in page["candidates"]] == []
+            [row] = [r for r in page["not_ready"] if r["number"] == 1717]
+            assert any(
+                "andylin-hao, guozhen1997" in reason for reason in row["reasons"]
+            )
+
+            attempt = await maria.post(
+                f"/api/merge-schedule/{REPO}/schedule", json={"number": 1717}
+            )
+            assert attempt.status_code == 409
+            assert "andylin-hao, guozhen1997" in attempt.json()["detail"]
+    finally:
+        await h.close()

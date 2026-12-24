@@ -65,6 +65,7 @@ from ..domain.actions import (
     make_action,
 )
 from ..domain.agents import AgentTask, TaskKind
+from ..domain.codeowners import code_owner_report
 from ..domain.events import Event, EventKind
 from ..domain.forges import info_of
 from ..domain.ids import same_commit, short_sha
@@ -2954,6 +2955,12 @@ async def gate_for(
     for check_id in missing_hygiene:
         blocking[check_id] = False
     paused = await paused_now(ctx, repo)
+    on_default = (
+        not pr.base_ref or not info.default_branch or pr.base_ref == info.default_branch
+    )
+    owners_waiting: list[list[str]] | None = None
+    if info.requires_code_owner_reviews and on_default and pr.files:
+        owners_waiting = code_owner_report(await ctx.codeowners(), pr).waiting
     return evaluate_merge_gate(
         pr,
         profile,
@@ -2964,6 +2971,7 @@ async def gate_for(
         blocking,
         paused,
         ctx.clock.now(),
+        code_owners_waiting=owners_waiting,
     )
 
 
